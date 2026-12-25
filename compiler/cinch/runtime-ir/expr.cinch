@@ -61,13 +61,13 @@ import cinch/runtime-ir/ev (
   try-sink-partial-escape
 )
 import cinch/runtime-ir/foreign (
-  class-vectors, dup-capture-pairs, erased-region-arguments, ev-fresh-id, ev-lift-app,
-  ev-lift-arg-spine, ev-op-arity, ev-operation-closure, external-field-map, float-app-let-chain,
-  hashmap-mono-target, imported-native-body, known-self, lambda-parameters, lookup-known-worker,
-  lower-handler, method-physical-slot, moved-local, note-version, poly-class-binders,
-  recursive-parameters, request-class-layout, stack-cell-local, static-instance-method,
-  static-with-instance, task-load-words, task-result-abi, task-result-types, task-stack-array,
-  task-tuple-types, task-zero-words
+  class-vectors, dup-capture-pairs, erased-region-arguments, ev-fresh-id, ev-guard-yields,
+  ev-lift-app, ev-lift-arg-spine, ev-lift-case, ev-op-arity, ev-operation-closure,
+  external-field-map, float-app-let-chain, hashmap-mono-target, imported-native-body, known-self,
+  lambda-parameters, lookup-known-worker, lower-handler, method-physical-slot, moved-local,
+  note-version, poly-class-binders, recursive-parameters, request-class-layout, stack-cell-local,
+  static-instance-method, static-with-instance, task-load-words, task-result-abi, task-result-types,
+  task-stack-array, task-tuple-types, task-zero-words
 )
 import cinch/runtime-ir/join-frame (scoped-thunk)
 import cinch/runtime-ir/llvm (
@@ -305,9 +305,8 @@ expression-inner definitions locals w input = let term = late-case locals w inpu
       expression definitions locals w (CLet sp ty fid "#evqe" (mono (core-type value)) value (CQualElim sp ty (CLocal sp (core-type value) fid "#evqe" []) evs))
     else qual-elim definitions locals w ty value evs
   CCase sp ty value alternatives ->
-    if ev-in-ev-function locals && term-can-yield value then
-      let fid = ev-fresh-id locals term in
-      expression definitions locals w (CLet sp ty fid "#evs" (mono (core-type value)) value (CCase sp ty (CLocal sp (core-type value) fid "#evs" []) alternatives))
+    if ev-in-ev-function locals && (term-can-yield value || ev-guard-yields alternatives) then
+      expression definitions locals w (ev-lift-case (ev-fresh-id locals term) sp ty value alternatives)
     else case (fold-known-case (expr-hooks ())) definitions locals w value alternatives of
       Some folded -> folded
       None -> case (fuse-array-case (expr-hooks ())) definitions locals w sp value alternatives of
