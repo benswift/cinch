@@ -531,10 +531,56 @@ typedef struct {
   char word[MAX_WORD];
 } TokenClass;
 
+/* The mathematical spellings that the lexer reads as ASCII tokens
+   (`normalize_unicode_math` in seed/src/lexer.rs). A row's index plus
+   MATH_BASE is the character's byte in the scanner. */
+static const struct MathSym {
+  int32_t codepoint;
+  const char *word; /* NULL for a symbol */
+  int symbol;       /* -1 for a word */
+} MATH_SYMBOLS[] = {
+    {0x2200, "forall", -1},     /* for all */
+    {0x2203, "exists", -1},     /* there exists */
+    {0x00AC, "Not", -1},        /* not sign */
+    {0x2192, NULL, ARROW},      /* rightwards arrow */
+    {0x2190, NULL, LARROW},     /* leftwards arrow */
+    {0x21D2, NULL, OPERATOR},   /* rightwards double arrow, `==>` */
+    {0x2194, NULL, OPERATOR},   /* left right arrow, `<->` */
+    {0x2264, NULL, OP_LE},      /* less than or equal */
+    {0x2265, NULL, OP_GE},      /* greater than or equal */
+    {0x2260, NULL, OP_SLASHEQ}, /* not equal */
+    {0x2227, NULL, OP_ANDAND},  /* logical and */
+    {0x2228, NULL, OP_BARBAR},  /* logical or */
+    {0x2223, NULL, OPERATOR},   /* divides, `%|` */
+    {0x00D7, NULL, OP_STAR},    /* multiplication sign */
+};
+
+#define MATH_COUNT (sizeof(MATH_SYMBOLS) / sizeof(MATH_SYMBOLS[0]))
+#define NON_ASCII 0x80
+#define MATH_BASE 0x81
+
+/* The scanner works in bytes. Every token is ASCII apart from the
+   mathematical spellings, so any other character becomes NON_ASCII. A plain
+   cast would drop the high bits, and a bullet (U+2022) would close a string
+   as `"` (0x22). */
+static char scanner_char(int32_t c) {
+  if (c < 0x80) return (char)c;
+  for (size_t i = 0; i < MATH_COUNT; i++) {
+    if (MATH_SYMBOLS[i].codepoint == c) return (char)(MATH_BASE + i);
+  }
+  return (char)NON_ASCII;
+}
+
+static const struct MathSym *math_symbol(char c) {
+  unsigned char byte = (unsigned char)c;
+  if (byte < MATH_BASE || byte >= MATH_BASE + MATH_COUNT) return NULL;
+  return &MATH_SYMBOLS[byte - MATH_BASE];
+}
+
 /* The character at the scan position: replay first, then the lexer. */
 static char peekc(const Scanner *s, TSLexer *lexer) {
   if (s->r_pos < s->r_len) return s->replay[s->r_pos];
-  return (char)lexer->lookahead;
+  return scanner_char(lexer->lookahead);
 }
 
 static bool at_eof(const Scanner *s, TSLexer *lexer) {
@@ -572,7 +618,7 @@ static void take(Scanner *s, TSLexer *lexer, bool skip) {
        the lexer is not advanced again. */
     c = s->replay[s->r_pos++];
   } else {
-    c = (char)lexer->lookahead;
+    c = scanner_char(lexer->lookahead);
     lexer->advance(lexer, skip);
     /* Recorded even in the mark-free lookahead: the lookahead advances the
        real lexer, and the next token's scan must replay every character it
@@ -1156,6 +1202,19 @@ static bool scan_token(Scanner *s, TSLexer *lexer, TokenClass *out) {
   }
 
   char c0 = peekc(s, lexer);
+
+  const struct MathSym *math = math_symbol(c0);
+  if (math) {
+    take(s, lexer, false);
+    mark(s, lexer);
+    out->symbol = math->symbol;
+    if (math->word) {
+      out->kind = KIND_WORD;
+      strncpy(out->word, math->word, MAX_WORD - 1);
+      s->word_before_slash = false;
+    }
+    return true;
+  }
 
   if (c0 == ')') {
     take(s, lexer, false);
