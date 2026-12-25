@@ -2668,6 +2668,28 @@ impl Checker {
                 }
                 return Ok(());
             }
+            ECore::DictProj(dict, slot, site, _) => {
+                let method = self.specialize_method_for_represent(dict, *slot, site.as_ref(), scope)?;
+                match (method, dict.as_mut()) {
+                    (Some(method), ECore::InstDict(_, dicts, ..)) => {
+                        for dict in dicts.iter_mut() {
+                            self.lower_represent_ecore(enclosing, dict, scope)?;
+                        }
+                        let (method, dicts) = (ECore::Global(method, Vec::new()), std::mem::take(dicts));
+                        *e = if dicts.is_empty() { method } else { ECore::App(Box::new(method), dicts) };
+                    }
+                    (_, dict) => self.lower_represent_ecore(enclosing, dict, scope)?,
+                }
+            }
+            ECore::InstDict(inst, args, tys, _) => {
+                for a in args.iter_mut() {
+                    self.lower_represent_ecore(enclosing, a, scope)?;
+                }
+                if let Some(spec) = self.specialize_instance_for_represent(inst, tys, scope)? {
+                    *inst = spec;
+                    tys.clear();
+                }
+            }
             other => {
                 let mut children = Vec::new();
                 push_ecore_children(other, &mut children);
@@ -2871,6 +2893,103 @@ impl Checker {
         targs: &[Ty],
         scope: &HashMap<String, String>,
     ) -> Result<Option<GlobalId>> {
+        self.specialize_poly_for_represent(gid, targs, scope, false)
+    }
+
+    /// The instance to use for a represented type that the head of `inst` takes
+    /// apart: a copy of it whose methods are specialized at `tys`, like a
+    /// polymorphic function that is called with the type.
+    fn specialize_instance_for_represent(
+        &mut self,
+        inst: &GlobalId,
+        tys: &[Ty],
+        scope: &HashMap<String, String>,
+    ) -> Result<Option<GlobalId>> {
+        let targs: Vec<Ty> = tys.iter().map(|t| self.uni.zonk(t)).collect();
+        let Some(header) = self.instance_header(inst) else {
+            return Ok(None);
+        };
+        if targs.is_empty()
+            || header.params.len() != targs.len()
+            || !targs.iter().all(ty_is_closed)
+        {
+            return Ok(None);
+        }
+        let sub: HashMap<String, Ty> =
+            header.params.iter().cloned().zip(targs.iter().cloned()).collect();
+        let Some(repr) = header
+            .target
+            .args
+            .iter()
+            .find_map(|head| self.exposed_repr(head, &Self::subst_ty(head, &sub), scope))
+        else {
+            return Ok(None);
+        };
+        let targs_key: Vec<String> = targs.iter().map(crate::types::repr_type_key).collect();
+        let key = (inst.clone(), format!("{}|{}", targs_key.join(","), repr.id));
+        if let Some(existing) = self.repr_poly_specs.get(&key) {
+            return Ok(Some(existing.clone()));
+        }
+        let refusal = format!(
+            "instance `{}` can't be used with `{}`, which `{}` stores as `{}`: one of its methods has type parameters of its own, or needs the function that uses it here",
+            inst.symbol(),
+            repr.target_ty,
+            repr.id,
+            repr.carrier_ty,
+        );
+        let (module, name) = (header.module.clone(), header.name.clone());
+        if module == self.current_module {
+            self.check_pending_instance(&module, &name)?;
+        }
+        let Some(def) = self
+            .instance_defs
+            .iter()
+            .find(|def| def.id == *inst && def.own.iter().all(|own| *own == 0))
+            .cloned()
+        else {
+            return Err(Error::plain(refusal));
+        };
+        let spec = GlobalId::from_interned(
+            format!("{}$repr_{}", inst.symbol(), self.repr_poly_specs.len()).into(),
+        );
+        self.repr_poly_specs.insert(key, spec.clone());
+        let mut methods = Vec::with_capacity(def.methods.len());
+        for method in &def.methods {
+            match self.specialize_poly_for_represent(method, &targs, scope, true)? {
+                Some(method) => methods.push(method),
+                None => return Err(Error::plain(refusal)),
+            }
+        }
+        self.instance_defs.push(InstanceDef { id: spec.clone(), methods, tparams: 0, ..def });
+        Ok(Some(spec))
+    }
+
+    /// The copy of a known instance's method for the types of this selection,
+    /// such as `foldl` of `Foldable List` for a represented `List Bool`.
+    fn specialize_method_for_represent(
+        &mut self,
+        dict: &ECore,
+        slot: usize,
+        site: Option<&(String, Vec<Ty>)>,
+        scope: &HashMap<String, String>,
+    ) -> Result<Option<GlobalId>> {
+        let (ECore::InstDict(inst, _, tys, _), Some((_, own))) = (dict, site) else { return Ok(None) };
+        let Some(def) = self.instance_defs.iter().find(|def| def.id == *inst) else { return Ok(None) };
+        let Some(method) = def.methods.get(slot).cloned() else { return Ok(None) };
+        let targs: Vec<Ty> = tys.iter().chain(own).map(|t| self.uni.zonk(t)).collect();
+        self.try_specialize_poly_for_represent(&method, &targs, scope)
+    }
+
+    /// The copy itself. Without `always`, there is none when no type in the
+    /// function has an active representation.
+    #[crate::grows_stack]
+    fn specialize_poly_for_represent(
+        &mut self,
+        gid: &GlobalId,
+        targs: &[Ty],
+        scope: &HashMap<String, String>,
+        always: bool,
+    ) -> Result<Option<GlobalId>> {
         let Some(tmpl) = self.poly_repr_templates.get(gid).cloned() else {
             return Ok(None);
         };
@@ -2912,7 +3031,7 @@ impl Checker {
                 }
             }
         }
-        if active_hits.is_empty() {
+        if active_hits.is_empty() && !always {
             return Ok(None);
         }
         active_hits.sort();
