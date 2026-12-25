@@ -85,6 +85,8 @@ module.exports = grammar({
     $.kw_do,
     $.kw_handle,
     $.kw_with,
+    $.kw_try,
+    $.kw_catch,
     $.kw_prim,
     $.kw_law,
     $.kw_justify,
@@ -119,6 +121,7 @@ module.exports = grammar({
     $.kw_named,
     $.kw_scoped,
     $.kw_use,
+    $.kw_using,
     $.kw_snapshot,
     $.kw_quote_decls,
     $.kw_quote_type,
@@ -1059,21 +1062,8 @@ module.exports = grammar({
     // ------------------------------------------------------------ terms
 
     _term: ($) =>
-      choice(
-        $.lambda,
-        $.let_expression,
-        $.letrec_expression,
-        $.if_expression,
-        $.case_expression,
-        $.do_expression,
-        $.handle_expression,
-        $.with_expression,
-        $.forall_expression,
-        $.sigma_expression,
-        $._annotation,
-      ),
+      choice($.forall_expression, $.sigma_expression, $._annotation),
 
-    // `e: T` binds looser than every expression operator.
     // `e: T` binds looser than `$`, so `f $ g: T` is `(f $ g): T`.
     _annotation: ($) =>
       choice(
@@ -1081,22 +1071,25 @@ module.exports = grammar({
         $._dollar_expr,
       ),
 
-    // The non-annotation term forms.
+    // A term without an annotation of its own.
     _term_operand: ($) =>
+      choice($.forall_expression, $.sigma_expression, $._dollar_expr),
+
+    // An operand of an infix chain. The block forms need no parentheses:
+    // `a || case x of ...`, `act >>= \x -> ...`.
+    _operand: ($) =>
       choice(
+        $.application,
         $.lambda,
         $.let_expression,
         $.letrec_expression,
         $.if_expression,
         $.case_expression,
         $.do_expression,
+        $.try_expression,
         $.handle_expression,
         $.with_expression,
-        $.forall_expression,
-        $.sigma_expression,
-        $._dollar_expr,
       ),
-
 
     // `$` is reserved right-associative application below all ordinary
     // infix operators; its right side is a whole term.
@@ -1112,7 +1105,7 @@ module.exports = grammar({
     // declarations can regroup it, so the compiler's fixity pass decides what
     // binds tighter and the tree doesn't guess.
     _infix_expr: ($) =>
-      prec.right(seq($.application, repeat(seq($._infix_operator, $.application)))),
+      prec.right(seq($._operand, repeat(seq($._infix_operator, $._operand)))),
 
     _infix_operator: ($) =>
       choice(
@@ -1310,9 +1303,12 @@ module.exports = grammar({
       seq(
         $.kw_handler,
         $.constructor_path,
-        optional($.identifier),
+        optional($._handler_argument),
         $.handler_block,
       ),
+
+    _handler_argument: ($) =>
+      choice($.identifier, $.constructor_path, $.parenthesized_type, $.tuple_type),
 
     // First-class optic: `.a.b.[i]`, `.Some`, `.users.[].name`
     optic_literal: ($) =>
@@ -1387,8 +1383,36 @@ module.exports = grammar({
     do_statement: ($) =>
       choice(
         seq($.kw_let, $.local_block),
+        $.using_statement,
         seq($._pattern, $.larrow, $._term),
         seq($._pattern, $.larrow_opt, $._term),
+        $._term,
+      ),
+
+    // `using x <- acquire with release`: the release is optional.
+    using_statement: ($) =>
+      seq(
+        $.kw_using,
+        $._pattern,
+        $.larrow,
+        $._term,
+        optional(seq($.kw_with, $._term)),
+      ),
+
+    // `try` + statements, `catch` + arms.
+    try_expression: ($) =>
+      seq($.kw_try, $.do_block, $.kw_catch, $.catch_block),
+
+    catch_block: ($) => block($, $.catch_arm),
+
+    // `pattern [: T] [| guard] [with trace] -> e`
+    catch_arm: ($) =>
+      seq(
+        $._pattern,
+        optional(seq($.colon, $._type_atom)),
+        optional(seq($.pipe, $._term)),
+        optional(seq($.kw_with, $._value_name)),
+        $.arrow,
         $._term,
       ),
 
@@ -1408,7 +1432,7 @@ module.exports = grammar({
         1,
         seq(
           $.constructor_path,
-          optional(choice($.identifier, $.constructor)),
+          optional($._handler_argument),
           $.handler_block,
         ),
       ),

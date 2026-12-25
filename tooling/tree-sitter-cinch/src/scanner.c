@@ -87,6 +87,8 @@ enum TokenType {
   KW_DO,
   KW_HANDLE,
   KW_WITH,
+  KW_TRY,
+  KW_CATCH,
   KW_PRIM,
   KW_LAW,
   KW_JUSTIFY,
@@ -117,6 +119,7 @@ enum TokenType {
   KW_NAMED,
   KW_SCOPED,
   KW_USE,
+  KW_USING,
   KW_SNAPSHOT,
   KW_QUOTE_DECLS,
   KW_QUOTE_TYPE,
@@ -298,6 +301,9 @@ typedef struct {
   /* The frame depths of the `handle`s that still need their `with`. */
   uint8_t handles[MAX_OPEN];
   uint8_t n_handles;
+  /* The same for the `try`s that still need their `catch`. */
+  uint8_t tries[MAX_OPEN];
+  uint8_t n_tries;
 
   bool prim_active;
   uint16_t prim_col;
@@ -418,6 +424,7 @@ static const struct WordSym RESERVED_WORDS[] = {
     {"else", KW_ELSE},           {"case", KW_CASE},
     {"of", KW_OF},               {"do", KW_DO},
     {"handle", KW_HANDLE},       {"with", KW_WITH},
+    {"try", KW_TRY},             {"catch", KW_CATCH},
     {"prim", KW_PRIM},           {"law", KW_LAW},
     {"justify", KW_JUSTIFY},     {"spec", KW_SPEC},
     {"foreign", KW_FOREIGN},     {"export", KW_EXPORT},
@@ -439,6 +446,7 @@ static const struct WordSym CONTEXTUAL_WORDS[] = {
     {"open", KW_OPEN},           {"extend", KW_EXTEND},
     {"named", KW_NAMED},         {"scoped", KW_SCOPED},
     {"use", KW_USE},             {"snapshot", KW_SNAPSHOT},
+    {"using", KW_USING},
     {"quote-decls", KW_QUOTE_DECLS},
     {"quote-type", KW_QUOTE_TYPE},
     {"quote-instance", KW_QUOTE_INSTANCE},
@@ -1785,6 +1793,9 @@ static void layout_machine(Scanner *s, const TokenClass *tc, uint32_t tok_col,
     while (s->n_handles > 0 && s->handles[s->n_handles - 1] > s->n_frames) {
       s->n_handles--;
     }
+    while (s->n_tries > 0 && s->tries[s->n_tries - 1] > s->n_frames) {
+      s->n_tries--;
+    }
     s->prev_tok_line = tok_line;
     s->prev_tok_valid = true;
     return;
@@ -1816,6 +1827,18 @@ static void layout_machine(Scanner *s, const TokenClass *tc, uint32_t tok_col,
     s->prev_tok_line = tok_line;
     s->prev_tok_valid = true;
     return;
+  }
+
+  /* `catch` closes the blocks that its `try` opened, wherever it stands. */
+  if (tc->kind == KIND_WORD && !is_member && s->n_tries > 0 &&
+      strcmp(tc->word, "catch") == 0) {
+    uint32_t depth = s->tries[--s->n_tries];
+    while (s->n_frames > depth &&
+           frame_is_block(s->frames[s->n_frames - 1].kind)) {
+      s->n_frames--;
+      queue_push(s, LAYOUT_CLOSE);
+    }
+    check = false;
   }
 
   if (check && s->prev_tok_valid && tok_line != s->prev_tok_line) {
@@ -1965,7 +1988,12 @@ static void open_blocks(Scanner *s, int symbol, uint32_t tok_col,
       s->with_paren_pending = true;
     }
     break;
+  case KW_TRY:
+    if (s->n_tries < MAX_OPEN) s->tries[s->n_tries++] = s->n_frames;
+    expect_block(s, false);
+    break;
   case KW_OF:
+  case KW_CATCH:
   case KW_WHERE:
   case KW_QUOTE_DECLS:
   case KW_QUOTE_TYPE:

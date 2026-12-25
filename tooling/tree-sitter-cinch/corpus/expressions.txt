@@ -800,3 +800,367 @@ z = (semigroup/(<>)) a b
             (identifier))
           (variable
             (identifier)))))))
+
+===============================
+block forms as operands
+===============================
+ready a = ok a || case a of
+  Some x -> x
+  None -> False
+next act = act >>= \x -> pure x
+framed s = (case s of { Left -> 34; Right -> 96 }: U8)
+total xs = count xs + if empty xs then 1 else 0
+
+---
+
+(source_file
+  (declaration_block
+    (declaration
+      (equation
+        (identifier)
+        (identifier)
+        (equals)
+        (application
+          (variable
+            (identifier))
+          (variable
+            (identifier)))
+        (op_barbar)
+        (case_expression
+          (kw_case)
+          (application
+            (variable
+              (identifier)))
+          (kw_of)
+          (alternative_block
+            (alternative
+              (constructor_pattern
+                (constructor_path
+                  (constructor))
+                (identifier))
+              (arrow)
+              (application
+                (variable
+                  (identifier))))
+            (alternative
+              (constructor_path
+                (constructor))
+              (arrow)
+              (application
+                (constructor_path
+                  (constructor))))))))
+    (declaration
+      (equation
+        (identifier)
+        (identifier)
+        (equals)
+        (application
+          (variable
+            (identifier)))
+        (op_bind)
+        (lambda
+          (backslash)
+          (identifier)
+          (arrow)
+          (application
+            (variable
+              (identifier))
+            (variable
+              (identifier))))))
+    (declaration
+      (equation
+        (identifier)
+        (identifier)
+        (equals)
+        (application
+          (tuple_expression
+            (lparen)
+            (case_expression
+              (kw_case)
+              (application
+                (variable
+                  (identifier)))
+              (kw_of)
+              (alternative_block
+                (lbrace)
+                (alternative
+                  (constructor_path
+                    (constructor))
+                  (arrow)
+                  (application
+                    (int_literal)))
+                (semicolon)
+                (alternative
+                  (constructor_path
+                    (constructor))
+                  (arrow)
+                  (application
+                    (int_literal)))
+                (rbrace)))
+            (colon)
+            (constructor_path
+              (constructor))
+            (rparen)))))
+    (declaration
+      (equation
+        (identifier)
+        (identifier)
+        (equals)
+        (application
+          (variable
+            (identifier))
+          (variable
+            (identifier)))
+        (op_plus)
+        (if_expression
+          (kw_if)
+          (application
+            (variable
+              (identifier))
+            (variable
+              (identifier)))
+          (kw_then)
+          (application
+            (int_literal))
+          (kw_else)
+          (application
+            (int_literal)))))))
+
+===============================
+using: with and without a release
+===============================
+copy = do
+  using from <- open "a" with (\h -> close h)
+  using to <- open "b"
+  write to from
+
+---
+
+(source_file
+  (declaration_block
+    (declaration
+      (equation
+        (identifier)
+        (equals)
+        (do_expression
+          (kw_do)
+          (do_block
+            (do_statement
+              (using_statement
+                (kw_using)
+                (identifier)
+                (larrow)
+                (application
+                  (variable
+                    (identifier))
+                  (string_literal))
+                (kw_with)
+                (application
+                  (tuple_expression
+                    (lparen)
+                    (lambda
+                      (backslash)
+                      (identifier)
+                      (arrow)
+                      (application
+                        (variable
+                          (identifier))
+                        (variable
+                          (identifier))))
+                    (rparen)))))
+            (do_statement
+              (using_statement
+                (kw_using)
+                (identifier)
+                (larrow)
+                (application
+                  (variable
+                    (identifier))
+                  (string_literal))))
+            (do_statement
+              (application
+                (variable
+                  (identifier))
+                (variable
+                  (identifier))
+                (variable
+                  (identifier))))))))))
+
+===============================
+try and catch: a type, a guard and a trace
+===============================
+run = try
+    x <- step 1
+    step x
+  catch
+    Failed n | n > 1 -> n
+    e: Int with trace -> report trace e
+    _ -> 0
+line = (try step 1 catch _ -> 0)
+
+---
+
+(source_file
+  (declaration_block
+    (declaration
+      (equation
+        (identifier)
+        (equals)
+        (try_expression
+          (kw_try)
+          (do_block
+            (do_statement
+              (identifier)
+              (larrow)
+              (application
+                (variable
+                  (identifier))
+                (int_literal)))
+            (do_statement
+              (application
+                (variable
+                  (identifier))
+                (variable
+                  (identifier)))))
+          (kw_catch)
+          (catch_block
+            (catch_arm
+              (constructor_pattern
+                (constructor_path
+                  (constructor))
+                (identifier))
+              (pipe)
+              (application
+                (variable
+                  (identifier)))
+              (op_gt)
+              (application
+                (int_literal))
+              (arrow)
+              (application
+                (variable
+                  (identifier))))
+            (catch_arm
+              (identifier)
+              (colon)
+              (constructor_path
+                (constructor))
+              (kw_with)
+              (identifier)
+              (arrow)
+              (application
+                (variable
+                  (identifier))
+                (variable
+                  (identifier))
+                (variable
+                  (identifier))))
+            (catch_arm
+              (wildcard)
+              (arrow)
+              (application
+                (int_literal)))))))
+    (declaration
+      (equation
+        (identifier)
+        (equals)
+        (application
+          (tuple_expression
+            (lparen)
+            (try_expression
+              (kw_try)
+              (do_block
+                (do_statement
+                  (application
+                    (variable
+                      (identifier))
+                    (int_literal))))
+              (kw_catch)
+              (catch_block
+                (catch_arm
+                  (wildcard)
+                  (arrow)
+                  (application
+                    (int_literal)))))
+            (rparen)))))))
+
+===============================
+handler: a constructor or a type in parentheses as argument
+===============================
+main = handle walk with (handler Throw (List Int)
+  return x -> x
+  throw e _ -> 0)
+other = handle walk with State Int
+  get _ resume k -> k 1
+
+---
+
+(source_file
+  (declaration_block
+    (declaration
+      (equation
+        (identifier)
+        (equals)
+        (handle_expression
+          (kw_handle)
+          (application
+            (variable
+              (identifier)))
+          (kw_with)
+          (application
+            (tuple_expression
+              (lparen)
+              (application
+                (handler_expression
+                  (kw_handler)
+                  (constructor_path
+                    (constructor))
+                  (parenthesized_type
+                    (lparen)
+                    (constructor_path
+                      (constructor))
+                    (constructor_path
+                      (constructor))
+                    (rparen))
+                  (handler_block
+                    (handler_clause
+                      (kw_return)
+                      (identifier)
+                      (arrow)
+                      (application
+                        (variable
+                          (identifier))))
+                    (handler_clause
+                      (identifier)
+                      (identifier)
+                      (wildcard)
+                      (arrow)
+                      (application
+                        (int_literal))))))
+              (rparen))))))
+    (declaration
+      (equation
+        (identifier)
+        (equals)
+        (handle_expression
+          (kw_handle)
+          (application
+            (variable
+              (identifier)))
+          (kw_with)
+          (inline_handler
+            (constructor_path
+              (constructor))
+            (constructor_path
+              (constructor))
+            (handler_block
+              (handler_clause
+                (identifier)
+                (wildcard)
+                (kw_resume)
+                (identifier)
+                (arrow)
+                (application
+                  (variable
+                    (identifier))
+                  (int_literal))))))))))
