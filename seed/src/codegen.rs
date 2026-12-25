@@ -1360,8 +1360,10 @@ fn emit_module_cow(
         // the same C symbol (the platform homes share the word-buffer
         // bridge), and a repeated `declare` is a redefinition.
         let mut declared: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        // The preamble declares some of C's own, such as `memcpy`.
         for plan in program.foreigns.values() {
-            if !plan.export && declared.insert(plan.symbol.clone()) {
+            let in_preamble = out.contains(&format!("@{}(", plan.symbol));
+            if !plan.export && declared.insert(plan.symbol.clone()) && !in_preamble {
                 out.push_str(&foreign_declare(plan, &reg)?);
             }
         }
