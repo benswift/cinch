@@ -6789,9 +6789,9 @@ fn interesting_param(e: &Core, p: LocalId, unit: &str, position: usize, kind: Sh
 }
 
 /// Replace parameter pi by k fresh slots, preserving facts only about
-/// surviving parameters. Shared by product unpacking and callback erasure.
-fn replace_parameter_meta(f: &FnDef, pi: usize, k: usize) -> crate::core::FnMeta {
-    let arity = f.params.len();
+/// surviving parameters. Shared by product unpacking, callback erasure and
+/// the flattening of captured records.
+pub(crate) fn replace_parameter_meta(meta: &crate::core::FnMeta, arity: usize, pi: usize, k: usize) -> crate::core::FnMeta {
     let map_idx = |old: usize| -> Option<usize> {
         if old < pi {
             Some(old)
@@ -6802,16 +6802,16 @@ fn replace_parameter_meta(f: &FnDef, pi: usize, k: usize) -> crate::core::FnMeta
         }
     };
     crate::core::FnMeta {
-        linear: f.meta.linear.iter().filter_map(|(i, m)| map_idx(*i).map(|j| (j, *m))).collect(),
-        unique_params: f.meta.unique_params.iter().filter_map(|i| map_idx(*i)).collect(),
-        immortal_params: f.meta.immortal_params.iter().filter_map(|i| map_idx(*i)).collect(),
-        pure_arrows: f.meta.pure_arrows.iter().filter_map(|i| map_idx(*i)).collect(),
-        dicts: f.meta.dicts.iter().filter_map(|(i, c)| map_idx(*i).map(|j| (j, c.clone()))).collect(),
-        pure: f.meta.pure,
+        linear: meta.linear.iter().filter_map(|(i, m)| map_idx(*i).map(|j| (j, *m))).collect(),
+        unique_params: meta.unique_params.iter().filter_map(|i| map_idx(*i)).collect(),
+        immortal_params: meta.immortal_params.iter().filter_map(|i| map_idx(*i)).collect(),
+        pure_arrows: meta.pure_arrows.iter().filter_map(|i| map_idx(*i)).collect(),
+        dicts: meta.dicts.iter().filter_map(|(i, c)| map_idx(*i).map(|j| (j, c.clone()))).collect(),
+        pure: meta.pure,
         prim_body: false,
-        ev_noinline: f.meta.ev_noinline,
-        ev_continuation: f.meta.ev_continuation,
-        no_evidence_yield: f.meta.no_evidence_yield,
+        ev_noinline: meta.ev_noinline,
+        ev_continuation: meta.ev_continuation,
+        no_evidence_yield: meta.no_evidence_yield,
         contract: crate::core::FnContract {
             params: {
                 let mut ps = Vec::with_capacity(arity - 1 + k);
@@ -6821,15 +6821,14 @@ fn replace_parameter_meta(f: &FnDef, pi: usize, k: usize) -> crate::core::FnMeta
                             ps.push(crate::core::ParamContract::default());
                         }
                     } else {
-                        ps.push(f.meta.contract.params.get(j).cloned().unwrap_or_default());
+                        ps.push(meta.contract.params.get(j).cloned().unwrap_or_default());
                     }
                 }
                 ps
             },
-            ..f.meta.contract.clone()
+            ..meta.contract.clone()
         },
-        param_refinements: f
-            .meta
+        param_refinements: meta
             .param_refinements
             .iter()
             .filter_map(|(i, p)| map_idx(*i).map(|j| (j, p.clone())))
@@ -7361,7 +7360,7 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                     if i < copy.repr.value_params.len() {
                         copy.repr.value_params.remove(i);
                     }
-                    copy.meta = replace_parameter_meta(def, i, 0);
+                    copy.meta = replace_parameter_meta(&def.meta, n, i, 0);
                     // The old slot is dead after substitution. Shift low to
                     // high so a replacement is never substituted again.
                     for j in i + 1..n {
@@ -11057,7 +11056,7 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
             }
         }
 
-        let mut ww_meta = replace_parameter_meta(f, pi, k);
+        let mut ww_meta = replace_parameter_meta(&f.meta, f.params.len(), pi, k);
         // Avoid stale narrow widths on the newly unpacked parameters.
         for pc in &mut ww_meta.contract.params {
             pc.narrow = None;
