@@ -47,6 +47,8 @@
 import algebra/arithmetic
 import data/bytes hiding (len)
 import data/bytes as bytes
+import data/bytes-builder (BytesBuilder)
+import data/bytes-builder as builder
 import data/list
 import data/machine
 import data/nat
@@ -187,7 +189,8 @@ fs-error-of-sys e = case e of
 -- size is the file's length when the read starts, so a file that grows
 -- while it is being read is read to that length; a file that shrank is
 -- read a second time at its new length, so the answer is exactly what
--- the kernel produced either way.
+-- the kernel produced either way. A file without a size is read to its
+-- end in pieces.
 read: Path -> [IO] Result Error Bytes
 read p =
   case open-read (to-string p) of
@@ -196,16 +199,20 @@ read p =
       r -> case close fd of
         _ -> r
 
--- The size of the open file. A directory opens too, and `lseek` may answer a
--- size close to 2^63 for one, so a read of no bytes goes first and refuses it.
+-- The size of the open file, or 0 if it has none, as with a pipe or a file
+-- in Linux's `/proc`. A directory opens too, and `lseek` may give a size close
+-- to 2^63 for one, so a read of no bytes comes first, which fails for it.
 file-size: I64 -> [IO] Result sys/Error I64
 file-size fd = case sys/read fd (new 0) 0 0 of
   Err e -> Err e
-  Ok _ -> lseek fd 0 seek-end
+  Ok _ -> case lseek fd 0 seek-end of
+    Err _ -> Ok 0
+    size -> size
 
 file-bytes: I64 -> [IO] Result Error Bytes
 file-bytes fd = case file-size fd of
   Err e -> Err (fs-error-of-sys e)
+  Ok 0 -> unsized-bytes fd (builder/new ())
   Ok size -> case bytes-of size of
     None -> Err IoError
     Some buf -> case rewind fd of
@@ -221,6 +228,16 @@ file-bytes fd = case file-size fd of
               Some smaller -> case read-fill fd smaller 0 of
                 Err e -> Err e
                 Ok _ -> Ok smaller
+
+-- Read to the end when the size isn't known.
+#[diverges]
+unsized-bytes: I64 -> BytesBuilder %1 -> [IO] Result Error Bytes
+unsized-bytes fd got =
+  let piece = new 65536 in
+  case sys/read fd piece 0 65536 of
+    Err e -> let _ = builder/finish got in Err (fs-error-of-sys e)
+    Ok 0 -> Ok (builder/finish got)
+    Ok n -> unsized-bytes fd (builder/push-bytes-slice got piece 0 n)
 
 -- A fresh buffer of `n` bytes, or `None` for a negative length (which
 -- is a descriptor answer this home reports as `IoError`).
