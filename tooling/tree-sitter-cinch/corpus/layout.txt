@@ -295,3 +295,31 @@ main =
           (application
             (variable
               (identifier))))))))
+
+===============================
+unsafe prim: the body is indented past unsafe
+===============================
+unsafe prim peek: Int -> Int
+  llvm { ret i64 %0 }
+
+---
+
+(source_file
+  (declaration_block
+    (declaration
+      (prim_declaration
+        (kw_unsafe)
+        (kw_prim)
+        (identifier)
+        (colon)
+        (constructor_path
+          (constructor))
+        (arrow_head
+          (arrow))
+        (constructor_path
+          (constructor))
+        (prim_body_block
+          (prim_body
+            (target_family
+              (kw_llvm))
+            (prim_fragment)))))))

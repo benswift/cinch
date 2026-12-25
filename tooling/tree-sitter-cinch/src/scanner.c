@@ -1836,7 +1836,8 @@ static void note_token(Scanner *s, const TokenClass *tc, bool tok_line_start,
     /* `prim` starts fragment capture once its body begins. */
     if (strcmp(w, "prim") == 0 && is_kw) {
       s->prim_active = true;
-      s->prim_col = (uint16_t)tok_col;
+      s->prim_col = s->prev_symbol == KW_UNSAFE ? s->prefix_col
+                                                : (uint16_t)tok_col;
       s->prim_seen_colon = false;
       s->prim_in_body = false;
     }
