@@ -179,8 +179,6 @@
 ] @punctuation.special
 
 (qualified_value
-  (constructor_path
-    (constructor) @constructor)
   (identifier) @function)
 
 (comment) @comment
