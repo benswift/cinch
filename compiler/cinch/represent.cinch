@@ -627,6 +627,8 @@ find-lr-by-inst inst lrs = case lrs of
 active-lr-for: list/List LowerRepr -> list/List (String, LowerRepr) -> UType -> Option LowerRepr
 active-lr-for all-lrs scope ty = case ty of
   UVia _ inst -> find-lr-by-inst inst all-lrs
+  -- The key of an argument list with one element is that of the element.
+  UArg _ _ -> None
   other -> lookup-pair (repr-type-key ty) scope
 
 implicit-lr-scope: list/List LowerRepr -> list/List (String, LowerRepr)
