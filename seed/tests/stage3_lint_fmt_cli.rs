@@ -408,6 +408,29 @@ fn lint_perf_hlint_house_style_and_slop_packs() {
 }
 
 #[test]
+fn lint_unused_import_sees_every_use_of_a_name() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        tmp.path().join("used_names.cinch"),
+        cinch_corpus::source("stage3_lint_fmt_cli", "idiom_used_names"),
+    )
+    .unwrap();
+
+    let (_, out, err) = run_stage3(tmp.path(), &["lint", "--only", "idiom", "used_names.cinch"]);
+    let unused: Vec<&str> = out
+        .lines()
+        .filter(|line| line.contains("idiom/unused-import"))
+        .collect();
+    assert_eq!(unused.len(), 3, "{out}{err}");
+    for name in ["reverse", "is-err", "is-ok"] {
+        assert!(
+            unused.iter().any(|line| line.contains(&format!("`{name}`"))),
+            "missing `{name}` in {unused:?}"
+        );
+    }
+}
+
+#[test]
 fn lint_baseline_ratcheting_forbidden_allows_and_verified_fix() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let target = tmp.path().join("fix_me.cinch");
