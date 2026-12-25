@@ -562,16 +562,23 @@ module.exports = grammar({
 
     // `data Shape | Circle Nat | Rect Nat Nat`,
     // `data Vec (n: Nat) a | Nil: Vec 0 a | Cons: a -> Vec k a -> Vec (k+1) a`,
-    // `data Point = { x: Int, y: Int }`, `data Span = MkSpan { ... }`.
+    // `data Point = { x: Int, y: Int }`, `data Span = MkSpan { ... }`,
+    // `data %1 Handle | Handle I64`, `data Point deriving (Eq) = { ... }`.
     data_declaration: ($) =>
       seq(
         optional($._attribute_list),
         $.kw_data,
+        optional($._multiplicity),
         $.constructor,
         choice(repeat($._parameter), $.type_slots),
         optional(seq($.colon, $._type)),
-        optional(choice($.record_body, $.constructor_body)),
         repeat($.deriving_clause),
+        optional(
+          seq(
+            choice($.record_body, $.constructor_body),
+            repeat($.deriving_clause),
+          ),
+        ),
       ),
 
     type_slots: ($) =>
@@ -626,7 +633,7 @@ module.exports = grammar({
     // A field name is an ordinary value name.
     _field_name: ($) => $._name,
 
-    // `| Ctor atomic*` (ADT shorthand) or `| Ctor: signature` (GADT).
+    // `| Ctor`, `| Ctor atomic*` (ADT shorthand) or `| Ctor: signature` (GADT).
     constructor_body: ($) => repeat1($.constructor_branch),
 
     constructor_branch: ($) =>
@@ -636,7 +643,7 @@ module.exports = grammar({
         $.constructor,
         choice(
           seq($.colon, $._type),
-          repeat1($._type_atom),
+          repeat($._type_atom),
         ),
       ),
 
