@@ -347,6 +347,11 @@ fn lint_perf_hlint_house_style_and_slop_packs() {
     ] {
         assert!(h_out.contains(rule), "missing `{rule}` in idiom output:\n{h_out}");
     }
+    assert_eq!(
+        h_out.matches("idiom/if-to-bool").count(),
+        1,
+        "`a && b` and `a || b` must not trigger `idiom/if-to-bool`:\n{h_out}"
+    );
     assert!(
         !h_out.contains("idiom/application-chain-style"),
         "default house style must preserve both `|>` and `$` chains:\n{h_out}"
