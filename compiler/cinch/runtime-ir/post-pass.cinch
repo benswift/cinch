@@ -4,7 +4,7 @@ import data/list as list
 import data/bool as bool
 import data/string as string
 import cinch/nominal (GlobalSymbol, process-entry-name)
-import cinch/ast (Module, module-decls, decls-of, Decl, DInstance, DFun, DDataMult, DExternal, DInlineHint, DInterface, DUnrollHint, DModuleProfile, DForeign, TestSpec, declaration-test-attrs, BenchSpec, declaration-bench-attrs)
+import cinch/ast (Module, module-decls, decls-of, Decl, DInstance, DFun, DDataMult, DExternal, DInlineHint, DInterface, DOpaque, DUnrollHint, DModuleProfile, DForeign, TestSpec, declaration-test-attrs, BenchSpec, declaration-bench-attrs)
 import cinch/elaboration (CheckedProgram, guarded-members, source-method-symbol)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
@@ -48,7 +48,7 @@ import cinch/typing/mult (declared-nominal-mult, structural-type-is-deep-unique)
 import cinch/usage (UsageShape, export-mult-usage-shape, source-mult-usage-shape)
 import cinch/document
 import cinch/target (TargetProfile, host-profile)
-import data/list (split-at, map, any, all, foldl, foldr, concat-map, find, partition, sort-by)
+import data/list (split-at, map, any, all, foldl, foldr, concat-map, filter-map, find, partition, sort-by)
 import data/ordering (EQ, GT, LT, Ordering)
 
 import data/hash-map (HashMap)
@@ -137,6 +137,16 @@ source-origins-of ds acc = case ds of
   DSource sp "#source-origin" _ : rest -> source-origins-of rest (span-line sp : acc)
   _ : rest -> source-origins-of rest acc
 
+-- An opaque type is a foreign word wherever it occurs, also when it is only
+-- the argument of another type and no foreign import takes one.
+opaque-types: list/List Decl -> list/List UType
+opaque-types ds = filter-map (\d -> case d of
+  DOpaque _ name _ _ -> Some (UCon name KType)
+  DExternal _ name "type" _ metadata -> case json-field-pp "kind" metadata of
+    JStr "opaque" -> Some (UCon name KType)
+    _ -> None
+  _ -> None) ds
+
 index-definitions-from-anf: list/List CoreDefinition -> AnfBundle -> U32 -> HashMap String WorkerBinding -> HashMap String WorkerBinding
 index-definitions-from-anf defs bundle idx table = case defs of
   [] -> table
@@ -157,11 +167,11 @@ index-definitions-from-anf defs bundle idx table = case defs of
 -- doesn't emit calls, inspect workers or propagate ISA requirements.
 -- Fold the original binding order to match the full index, which
 -- prepends each boundary while walking the reversed bindings.
-library-root-bindings: list/List CheckedBinding -> BindingIndex
-library-root-bindings bindings =
+library-root-bindings: list/List Decl -> list/List CheckedBinding -> BindingIndex
+library-root-bindings decls bindings =
   let pointers = foldr (\binding rest -> case checked-foreign-plan binding of
         None -> rest
-        Some abi -> prepend-pointer-types abi rest) [] bindings
+        Some abi -> prepend-pointer-types abi rest) (opaque-types decls) bindings
       callable = CallableBindings hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty
       foreigns = ForeignBindings hash-map/empty hash-map/empty pointers hash-map/empty
   in BindingIndex callable foreigns None hash-map/empty empty-ownership-plan []
@@ -169,7 +179,7 @@ library-root-bindings bindings =
 index-bindings-meta: list/List CheckedBinding -> list/List Decl -> list/List CoreData -> list/List Module -> list/List CoreInstance -> list/List CoreClass -> (CallableBindings, ForeignBindings, Bool, OwnershipPlan, list/List U64, Option (HashMap String FunctionHints))
 index-bindings-meta bindings decls datas mods instances classes =
   let callable = index-callable bindings (CallableBindings hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty)
-      (foreigns-raw, has-isa) = index-foreign-with-isa bindings (ForeignBindings hash-map/empty hash-map/empty [] hash-map/empty) False
+      (foreigns-raw, has-isa) = index-foreign-with-isa bindings (ForeignBindings hash-map/empty hash-map/empty (opaque-types decls) hash-map/empty) False
       mult-usage = collect-decl-mult-usage decls hash-map/empty
       seed-flags = seed-mult-ownership-flags datas (build-data-map-pp datas hash-map/empty) mult-usage hash-map/empty
       init-own = OwnershipPlan { ..empty-ownership-plan, concurrent = True, returns-unique = seed-flags }
