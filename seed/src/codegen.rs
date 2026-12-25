@@ -16285,6 +16285,27 @@ impl CoreEmitter<'_, '_> {
         Ok(r)
     }
 
+    /// The code word of a closure over `fn_id`, the address of its apply
+    /// stub. Another object's stub is private to it, so the word comes from
+    /// the closure that the object's accessor returns.
+    fn closure_code(&mut self, fn_id: &crate::core::GlobalId) -> String {
+        let name = fn_id.symbol();
+        let external = self.reg.external_units.contains(fn_id.as_str())
+            || (!self.reg.emit_modules.is_empty()
+                && !emitted_symbol(&name, &self.reg.emit_modules)
+                && !self.reg.prims.iter().any(|op| op.symbol() == name));
+        if external {
+            let closure = self.b.reg();
+            self.b.line(&format!("{closure} = call i64 @{}()", quote(&format!("{name}.object-closure"))));
+            let p = self.b.reg();
+            self.b.line(&format!("{p} = inttoptr i64 {closure} to ptr"));
+            return self.b.load_at(&p, 0);
+        }
+        let code = self.b.reg();
+        self.b.line(&format!("{code} = ptrtoint ptr @{} to i64", quote(&format!("{name}.app"))));
+        code
+    }
+
     /// If `f` names a code generation unit, its name and arity.
     /// The payload of `@"U.blk"`, the value of a zero-field constructor and
     /// the entire body of its unit. The block is a constant, so a use may
@@ -16545,25 +16566,7 @@ impl CoreEmitter<'_, '_> {
                 let p = self.b.reg();
                 self.b.line(&format!("{p} = inttoptr i64 {cv} to ptr"));
                 let code = self.b.load_at(&p, 0);
-                let is_external = self.reg.external_units.contains(fn_id.as_str())
-                    || (!self.reg.emit_modules.is_empty()
-                        && !emitted_symbol(&fn_id.symbol(), &self.reg.emit_modules)
-                        && !self.reg.prims.iter().any(|op| op.symbol() == fn_id.symbol()));
-                let want = if is_external {
-                    let ext_clo = self.b.reg();
-                    self.b.line(&format!(
-                        "{ext_clo} = call i64 @{}()",
-                        quote(&format!("{}.object-closure", fn_id.symbol()))
-                    ));
-                    let ep = self.b.reg();
-                    self.b.line(&format!("{ep} = inttoptr i64 {ext_clo} to ptr"));
-                    self.b.load_at(&ep, 0)
-                } else {
-                    let r = self.b.reg();
-                    let app = quote(&format!("{}.app", fn_id.symbol()));
-                    self.b.line(&format!("{r} = ptrtoint ptr @{app} to i64"));
-                    r
-                };
+                let want = self.closure_code(fn_id);
                 let eq_code = self.b.reg();
                 self.b.line(&format!("{eq_code} = icmp eq i64 {code}, {want}"));
                 let cond = if *check_env_len {
@@ -16746,11 +16749,7 @@ impl CoreEmitter<'_, '_> {
                 let bytes = (3 + env_words) * 8;
                 let c = self.b.reg();
                 self.b.line(&shaped_alloc_call(self.reg, &c, bytes, block::KIND_CLOSURE, self.reg.closure_desc(&fn_id.symbol())));
-                let cw = self.b.reg();
-                self.b.line(&format!(
-                    "{cw} = ptrtoint ptr @{app} to i64",
-                    app = quote(&format!("{fn_id}.app"))
-                ));
+                let cw = self.closure_code(fn_id);
                 self.b.store_at(&c, 0, &cw);
                 self.b.store_at(&c, 8, &arity_words.to_string());
                 self.b.store_at(&c, 16, &env_words.to_string());
@@ -17370,11 +17369,7 @@ impl CoreEmitter<'_, '_> {
             // `{ code; arity; nfilled; saved... }`: the same prefix the
             // heap closure has (`Core::Lam` above).
             let arity = self.reg.arity_of(&fn_id.symbol())?;
-            let cw = self.b.reg();
-            self.b.line(&format!(
-                "{cw} = ptrtoint ptr @{app} to i64",
-                app = quote(&format!("{fn_id}.app"))
-            ));
+            let cw = self.closure_code(fn_id);
             self.b.store_at(&payload, 0, &cw);
             self.b.store_at(&payload, 8, &arity.to_string());
             self.b.store_at(&payload, 16, &env.to_string());

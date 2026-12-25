@@ -489,6 +489,24 @@ fn an_optimised_program_calls_a_base_unit_once_per_use() {
     assert_eq!((ran.code, ran.stdout.as_str()), (Some(0), "abab"), "{}", ran.stderr);
 }
 
+/// A program with its own copy of a library function that makes a closure.
+fn linked_lambda_src() -> &'static str { common::cinch_corpus::source("base_artifact", "linked_lambda") }
+
+/// The lambda's apply stub is private to the object that defines it, so the
+/// program's copy has to get its address from the object's closure.
+#[test]
+fn a_program_copy_makes_closures_over_a_linked_lambda() {
+    let project = Project::new(linked_lambda_src());
+    let (built, _) = outcome(
+        cinch(project.path(), shared_cache(), &base_dir(), &["build", "Main.cinch", "-o", "linked"])
+            .output()
+            .expect("run cinch"),
+    );
+    assert_eq!(built.code, Some(0), "{}", built.stderr);
+    let (ran, _) = outcome(Command::new(project.path().join("linked")).output().expect("run the program"));
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+}
+
 /// Whether `ir` calls the `object-closure` accessor of `unit`.
 fn calls_accessor(ir: &str, unit: &str) -> bool {
     ir.contains(&format!("call i64 @\"{unit}.object-closure\"()"))
