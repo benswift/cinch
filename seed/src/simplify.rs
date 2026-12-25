@@ -5651,16 +5651,18 @@ fn case_of_case(
     // value is bound, then scrutinized), which is the shape that actually
     // appears in our Core.
     let mut prefix: Vec<(LocalId, Class, Core)> = Vec::new();
+    let mut outer_class: Option<Class> = None;
     let (inner_scrut, inner_alts, outer_alts) = match &*e {
         Core::Case { scrut, alts } => match &**scrut {
             Core::Case { scrut: s, alts: inner } => ((**s).clone(), inner.clone(), alts.clone()),
             _ => return false,
         },
-        Core::Let(x, _, value, body) => {
+        Core::Let(x, class, value, body) => {
             let Core::Case { scrut: v, alts: outer } = &**body else { return false };
             if !matches!(&**v, Core::Var(y) if y == x) {
                 return false;
             }
+            outer_class = Some(*class);
             // The local is only the scrutinee: a second use would mean the
             // decision's value is shared, and pushing would duplicate it.
             if uses_of(body, *x) != 1 {
@@ -5789,11 +5791,18 @@ fn case_of_case(
                 }
             }
         }
-        pushed.push(CAlt {
-            pat: ia.pat.clone(),
-            weight: ia.weight,
-            body: Box::new(Core::Case { scrut: ia.body.clone(), alts: copies }),
-        });
+        // A computed scrutinee keeps the class its `let` recorded. Without it,
+        // `crate::rc` takes a constructor pattern to mean a heap object, which
+        // is wrong for the tag of an enum.
+        let body = match outer_class {
+            Some(class) => {
+                let x = fresh.local();
+                let decide = Core::Case { scrut: Box::new(Core::Var(x)), alts: copies };
+                Core::Let(x, class, ia.body.clone(), Box::new(decide))
+            }
+            None => Core::Case { scrut: ia.body.clone(), alts: copies },
+        };
+        pushed.push(CAlt { pat: ia.pat.clone(), weight: ia.weight, body: Box::new(body) });
     }
     let mut out = Core::Case { scrut: Box::new(Core::Var(s)), alts: pushed };
     // The joins wrap the decision, so their bodies are in the scope the
