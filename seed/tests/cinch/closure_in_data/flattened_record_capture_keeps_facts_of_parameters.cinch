@@ -1,0 +1,36 @@
+-- expect: run 0
+data Pair = { a: Int, b: List Int }
+
+data Mode
+  | Once
+  | Twice
+
+total: List Int -> Int
+total xs = case xs of
+  [] -> 0
+  x : rest -> x + total rest
+
+add: Int -> List Int -> List Int
+add n xs = case xs of
+  [] -> []
+  x : rest -> (x + n) : add n rest
+
+-- A `Mode` needs no reference counts. In the copy that takes the fields of
+-- `p`, the second parameter is `b`, which does.
+use: Pair -> Mode -> List (List Int)
+use p mode = case mode of
+  Once -> [add p.a p.b]
+  Twice -> [p.b, p.b]
+
+#[inline(never)]
+make: Int -> Int -> List Int -> (Mode -> List (List Int))
+make n a b =
+  let p = Pair { a, b }
+  in if n == 0 then \_ -> [] else use p
+
+main: Int
+main =
+  let f = make 1 10 (map (\n -> n + 1) [1, 2, 3])
+  in case f Twice of
+    [one, two] -> if total (add 1 one) == 12 && total two == 9 then 0 else 1
+    _ -> 2

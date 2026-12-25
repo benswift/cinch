@@ -8319,6 +8319,15 @@ fn build_flattened_worker_fn(
     let body = rewrite_flattened_body(&orig.body, &flat_slots, &param_remap, &mut next_local);
     let mut repr = orig.repr.clone();
     repr.params = new_classes;
+    // From the last parameter to the first, so the numbers of the others hold.
+    let mut meta = orig.meta.clone();
+    let mut arity = orig.params.len();
+    for (j, slot) in slot_replacements.iter().enumerate().rev() {
+        if let SlotRepl::FlattenedCtor { classes, .. } = slot {
+            meta = crate::simplify::replace_parameter_meta(&meta, arity, j, classes.len());
+            arity = arity + classes.len() - 1;
+        }
+    }
     FnDef {
         id: GlobalId::from_interned((flat_name).into()),
         params: new_params,
@@ -8326,7 +8335,7 @@ fn build_flattened_worker_fn(
         prim: None,
         ctor: None,
         hints: orig.hints.clone(),
-        meta: orig.meta.clone(),
+        meta,
         repr,
     }
 }
