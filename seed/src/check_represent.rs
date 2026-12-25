@@ -2636,84 +2636,12 @@ impl Checker {
                         }
                     }
                 }
-                // Check direct `Global(gid, targs)` call:
-                //   (1) Explicit `specialize` fast path
-                //   (2) Demand-driven polymorphic specialization (Tier 2)
-                //   (3) Opaque polymorphic call -> lazy 1-step view proxy / inject (Tier 3)
-                if let ECore::Global(gid, targs) = head.as_ref() {
-                    let gid_c = gid.clone();
-                    let zargs: Vec<Ty> = targs.iter().map(|t| self.uni.zonk(t)).collect();
-                    // (1) Check explicit `specialize` entry on any active representation in scope.
-                    if let Some((inst_id, spec_fn_id)) =
-                        self.find_represent_specialization(&gid_c, &zargs, scope)
-                    {
-                        self.repr_sites.push(crate::core::OptSite {
-                            fn_id: enclosing.to_string(),
-                            kind: format!("represent:{inst_id}.{}", gid_c.symbol()),
-                            stop: None,
-                        });
-                        *head = Box::new(ECore::Global(spec_fn_id, Vec::new()));
-                        return Ok(());
-                    }
-                    // (2) Demand-driven polymorphic specialization (Tier 2).
-                    if !zargs.is_empty() && self.poly_repr_templates.contains_key(&gid_c) {
-                        if let Some(spec_id) =
-                            self.try_specialize_poly_for_represent(&gid_c, &zargs, scope)?
-                        {
-                            *head = Box::new(ECore::Global(spec_id, Vec::new()));
-                            return Ok(());
-                        }
-                    }
-                    // (3) Opaque polymorphic call (Tier 3): wrap represented args in
-                    //     O(1) lazy 1-step view proxy and inject represented return!
-                    if !zargs.is_empty() {
-                        if let Some(coerced) =
-                            self.coerce_opaque_poly_call(&gid_c, &zargs, args, scope)
-                        {
-                            *e = coerced;
-                            return Ok(());
-                        }
-                    }
-                    return Ok(());
-                }
-                // Check Rank-2 opaque polymorphic dictionary projection `App(DictProj(d, 0, Some((_, targs)), _), args)`:
-                if let ECore::DictProj(_, 0, Some((_, targs)), sel_ty) = head.as_ref() {
-                    let zargs: Vec<Ty> = targs.iter().map(|t| self.uni.zonk(t)).collect();
-                    if !zargs.is_empty() {
-                        let z_sel = self.uni.zonk(sel_ty);
-                        let (p_tys, r_ty) = Self::split_fun_ty(&z_sel);
-                        let mut changed = false;
-                        for (arg, pt) in args.iter_mut().zip(&p_tys) {
-                            if let Some(info) = self.active_repr_for_in(pt, scope).cloned() {
-                                let carrier_class = crate::repr::repr_of(
-                                    &info.carrier_ty,
-                                    &[],
-                                    self,
-                                    &mut |_| {},
-                                );
-                                let old = std::mem::replace(arg, ECore::Unit);
-                                *arg = ECore::App(
-                                    Box::new(ECore::Prim(PrimOp::ViewProxyNew { carrier_class })),
-                                    vec![old, ECore::Global(info.proxy_step_id, Vec::new())],
-                                );
-                                changed = true;
-                            }
-                        }
-                        if let Some(rinfo) = self.active_repr_for_in(&r_ty, scope).cloned() {
-                            let call = std::mem::replace(e, ECore::Unit);
-                            *e = ECore::App(
-                                Box::new(ECore::Global(rinfo.inject_fn_id, Vec::new())),
-                                vec![call],
-                            );
-                            return Ok(());
-                        }
-                        if changed {
-                            return Ok(());
-                        }
-                    }
-                }
-                // Otherwise lower head recursively.
+                // The head is the function itself, a `specialize` entry or a copy
+                // (Tier 2). Convert at a call of any other one (Tier 3).
                 self.lower_represent_ecore(enclosing, head, scope)?;
+                if let Some((name, declared, used)) = self.opaque_callee(head) {
+                    self.coerce_opaque_call(e, &name, &declared, &used, scope)?;
+                }
                 return Ok(());
             }
             ECore::Global(gid, targs) => {
@@ -2813,13 +2741,12 @@ impl Checker {
                 }
             }
             ECore::App(head, args) => {
+                if let Some((_, _, used)) = self.opaque_callee(e) {
+                    return Some(used);
+                }
                 let mut ty = self.ecore_ty_of(head)?;
                 for _ in args {
-                    match ty {
-                        Ty::Fun(_, _, _, res) => ty = *res,
-                        Ty::Pi { cod, .. } => ty = *cod,
-                        _ => return None,
-                    }
+                    ty = Self::split_fun_param(ty)?.1;
                 }
                 Some(ty)
             }
@@ -2887,6 +2814,53 @@ impl Checker {
         None
     }
 
+    /// The represented type in `ty` that code for `declared`, the generic form
+    /// of it, has as the plain type. `List a` is one for a `List Bool`. A bare
+    /// `a` isn't, and neither is a type without parameters: code for that one
+    /// uses the representation too.
+    #[crate::grows_stack]
+    fn exposed_repr(
+        &self,
+        declared: &Ty,
+        ty: &Ty,
+        scope: &HashMap<String, String>,
+    ) -> Option<&RepresentInfo> {
+        if matches!(declared, Ty::Param(_)) || ty_is_closed(declared) {
+            return None;
+        }
+        self.active_repr_for_in(ty, scope).or_else(|| self.exposed_repr_inside(declared, ty, scope))
+    }
+
+    #[crate::grows_stack]
+    fn exposed_repr_inside(
+        &self,
+        declared: &Ty,
+        ty: &Ty,
+        scope: &HashMap<String, String>,
+    ) -> Option<&RepresentInfo> {
+        match (declared, &self.uni.zonk(ty)) {
+            (
+                Ty::Fun(a, _, _, b) | Ty::Pi { dom: a, cod: b, .. },
+                Ty::Fun(x, _, _, y) | Ty::Pi { dom: x, cod: y, .. },
+            ) => self.exposed_repr(a, x, scope).or_else(|| self.exposed_repr(b, y, scope)),
+            // In `t a`, the arguments are the last ones of the type that it is.
+            (
+                Ty::Adt(_, args) | Ty::Tuple(args) | Ty::App(_, args),
+                Ty::Adt(_, used) | Ty::Tuple(used) | Ty::App(_, used),
+            ) => args
+                .iter()
+                .rev()
+                .zip(used.iter().rev())
+                .find_map(|(a, x)| self.exposed_repr(a, x, scope)),
+            (Ty::Thunk { inner: a, .. }, Ty::Thunk { inner: x, .. })
+            | (Ty::Lazy { inner: a, .. }, Ty::Lazy { inner: x, .. })
+            | (Ty::Later { inner: a, .. }, Ty::Later { inner: x, .. })
+            | (Ty::Ref(_, a), Ty::Ref(_, x))
+            | (Ty::Mut(_, a), Ty::Mut(_, x)) => self.exposed_repr(a, x, scope),
+            _ => None,
+        }
+    }
+
     /// Demand-driven Tier 2 specialization of a polymorphic function `gid`
     /// instantiated at concrete `targs` when at least one instantiated type
     /// has an active `Represent` instance in `scope`.
@@ -2904,7 +2878,7 @@ impl Checker {
             return Ok(None);
         }
         // Only specialize when concrete type args have no free params/metas.
-        if targs.iter().any(|t| t.has_meta() || Self::ty_has_param(t)) {
+        if !targs.iter().all(ty_is_closed) {
             return Ok(None);
         }
         let sub: HashMap<String, Ty> = tmpl
@@ -3017,82 +2991,118 @@ impl Checker {
         Ok(Some(spec_id))
     }
 
-    /// Tier 3 boundary coercion for an opaque/unspecializable polymorphic call:
-    /// wraps represented arguments in O(1) `ViewProxyNew` and injects represented results.
-    fn coerce_opaque_poly_call(
-        &self,
-        gid: &GlobalId,
-        targs: &[Ty],
-        args: &mut [ECore],
-        scope: &HashMap<String, String>,
-    ) -> Option<ECore> {
-        let (m, n) = gid.parts()?;
-        let v = self.qualified.get(&(m.to_string(), n.to_string()))?;
-        if v.scheme.params.is_empty() {
-            return None;
-        }
-        let sub: HashMap<String, Ty> = v
-            .scheme
-            .params
-            .iter()
-            .cloned()
-            .zip(targs.iter().cloned())
-            .collect();
-        let (gen_params, gen_ret) = Self::split_fun_ty(&v.scheme.ty);
-        let mut changed = false;
-        for (arg, gp) in args.iter_mut().zip(&gen_params) {
-            if Self::ty_has_param(gp) {
-                let inst_p = Self::subst_ty(gp, &sub);
-                if let Some(info) = self.active_repr_for_in(&inst_p, scope) {
-                    let carrier_class =
-                        crate::repr::repr_of(&info.carrier_ty, &[], self, &mut |_| {});
-                    let old = std::mem::replace(arg, ECore::Unit);
-                    *arg = ECore::App(
-                        Box::new(ECore::Prim(PrimOp::ViewProxyNew { carrier_class })),
-                        vec![old, ECore::Global(info.proxy_step_id.clone(), Vec::new())],
-                    );
-                    changed = true;
+    /// A function, method or polymorphic value that a call applies to values,
+    /// so with the dictionaries that it takes first: its name, its type as
+    /// declared and its type here.
+    fn opaque_callee(&self, head: &ECore) -> Option<(String, Ty, Ty)> {
+        let (callee, has_dictionaries) = match head {
+            ECore::App(inner, _) => (inner.as_ref(), true),
+            other => (other, false),
+        };
+        match callee {
+            ECore::Global(id, targs) => {
+                let (module, name) = id.parts()?;
+                let scheme = &self.qualified.get(&(module.to_string(), name.to_string()))?.scheme;
+                let takes_dictionaries = !scheme.ctx.is_empty() || !scheme.val_params.is_empty();
+                if scheme.params.is_empty() || takes_dictionaries != has_dictionaries {
+                    return None;
                 }
+                let sub = scheme
+                    .params
+                    .iter()
+                    .cloned()
+                    .zip(targs.iter().map(|t| self.uni.zonk(t)))
+                    .collect();
+                Some((id.to_string(), scheme.ty.clone(), Self::subst_ty(&scheme.ty, &sub)))
             }
-        }
-        if Self::ty_has_param(&gen_ret) {
-            let inst_r = Self::subst_ty(&gen_ret, &sub);
-            if let Some(info) = self.active_repr_for_in(&inst_r, scope) {
-                let call = ECore::App(
-                    Box::new(ECore::Global(gid.clone(), targs.to_vec())),
-                    args.to_vec(),
-                );
-                return Some(ECore::App(
-                    Box::new(ECore::Global(info.inject_fn_id.clone(), Vec::new())),
-                    vec![call],
-                ));
+            ECore::DictProj(value, slot, Some((family, _)), used) => {
+                // The constraint of its class comes first in a method's scheme.
+                let (name, scheme, own) = match self.class_sigs.get(family).and_then(|sigs| sigs.first()) {
+                    Some(sig) => {
+                        let (name, scheme) = sig.methods.get(*slot)?;
+                        (format!("{family}.{name}"), scheme.clone(), 1)
+                    }
+                    None => match self.ecore_ty_of(value)? {
+                        Ty::Forall(scheme) => ("the polymorphic argument".into(), *scheme, 0),
+                        _ => return None,
+                    },
+                };
+                let takes_dictionaries = scheme.ctx.len() > own || !scheme.val_params.is_empty();
+                if takes_dictionaries != has_dictionaries {
+                    return None;
+                }
+                let mut used = self.uni.zonk(used);
+                if takes_dictionaries {
+                    // A unit stands for them in the type here.
+                    used = Self::split_fun_param(used)?.1;
+                }
+                Some((name, scheme.ty.clone(), used))
             }
-        }
-        if changed {
-            Some(ECore::App(
-                Box::new(ECore::Global(gid.clone(), targs.to_vec())),
-                args.to_vec(),
-            ))
-        } else {
-            None
+            _ => None,
         }
     }
 
-    #[crate::grows_stack]
-    fn ty_has_param(ty: &Ty) -> bool {
-        match ty {
-            Ty::Param(_) => true,
-            Ty::Adt(_, args) | Ty::Tuple(args) => args.iter().any(Self::ty_has_param),
-            Ty::Fun(a, _, _, b) | Ty::Pi { dom: a, cod: b, .. } | Ty::Sigma { dom: a, cod: b, .. } => {
-                Self::ty_has_param(a) || Self::ty_has_param(b)
+    /// Tier 3 boundary coercion for an opaque/unspecializable polymorphic call:
+    /// wraps represented arguments in O(1) `ViewProxyNew` and injects represented
+    /// results, where `declared` takes the type apart. `used` is the type here.
+    fn coerce_opaque_call(
+        &self,
+        call: &mut ECore,
+        name: &str,
+        declared: &Ty,
+        used: &Ty,
+        scope: &HashMap<String, String>,
+    ) -> Result<()> {
+        let ECore::App(_, args) = call else { return Ok(()) };
+        if self.exposed_repr(declared, used, scope).is_none() {
+            return Ok(());
+        }
+        let refusal = |repr: &RepresentInfo| {
+            Error::plain(format!(
+                "`{name}` works on a plain `{}`, and `{}` stores the one inside a value that it gets here as `{}`",
+                repr.target_ty, repr.id, repr.carrier_ty,
+            ))
+        };
+        let crossing = |declared: &Ty, ty: &Ty| match (
+            self.exposed_repr(declared, ty, scope),
+            self.active_repr_for_in(ty, scope),
+        ) {
+            (Some(_), Some(repr)) => Ok(Some(repr.clone())),
+            (Some(repr), None) => Err(refusal(repr)),
+            (None, _) => Ok(None),
+        };
+        let (mut declared, mut used) = (declared.clone(), self.uni.zonk(used));
+        for arg in args.iter_mut() {
+            let (Some((d, declared_rest)), Some((u, used_rest))) =
+                (Self::split_fun_param(declared.clone()), Self::split_fun_param(used.clone()))
+            else {
+                break;
+            };
+            if let Some(repr) = crossing(&d, &u)? {
+                let carrier_class = crate::repr::repr_of(&repr.carrier_ty, &[], self, &mut |_| {});
+                let packed = std::mem::replace(arg, ECore::Unit);
+                *arg = ECore::App(
+                    Box::new(ECore::Prim(PrimOp::ViewProxyNew { carrier_class })),
+                    vec![packed, ECore::Global(repr.proxy_step_id, Vec::new())],
+                );
             }
-            Ty::Thunk { inner, .. }
-            | Ty::Later { inner, .. }
-            | Ty::Lazy { inner, .. }
-            | Ty::Ref(_, inner)
-            | Ty::Mut(_, inner)
-            | Ty::Via(inner, _) => Self::ty_has_param(inner),
-            _ => false,
+            (declared, used) = (declared_rest, used_rest);
+        }
+        if let Some(repr) = crossing(&declared, &used)? {
+            let plain = std::mem::replace(call, ECore::Unit);
+            *call = ECore::App(
+                Box::new(ECore::Global(repr.inject_fn_id, Vec::new())),
+                vec![plain],
+            );
+        }
+        Ok(())
+    }
+
+    fn split_fun_param(ty: Ty) -> Option<(Ty, Ty)> {
+        match ty {
+            Ty::Fun(param, _, _, result) => Some((*param, *result)),
+            Ty::Pi { dom, cod, .. } => Some((*dom, *cod)),
+            _ => None,
         }
     }
 }
