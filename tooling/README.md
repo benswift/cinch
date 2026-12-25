@@ -234,7 +234,14 @@ tooling/check-real-files-parse.sh --surface
 
 ### Known surface-grammar gaps
 - Tree-sitter cannot reproduce two hard lexer rejections: tabs in indentation and newlines between `#[` and an attribute name.
-- `check-real-files-parse.sh --surface` still reports parse errors on prelude files using newer refinement syntax not yet added to `grammar.js`.
+- Forms that don't parse yet include:
+  - declarations: `syntax`, `static`, `fact Name ...`, `use meta Name`, `opaque data %1`, `snapshot:`, `export name (..)`, `import mod (lib/x) as m` with module arguments, module paths such as `text/ALG` with a capitalised segment, and a `module` with no body
+  - headers: binders in braces in a `signature` or an `instance`, attributes on clause patterns, comparisons beside a named constraint, operators as type arguments, and an explicit `{ ... }` body for an `instance` or a `resolve instance`
+  - terms: heredocs (a simple one can parse as an infix chain), `handler path/Effect`, `with (x via y) in e`, type arguments with an arrow in `@{ a = ... }`, infix expressions as map keys, and syntax islands whose text holds an unbalanced bracket
+  - `$(# fields ...)` in a record declaration, and `]` in the string of an attribute
+  - an explicit `{` root after a `--` comment
+  - reserved words in parentheses as names, such as `(in)`
+  - the proof forms in `examples/proofs` (`have`, `prop`, `axiom`, `by`, `==>`)
 
 ---
 

@@ -119,9 +119,12 @@ module.exports = grammar({
     $.kw_open,
     $.kw_extend,
     $.kw_named,
+    $.kw_resolve,
+    $.kw_extending,
     $.kw_scoped,
     $.kw_use,
     $.kw_using,
+    $.kw_syntax,
     $.kw_snapshot,
     $.kw_quote_decls,
     $.kw_quote_type,
@@ -163,6 +166,8 @@ module.exports = grammar({
     $.mult_zero,
     $.mult_one,
     $.mult_aff,
+    $._closure_one, // `%1` and `%aff` before `(`
+    $._closure_aff,
     $.mult_many,
     $.bang,
     $.at,
@@ -276,6 +281,7 @@ module.exports = grammar({
     [$.constraint_item],
     [$.method_signature, $.equation],
     [$.machine_clause, $._atom],
+    [$.machine_clause, $._value_name],
     [$.inline_handler, $._atom],
     [$.instance_name, $.type_variable],
     [$.instance_name, $.constructor_path],
@@ -296,6 +302,19 @@ module.exports = grammar({
     [$.typed_binder, $.meta_lattice],
     [$.instance_name, $._type_application],
     [$.instance_declaration, $._type_application],
+    [$.resolve_clause, $.type_variable],
+    [$.instance_name, $._type_atom],
+    [$.declaration_block, $.type_block],
+    [$._value_name, $.type_variable],
+    [$._value_name, $.constraint_item],
+    [$._value_name, $._type_atom],
+    [$.declaration_block, $.term_block],
+    [$._value_name, $.variable],
+    [$._value_name, $._atom],
+    [$._value_name, $.operator_value],
+    [$.projection, $.splice],
+    [$._value_name, $.constructor_pattern],
+    [$.resolve_clause],
   ],
 
   rules: {
@@ -315,6 +334,7 @@ module.exports = grammar({
         $.module_declaration,
         $.signature_declaration,
         $.instance_declaration,
+        $.resolve_instance_declaration,
         $.data_declaration,
         $.shape_declaration,
         $.effects_declaration,
@@ -383,7 +403,7 @@ module.exports = grammar({
       seq(
         optional($._attribute_list),
         $.kw_import,
-        optional(choice($.kw_table, $.kw_lattice)),
+        optional(choice($.kw_table, $.kw_lattice, $.kw_syntax)),
         choice($.module_path, $.constructor),
         optional(choice($.import_clause, $.hiding_clause)),
         optional(seq($.kw_as, choice($.identifier, $.constructor))),
@@ -498,13 +518,69 @@ module.exports = grammar({
         $.instance_block,
       ),
 
-    instance_name: ($) => choice($.identifier, $.constructor),
+    instance_name: ($) => choice($.identifier, $.constructor, $.splice),
 
     // Methods and their signatures may interleave (`(-): T` then
     // `(-) x y = ...`).
     instance_block: ($) => block($, $.instance_item),
 
-    instance_item: ($) => choice($.method_signature, $.equation),
+    instance_item: ($) =>
+      choice($.method_signature, $.equation, $.representation_equation),
+
+    // The items that only `Represent` instances have: `MkId w = w`,
+    // `justify MkId w = refl`, `justify view w = refl`.
+    representation_equation: ($) =>
+      choice(
+        seq(
+          $.constructor,
+          repeat($._atomic_pattern),
+          $.equals,
+          $._term,
+        ),
+        seq(
+          $.kw_justify,
+          choice($.constructor, $.identifier),
+          repeat($._atomic_pattern),
+          $.equals,
+          $._term,
+        ),
+      ),
+
+    // `resolve instance Codec a` + `| clause`s, tried in order.
+    resolve_instance_declaration: ($) =>
+      seq(
+        optional($._attribute_list),
+        optional($.kw_named),
+        $.kw_resolve,
+        $.kw_instance,
+        optional(seq($.instance_name, repeat($._type_binder), $.colon)),
+        $._type_application,
+        optional(seq($.kw_extending, $._type_application)),
+        $.resolve_block,
+      ),
+
+    resolve_block: ($) => block($, $.resolve_clause),
+
+    // `| name (before other): a ~ Int => method = e`
+    resolve_clause: ($) =>
+      seq(
+        $.pipe,
+        optional(
+          seq(
+            $.identifier,
+            optional(seq($.lparen, sepBy1($.comma, $.resolve_order), $.rparen)),
+            $.colon,
+          ),
+        ),
+        $._type_application,
+        optional(seq($.tilde, $._type_application)),
+        $.darrow,
+        choice($.method_signature, $.equation),
+        repeat(seq($.semicolon, choice($.method_signature, $.equation))),
+      ),
+
+    // `before int`, `after unit`
+    resolve_order: ($) => seq($.identifier, $._value_name),
 
     // `data Shape | Circle Nat | Rect Nat Nat`,
     // `data Vec (n: Nat) a | Nil: Vec 0 a | Cons: a -> Vec k a -> Vec (k+1) a`,
@@ -515,7 +591,7 @@ module.exports = grammar({
         optional($._attribute_list),
         $.kw_data,
         optional($._multiplicity),
-        $.constructor,
+        $._constructor_name,
         choice(repeat($._parameter), $.type_slots),
         optional(seq($.colon, $._type)),
         repeat($.deriving_clause),
@@ -577,7 +653,10 @@ module.exports = grammar({
       ),
 
     // A field name is an ordinary value name.
-    _field_name: ($) => $._name,
+    _field_name: ($) => choice($._name, $.splice),
+
+    // A quoted declaration can splice the name in: `data $(name) | $(c)`.
+    _constructor_name: ($) => choice($.constructor, $.splice),
 
     // `| Ctor`, `| Ctor atomic*` (ADT shorthand) or `| Ctor: signature` (GADT).
     constructor_body: ($) => repeat1($.constructor_branch),
@@ -586,7 +665,7 @@ module.exports = grammar({
       seq(
         $.pipe,
         optional($._attribute_list),
-        $.constructor,
+        $._constructor_name,
         choice(
           seq($.colon, $._type),
           repeat($._type_atom),
@@ -737,7 +816,11 @@ module.exports = grammar({
         $.machine_block,
       ),
 
-    machine_block: ($) => block($, $.machine_clause),
+    // Clauses, and the properties to verify (`#[invariant]` functions).
+    machine_block: ($) => block($, $._machine_item),
+
+    _machine_item: ($) =>
+      choice(prec.dynamic(1, $.machine_clause), $.method_signature, $.equation),
 
     machine_clause: ($) =>
       seq($.identifier, $.equals, choice($._term, $.int_literal)),
@@ -878,7 +961,7 @@ module.exports = grammar({
       ),
 
     _value_name: ($) =>
-      choice($.identifier, seq($.lparen, $._operator_lexeme, $.rparen)),
+      choice($.identifier, $.splice, seq($.lparen, $._operator_lexeme, $.rparen)),
 
     // ------------------------------------------------- relational meta
 
@@ -1125,7 +1208,12 @@ module.exports = grammar({
       prec.right(
         seq(
           $._atom,
-          repeat(choice($.projection, $.type_argument, $.capability_supply)),
+          repeat(choice(
+            $.projection,
+            $.type_argument,
+            $.capability_supply,
+            $.witness_supply,
+          )),
         ),
       ),
 
@@ -1139,6 +1227,10 @@ module.exports = grammar({
         seq($.proj_dot, $.splice_open, $._term, $.rparen),
       ),
     type_argument: ($) => seq($.at, $._type_argument_atom),
+    // `throw @{Retryable, Status} e`
+    witness_supply: ($) =>
+      seq($.at, $.lbrace, sepBy1($.comma, $.constructor_path), $.rbrace),
+
     capability_supply: ($) =>
       seq($.at, $.lbrace, sepBy($.comma, $._assignment), $.rbrace),
     macro_invocation: ($) => seq($.variable, $.bang, $.token_tree),
@@ -1280,21 +1372,26 @@ module.exports = grammar({
       seq($.lbrace, sepBy($.comma, seq($._atom, $.darrow, $._term)), $.rbrace),
 
     // `quote-decls { ... }`, `quote-type { ... }`, `quote-instance { ... }`,
-    // `quote-value { ... }`. The block's items are declarations; the
-    // checker restricts which kinds each variant admits.
+    // `quote-value { ... }`. The block's items are declarations, or one type
+    // or expression; the checker restricts which kinds each variant admits.
     quote_block: ($) =>
-      seq($._quote_keyword, $.declaration_block),
-
-    _quote_keyword: ($) =>
       choice(
-        $.kw_quote_decls,
-        $.kw_quote_type,
-        $.kw_quote_instance,
-        $.kw_quote_value,
+        seq($.kw_quote_decls, $.declaration_block),
+        seq($.kw_quote_instance, $.declaration_block),
+        seq($.kw_quote_type, choice($.declaration_block, $.type_block)),
+        seq($.kw_quote_value, choice($.declaration_block, $.term_block)),
       ),
 
+    type_block: ($) => block($, $._type),
+
+    term_block: ($) => block($, $._term),
+
     // `$(code)`; the scanner emits `splice_open` only for a tight `$(`.
-    splice: ($) => seq($.splice_open, $._term, $.rparen),
+    // `$(# alts code)` splices a list into the slot that it names.
+    splice: ($) =>
+      seq($.splice_open, optional($.splice_slot), $._term, $.rparen),
+
+    splice_slot: ($) => seq($.operator, $.identifier),
 
     // `handler Eff [arg]` + clauses: a first-class handler value. The
     // argument is the effect's region or type parameter (`Throw e`,
@@ -1364,12 +1461,15 @@ module.exports = grammar({
     alternative_block: ($) => block($, $.alternative),
 
     alternative: ($) =>
-      seq(
-        optional($._attribute_list),
-        $._pattern,
-        optional(seq($.pipe, optional($._attribute_list_semi), $._term)),
-        $.arrow,
-        $._term,
+      choice(
+        seq(
+          optional($._attribute_list),
+          $._pattern,
+          optional(seq($.pipe, optional($._attribute_list_semi), $._term)),
+          $.arrow,
+          $._term,
+        ),
+        $.splice,
       ),
 
     // `do [(Provider)]` + statements.
@@ -1384,6 +1484,8 @@ module.exports = grammar({
       choice(
         seq($.kw_let, $.local_block),
         $.using_statement,
+        // `meta note`: attach metadata to what the block throws.
+        seq($.kw_meta, optional($.witness_supply), $._term),
         seq($._pattern, $.larrow, $._term),
         seq($._pattern, $.larrow_opt, $._term),
         $._term,
@@ -1482,7 +1584,7 @@ module.exports = grammar({
       ),
 
     constructor_pattern: ($) =>
-      seq($.constructor_path, repeat1($._atomic_pattern)),
+      seq(choice($.constructor_path, $.splice), repeat1($._atomic_pattern)),
 
     _atomic_pattern: ($) =>
       choice(
@@ -1500,6 +1602,7 @@ module.exports = grammar({
         $.tuple_pattern,
         $.list_pattern,
         $.as_pattern,
+        $.splice,
       ),
 
     negation_pattern: ($) => seq($.op_minus, $._atomic_pattern),
@@ -1683,7 +1786,18 @@ module.exports = grammar({
         $.named_application,
         $.effect_row,
         $.type_name_literal,
+        $.closure_type,
         $.splice,
+      ),
+
+    // `%1 (A -> B)`: a function that can be called once.
+    closure_type: ($) =>
+      seq(
+        choice(
+          alias($._closure_one, $.mult_one),
+          alias($._closure_aff, $.mult_aff),
+        ),
+        $.parenthesized_type,
       ),
 
     shape_type: ($) =>
@@ -1745,9 +1859,9 @@ module.exports = grammar({
         choice(
           seq(
             sepBy($.comma, choice($._type, $.shape_spread)),
-            optional(seq($.comma, $.effect_row_tail)),
+            repeat(seq($.comma, $.effect_row_tail)),
           ),
-          $.effect_row_tail,
+          sepBy1($.comma, $.effect_row_tail),
         ),
         $.rbracket,
       ),

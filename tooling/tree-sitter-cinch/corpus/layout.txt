@@ -323,3 +323,26 @@ unsafe prim peek: Int -> Int
             (target_family
               (kw_llvm))
             (prim_fragment)))))))
+
+===============================
+the first declaration, not the comment above it, sets the root column
+===============================
+-- generated
+  export a
+  a = 1
+
+---
+
+(source_file
+  (declaration_block
+    (declaration
+      (export_declaration
+        (kw_export)
+        (export_item
+          (identifier))))
+    (declaration
+      (equation
+        (identifier)
+        (equals)
+        (application
+          (int_literal))))))

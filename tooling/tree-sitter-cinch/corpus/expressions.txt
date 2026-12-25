@@ -1164,3 +1164,224 @@ other = handle walk with State Int
                   (variable
                     (identifier))
                   (int_literal))))))))))
+
+===============================
+throw and meta with witnesses
+===============================
+fail n = do
+  meta @{render/Show} n
+  throw @{Retryable, Status} (Busy 4)
+
+---
+
+(source_file
+  (declaration_block
+    (declaration
+      (equation
+        (identifier)
+        (identifier)
+        (equals)
+        (do_expression
+          (kw_do)
+          (do_block
+            (do_statement
+              (kw_meta)
+              (witness_supply
+                (at)
+                (lbrace)
+                (constructor_path
+                  (identifier)
+                  (qual_slash)
+                  (constructor))
+                (rbrace))
+              (application
+                (variable
+                  (identifier))))
+            (do_statement
+              (application
+                (variable
+                  (identifier))
+                (witness_supply
+                  (at)
+                  (lbrace)
+                  (constructor_path
+                    (constructor))
+                  (comma)
+                  (constructor_path
+                    (constructor))
+                  (rbrace))
+                (tuple_expression
+                  (lparen)
+                  (application
+                    (constructor_path
+                      (constructor))
+                    (int_literal))
+                  (rparen))))))))))
+
+===============================
+quote bodies: an expression, a type and slot splices
+===============================
+app f x = quote-value { $(f) $(x) }
+option = quote-type { Option $(t) }
+label c = quote-type
+  data $(name)
+    | $(c)
+eq ty ctx = quote-instance
+  instance $(name): $(# constraints ctx) => Eq $(ty)
+    (==) x y = case x of
+      $(carrier) z -> z
+      $(# alts rest)
+
+---
+
+(source_file
+  (declaration_block
+    (declaration
+      (equation
+        (identifier)
+        (identifier)
+        (identifier)
+        (equals)
+        (application
+          (quote_block
+            (kw_quote_value)
+            (term_block
+              (lbrace)
+              (application
+                (splice
+                  (splice_open)
+                  (application
+                    (variable
+                      (identifier)))
+                  (rparen))
+                (splice
+                  (splice_open)
+                  (application
+                    (variable
+                      (identifier)))
+                  (rparen)))
+              (rbrace))))))
+    (declaration
+      (equation
+        (identifier)
+        (equals)
+        (application
+          (quote_block
+            (kw_quote_type)
+            (type_block
+              (lbrace)
+              (constructor_path
+                (constructor))
+              (splice
+                (splice_open)
+                (application
+                  (variable
+                    (identifier)))
+                (rparen))
+              (rbrace))))))
+    (declaration
+      (equation
+        (identifier)
+        (identifier)
+        (equals)
+        (application
+          (quote_block
+            (kw_quote_type)
+            (declaration_block
+              (declaration
+                (data_declaration
+                  (kw_data)
+                  (splice
+                    (splice_open)
+                    (application
+                      (variable
+                        (identifier)))
+                    (rparen))
+                  (constructor_body
+                    (constructor_branch
+                      (pipe)
+                      (splice
+                        (splice_open)
+                        (application
+                          (variable
+                            (identifier)))
+                        (rparen)))))))))))
+    (declaration
+      (equation
+        (identifier)
+        (identifier)
+        (identifier)
+        (equals)
+        (application
+          (quote_block
+            (kw_quote_instance)
+            (declaration_block
+              (declaration
+                (instance_declaration
+                  (kw_instance)
+                  (instance_name
+                    (splice
+                      (splice_open)
+                      (application
+                        (variable
+                          (identifier)))
+                      (rparen)))
+                  (colon)
+                  (constraint_item
+                    (splice
+                      (splice_open)
+                      (splice_slot
+                        (operator)
+                        (identifier))
+                      (application
+                        (variable
+                          (identifier)))
+                      (rparen)))
+                  (darrow)
+                  (constructor_path
+                    (constructor))
+                  (splice
+                    (splice_open)
+                    (application
+                      (variable
+                        (identifier)))
+                    (rparen))
+                  (instance_block
+                    (instance_item
+                      (equation
+                        (lparen)
+                        (op_eqeq)
+                        (rparen)
+                        (identifier)
+                        (identifier)
+                        (equals)
+                        (case_expression
+                          (kw_case)
+                          (application
+                            (variable
+                              (identifier)))
+                          (kw_of)
+                          (alternative_block
+                            (alternative
+                              (constructor_pattern
+                                (splice
+                                  (splice_open)
+                                  (application
+                                    (variable
+                                      (identifier)))
+                                  (rparen))
+                                (identifier))
+                              (arrow)
+                              (application
+                                (variable
+                                  (identifier))))
+                            (alternative
+                              (splice
+                                (splice_open)
+                                (splice_slot
+                                  (operator)
+                                  (identifier))
+                                (application
+                                  (variable
+                                    (identifier)))
+                                (rparen)))))))))))))))))

@@ -117,9 +117,12 @@ enum TokenType {
   KW_OPEN,
   KW_EXTEND,
   KW_NAMED,
+  KW_RESOLVE,
+  KW_EXTENDING,
   KW_SCOPED,
   KW_USE,
   KW_USING,
+  KW_SYNTAX,
   KW_SNAPSHOT,
   KW_QUOTE_DECLS,
   KW_QUOTE_TYPE,
@@ -159,6 +162,8 @@ enum TokenType {
   MULT_ZERO,
   MULT_ONE,
   MULT_AFF,
+  CLOSURE_ONE,
+  CLOSURE_AFF,
   MULT_MANY,
   BANG,
   AT,
@@ -284,7 +289,7 @@ typedef struct {
   bool header_pending;
   uint16_t header_depth;
   bool header_is_prim;
-  uint16_t prefix_col; /* of the last `named` or `unsafe` */
+  uint16_t prefix_col; /* of the last `named`, `resolve` or `unsafe` */
   uint16_t header_col;
 
   bool supply_in_pending;
@@ -446,7 +451,9 @@ static const struct WordSym CONTEXTUAL_WORDS[] = {
     {"open", KW_OPEN},           {"extend", KW_EXTEND},
     {"named", KW_NAMED},         {"scoped", KW_SCOPED},
     {"use", KW_USE},             {"snapshot", KW_SNAPSHOT},
-    {"using", KW_USING},
+    {"using", KW_USING},         {"resolve", KW_RESOLVE},
+    {"syntax", KW_SYNTAX},
+    {"extending", KW_EXTENDING},
     {"quote-decls", KW_QUOTE_DECLS},
     {"quote-type", KW_QUOTE_TYPE},
     {"quote-instance", KW_QUOTE_INSTANCE},
@@ -859,6 +866,17 @@ static void scan_word_rest(Scanner *s, TSLexer *lexer, char *word,
   }
 }
 
+/* The rest of a path in a Symbol or type Name literal: `'relation/eq/Eq`. */
+static void scan_literal_path(Scanner *s, TSLexer *lexer, char *word,
+                              size_t *len) {
+  while (peekc(s, lexer) == '/') {
+    take(s, lexer, false); /* the literal stays marked before the slash */
+    if (!is_word_start(peekc(s, lexer))) return;
+    if (*len + 1 < MAX_WORD) word[(*len)++] = '/';
+    scan_word_rest(s, lexer, word, len);
+  }
+}
+
 /* The balanced raw capture of a `prim` fragment; the opening `{` is
    consumed. */
 static bool scan_fragment(Scanner *s, TSLexer *lexer) {
@@ -1120,7 +1138,7 @@ static void scan_percent(Scanner *s, TSLexer *lexer, char *run,
    the contextual words are accepted only where the parser can use them. */
 static int word_symbol(const bool *valid, const char *word,
                        const TokenClass *next, bool after_qual_slash,
-                       bool followed_by_qual_slash) {
+                       bool followed_by_qual_slash, bool next_on_line) {
   /* A keyword spelling in path position is a path segment (`data/list`,
      `crypto/type`). */
   if (!after_qual_slash && !followed_by_qual_slash) {
@@ -1168,10 +1186,26 @@ static int word_symbol(const bool *valid, const char *word,
       if (valid[KW_HIDING] && next && next->kind == KIND_LPAREN) return KW_HIDING;
       break;
     case KW_NAMED:
-      /* `named instance` only. */
+      /* `named instance` and `named resolve instance` only. */
       if (valid[KW_NAMED] && next && next->kind == KIND_WORD &&
-          strcmp(next->word, "instance") == 0) {
+          (strcmp(next->word, "instance") == 0 ||
+           strcmp(next->word, "resolve") == 0)) {
         return KW_NAMED;
+      }
+      break;
+    case KW_SYNTAX:
+      /* `import syntax web/html`: a module can be called `syntax` too. */
+      if (valid[KW_SYNTAX] && next_on_line && next &&
+          next->kind == KIND_WORD &&
+          strcmp(next->word, "as") != 0 && strcmp(next->word, "hiding") != 0) {
+        return KW_SYNTAX;
+      }
+      break;
+    case KW_RESOLVE:
+      /* `resolve instance` only. */
+      if (valid[KW_RESOLVE] && next && next->kind == KIND_WORD &&
+          strcmp(next->word, "instance") == 0) {
+        return KW_RESOLVE;
       }
       break;
     case KW_SCOPED:
@@ -1497,7 +1531,8 @@ static bool scan_token(Scanner *s, TSLexer *lexer, TokenClass *out) {
       if (!is_word_start(peekc(s, lexer))) return false;
       size_t len = 0;
       scan_word_rest(s, lexer, out->word, &len);
-      out->word[len] = 0;
+      scan_literal_path(s, lexer, out->word, &len);
+    out->word[len] = 0;
       out->symbol = TYPE_NAME_LITERAL;
       return true;
     }
@@ -1514,6 +1549,7 @@ static bool scan_token(Scanner *s, TSLexer *lexer, TokenClass *out) {
     if (len + 1 < MAX_WORD) out->word[len++] = c1;
     mark(s, lexer);
     scan_word_rest(s, lexer, out->word, &len);
+    scan_literal_path(s, lexer, out->word, &len);
     out->word[len] = 0;
     out->symbol = SYMBOL_LITERAL;
     return true;
@@ -1955,7 +1991,15 @@ static void open_blocks(Scanner *s, int symbol, uint32_t tok_col,
     /* `type instance F a = b` is an equation. In `named instance n: ...` the
        header starts at `named`. */
     if (s->prev_symbol == KW_TYPE) break;
-    expect_body(s, s->prev_symbol == KW_NAMED ? s->prefix_col : tok_col, false);
+    expect_body(s,
+                s->prev_symbol == KW_NAMED || s->prev_symbol == KW_RESOLVE
+                    ? s->prefix_col
+                    : tok_col,
+                false);
+    break;
+  case KW_RESOLVE:
+    if (s->prev_symbol == KW_NAMED) break; /* the header starts at `named` */
+    s->prefix_col = (uint16_t)tok_col;
     break;
   case KW_NAMED:
   case KW_UNSAFE:
@@ -2095,10 +2139,11 @@ bool tree_sitter_cinch_external_scanner_scan(void *payload, TSLexer *lexer,
      otherwise an implicit block opens zero-width at the first declaration's
      column. Inner attributes are ordinary block items. */
   if (!s->root_open) {
-    s->root_open = true;
     s->at_boundary = true;
     s->prev_symbol = -1;
-    if (peekc(s, lexer) != '{' && valid_symbols[LAYOUT_OPEN]) {
+    /* A `{` can start a `{-` comment as well; what follows that decides. */
+    s->root_open = peekc(s, lexer) != '{';
+    if (s->root_open && valid_symbols[LAYOUT_OPEN]) {
       push_frame(s, FRAME_BLOCK, (uint16_t)s->cur_col);
       s->bang_pending = false;
       s->marks.on = true;
@@ -2164,9 +2209,14 @@ bool tree_sitter_cinch_external_scanner_scan(void *payload, TSLexer *lexer,
     return true;
   }
 
+  s->root_open = true;
   if (!s->machine_done) {
     /* Input start: the machine for this token could not run in an earlier
-       lookahead. It queues no virtual tokens here. */
+       lookahead. It queues no virtual tokens here. The root block opened
+       before any leading comments, and this token gives its column. */
+    if (s->n_frames == 1 && s->frames[0].kind == FRAME_BLOCK) {
+      s->frames[0].col = (uint16_t)tok_col;
+    }
     layout_machine(s, &tc, tok_col, tok_line);
   }
   note_token(s, &tc, tok_line_start, tok_col);
@@ -2187,7 +2237,13 @@ bool tree_sitter_cinch_external_scanner_scan(void *payload, TSLexer *lexer,
   if (tc.kind == KIND_WORD) {
     symbol = word_symbol(valid_symbols, tc.word,
                          next_tc.kind == KIND_EOF ? NULL : &next_tc,
-                         s->after_qual_slash, followed_by_qual_slash);
+                         s->after_qual_slash, followed_by_qual_slash,
+                         next_line == tok_line);
+  } else if (next_tc.kind == KIND_LPAREN) {
+    /* `%1 (A -> B)` is a type of its own. In `A %1 -> B` the multiplicity
+       belongs to the arrow. */
+    if (symbol == MULT_ONE && valid_symbols[CLOSURE_ONE]) symbol = CLOSURE_ONE;
+    if (symbol == MULT_AFF && valid_symbols[CLOSURE_AFF]) symbol = CLOSURE_AFF;
   }
 
   open_blocks(s, symbol, tok_col, tok_line, &next_tc, next_line);
