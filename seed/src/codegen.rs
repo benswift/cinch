@@ -5340,7 +5340,7 @@ fn scan_body(text: &str, units: &HashSet<String>, extra: Option<&str>) -> UnitSc
 fn recursive_units(units: &[EmittedUnit]) -> HashSet<String> {
     // Follow local edges explicitly; opaque external edges seed the
     // callback-capable set below rather than disappearing from the proof.
-    let defined: HashSet<&str> = units.iter().map(|u| u.name.as_str()).collect();
+    let defined = defined_units(units);
     let edges: HashMap<&str, Vec<&str>> = units
         .iter()
         .map(|u| {
@@ -5357,7 +5357,7 @@ fn recursive_units(units: &[EmittedUnit]) -> HashSet<String> {
         .collect();
     let indirect: HashSet<&str> = units
         .iter()
-        .filter(|u| u.scan.indirect || u.scan.externs)
+        .filter(|u| u.scan.indirect || calls_opaque(u, &defined))
         .map(|u| u.name.as_str())
         .collect();
     // A unit is recursive when it reaches itself, or when it reaches a
@@ -5395,6 +5395,16 @@ fn recursive_units(units: &[EmittedUnit]) -> HashSet<String> {
     out
 }
 
+fn defined_units(units: &[EmittedUnit]) -> HashSet<&str> {
+    units.iter().map(|u| u.name.as_str()).collect()
+}
+
+/// Whether the unit calls code whose body isn't here: an extern, or a unit
+/// that a linked object defines (the base artifact's, or a package's).
+fn calls_opaque(u: &EmittedUnit, defined: &HashSet<&str>) -> bool {
+    u.scan.externs || u.scan.callees.iter().any(|g| !defined.contains(g.as_str()))
+}
+
 /// The call-graph fixed point over the built units: every claim is
 /// transitive through direct calls, and `willreturn` excludes only the
 /// unit's own recursion (the rows gate which definitions restate the
@@ -5402,6 +5412,7 @@ fn recursive_units(units: &[EmittedUnit]) -> HashSet<String> {
 fn classify_units(units: &[EmittedUnit]) -> HashMap<String, UnitClass> {
     let mut out: HashMap<String, UnitClass> = HashMap::new();
     let recursive = recursive_units(units);
+    let defined = defined_units(units);
     // Compute `noreturn` as a control-flow-sensitive interprocedural fixed
     // point using each unit's pre-extracted compact CFG summary (immune to
     // `UnitSpill` disk spilling and without duplicating body strings in RAM).
@@ -5421,14 +5432,15 @@ fn classify_units(units: &[EmittedUnit]) -> HashMap<String, UnitClass> {
         }
     }
     for u in units {
-        let mem = if u.scan.writes {
+        let externs = calls_opaque(u, &defined);
+        let mem = if u.scan.writes || externs {
             MemClass::ReadWrite
         } else if u.scan.reads {
             MemClass::Read
         } else {
             MemClass::None
         };
-        let clean = !u.scan.faults && !u.scan.poison && !u.scan.indirect && !u.scan.externs;
+        let clean = !u.scan.faults && !u.scan.poison && !u.scan.indirect && !externs;
         let has_noundef_param = u.scan.has_noundef_param;
         // A body with no returning path contradicts both claims: it does
         // not return, so `willreturn` is false, and `speculatable` is
@@ -5440,7 +5452,7 @@ fn classify_units(units: &[EmittedUnit]) -> HashMap<String, UnitClass> {
             u.name.clone(),
             UnitClass {
                 mem,
-                externs: u.scan.externs,
+                externs,
                 recursive: recursive.contains(&u.name),
                 // LLVM IR forbids `speculatable` on any function that can exhibit UB on
                 // `undef`/`poison` inputs: a `noundef` parameter causes immediate UB if
@@ -5455,7 +5467,7 @@ fn classify_units(units: &[EmittedUnit]) -> HashMap<String, UnitClass> {
                 // The scan cannot see through an opaque call, and a
                 // fault path's `noreturn` never frees observably: only
                 // a body free of both can claim `nofree`.
-                nofree: !u.scan.frees && !u.scan.faults && !u.scan.externs && !u.scan.indirect,
+                nofree: !u.scan.frees && !u.scan.faults && !externs && !u.scan.indirect,
                 noreturn: is_noreturn,
             },
         );
