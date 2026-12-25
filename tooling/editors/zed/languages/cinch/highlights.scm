@@ -1,12 +1,6 @@
 ; Cinch highlight query for Zed (tree-sitter).
 ;
-; Node names come from tooling/tree-sitter-cinch/grammar.js. Comments are
-; not captured: the grammar keeps the comment token a hidden extra, so a
-; comment never becomes a node a query can match. The scanner has to see
-; comments as trivia for the minus and symbol rules, which is why they are
-; hidden. Zed colours them from the language server's `comment` semantic
-; tokens instead, so `semantic_tokens` must be on for Cinch (see
-; tooling/README.md).
+; Node names come from tooling/tree-sitter-cinch/grammar.js.
 
 [
   (kw_as)
@@ -188,3 +182,5 @@
   (constructor_path
     (constructor) @constructor)
   (identifier) @function)
+
+(comment) @comment

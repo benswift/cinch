@@ -47,8 +47,8 @@ module.exports = grammar({
   name: 'cinch',
 
   externals: ($) => [
-    // Comments are trivia (hidden, in extras).
-    $._comment,
+    // Comments are extras: they can stand between any two tokens.
+    $.comment,
 
     // Layout (virtual tokens inserted by the scanner; hidden).
     $._layout_open,
@@ -236,8 +236,8 @@ module.exports = grammar({
 
   // The scanner consumes whitespace and comments (it must see every
   // character for the tightness rules); these extras only smooth error
-  // recovery. Comments scan as hidden trivia tokens.
-  extras: ($) => [/[ \t\n\r]/, $._comment],
+  // recovery.
+  extras: ($) => [/[ \t\n\r]/, $.comment],
 
   // The scanner resolves the tightness rules (typing versus cons, module
   // qualification versus division, projection versus optics), so the

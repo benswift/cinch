@@ -229,7 +229,7 @@ tooling/check-real-files-parse.sh --core  # parse Core samples/goldens with zero
 tooling/check-real-files-parse.sh --surface
 ```
 
-- **Surface grammar (`tree-sitter-cinch/`):** targets [`specifications/surface-syntax-and-grammar.md`](../specifications/surface-syntax-and-grammar.md) and [`specifications/surface-grammar-local-amendments.md`](../specifications/surface-grammar-local-amendments.md). `src/scanner.c` ports `seed/src/lexer.rs` and `seed/src/layout.rs` to handle context-sensitive rules (kebab-case dashes vs minus, negative literals, `'a'` vs `'sym`, `$` operator runs, layout blocks, and balanced verbatim fragments). Comments stay scanner trivia so the LSP highlights them via semantic tokens.
+- **Surface grammar (`tree-sitter-cinch/`):** targets [`specifications/surface-syntax-and-grammar.md`](../specifications/surface-syntax-and-grammar.md) and [`specifications/surface-grammar-local-amendments.md`](../specifications/surface-grammar-local-amendments.md). `src/scanner.c` ports `seed/src/lexer.rs` and `seed/src/layout.rs` to handle context-sensitive rules (kebab-case dashes vs minus, negative literals, `'a'` vs `'sym`, `$` operator runs, layout blocks, and balanced verbatim fragments).
 - **Core grammar (`tree-sitter-cinch-core/`):** scannerless grammar targeting [`design/core-output.md`](../design/core-output.md) sections 4 and 10 (`source.cinch-core`, `.core`, `core 1` file signature, `--` line comments as named `comment` nodes).
 
 ### Known surface-grammar gaps
@@ -266,7 +266,7 @@ cargo build --release --manifest-path seed/Cargo.toml
 tooling/editors/zed/sync-grammar.sh
 ```
 
-Then in Zed: `zed: extensions` -> `Install Dev Extension` -> select `tooling/editors/zed`. Enable combined semantic tokens so LSP highlights comments and resolved symbols alongside Tree-sitter:
+Then in Zed: `zed: extensions` -> `Install Dev Extension` -> select `tooling/editors/zed`. Enable combined semantic tokens so LSP highlights resolved symbols alongside Tree-sitter:
 
 ```json
 { "languages": { "Cinch": { "semantic_tokens": "combined" } } }

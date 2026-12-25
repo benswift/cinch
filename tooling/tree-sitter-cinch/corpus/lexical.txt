@@ -233,6 +233,7 @@ after = 1
         (equals)
         (application
           (string_literal))))
+    (comment)
     (declaration
       (equation
         (identifier)

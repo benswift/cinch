@@ -156,6 +156,8 @@
 
 (attr_name) @attribute
 
+(comment) @comment
+
 [
   (lparen)
   (rparen)
