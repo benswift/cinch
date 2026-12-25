@@ -487,7 +487,17 @@ synthesize-repr-decls rspec =
         , DFun sp "represent-from" [([], EVar sp (rspec.repr-from-carrier-id))]
         ] in
   let dict-inst = DInstance sp (rspec.repr-implicit) (rspec.repr-id) [] dict-head dict-members in
-  [view-data] <> builder-decls <> [view-sig, view-fun] <> spec-decls <> [step-sig, step-fun, from-sig, from-fun, mat-sig, mat-fun, inj-sig, inj-fun, dict-inst]
+  [view-data] <> builder-decls <> [view-sig, view-fun] <> spec-decls <> walk-hints rspec <> [step-sig, step-fun, from-sig, from-fun, mat-sig, mat-fun, inj-sig, inj-fun, dict-inst]
+
+-- For a recursive target, `_proxy_step`, `_from_carrier` and `_materialize`
+-- go through the carrier with `view`. The termination check can't see that its
+-- result is smaller, so they are marked like a function of the user's would be.
+walk-hints: ReprSpec -> list/List Decl
+walk-hints rspec =
+  let walk = \name -> DInlineHint (rspec.repr-span) name (Ok "diverges")
+  in if any (\c -> any (\r -> r) (c.ctor-rec-flags)) (rspec.repr-ctors) then
+    [walk (rspec.repr-proxy-step-id), walk (rspec.repr-from-carrier-id), walk (rspec.repr-materialize-id)]
+  else []
 
 synthesize-builders: Span -> TypeExpr -> list/List ReprCtorSpec -> list/List Decl
 synthesize-builders sp carrier-ast ctors = case ctors of
