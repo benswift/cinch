@@ -141,7 +141,7 @@
 use crate::core::{
     child_slots, child_slots_imm, alpha_eq, ArithMode, ArithOp, BitOp, BitScanOp, BytesOp, CAlt,
     CmpOp, ConvMode, CPat, Class, Core, FnDef, GlobalId, IntOp, JoinId, LocalId, NatOp, PrimOp,
-    Program, ShiftOp, SimplifyReport, SymOp, symbol_has_module_prefix,
+    Program, ShiftOp, SimplifyReport, SymOp, WordOp, symbol_has_module_prefix,
 };
 use crate::types::Scalar;
 use std::collections::{HashMap, HashSet};
@@ -4872,6 +4872,18 @@ fn simplify_prim(e: &mut Core, scope: &Scope, tables: &Tables) -> bool {
                 Box::new(Core::Prim(PrimOp::Bit { ty, op: BitOp::And })),
                 vec![x.clone(), Core::Int(mask)],
             ))
+        }
+
+        // --- Tag tests of a niche type (`PrimOp::WordCmp`, `WordOp::TestMask`) ---
+        // Once a constructor without fields is inlined, these test a constant. The
+        // arm they rule out has to go, because it can match on that constant as if
+        // it were a block, and `crate::rc` can't count the fields of one.
+        (PrimOp::WordCmp { op: cop, unsigned }, [Core::Int(a), Core::Int(b)]) => {
+            let ty = if unsigned { Scalar::U64 } else { Scalar::I64 };
+            IntDomain::from_const(*a).eval_cmp(IntDomain::from_const(*b), ty, cop).map(Core::Bool)
+        }
+        (PrimOp::WordOp { op: WordOp::TestMask }, [Core::Int(a), Core::Int(mask)]) => {
+            Some(Core::Int(a & mask))
         }
 
         // --- Machine integer comparisons: constant folding, reflexive ops, and offset cancellation ---
