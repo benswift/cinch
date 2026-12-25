@@ -8783,7 +8783,23 @@ fn rewrite_webs_expr(
                             *rewritten += 1;
                             return;
                         }
-                        _ => {}
+                        // The web's one closure becomes its captured word, which
+                        // has no header to test.
+                        WebLowering::ObjPassthrough | WebLowering::RawPassthrough { .. } => {
+                            let mut body = raw_branches[0].1.clone();
+                            rewrite_webs_expr(
+                                &mut body,
+                                unit,
+                                ctx,
+                                known_web_envs,
+                                known_ctors,
+                                next_local,
+                                rewritten,
+                            );
+                            *e = body;
+                            *rewritten += 1;
+                            return;
+                        }
                     }
                 }
             }
