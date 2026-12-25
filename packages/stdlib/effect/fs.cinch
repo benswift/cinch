@@ -196,8 +196,15 @@ read p =
       r -> case close fd of
         _ -> r
 
+-- The size of the open file. A directory opens too, and `lseek` may answer a
+-- size close to 2^63 for one, so a read of no bytes goes first and refuses it.
+file-size: I64 -> [IO] Result sys/Error I64
+file-size fd = case sys/read fd (new 0) 0 0 of
+  Err e -> Err e
+  Ok _ -> lseek fd 0 seek-end
+
 file-bytes: I64 -> [IO] Result Error Bytes
-file-bytes fd = case lseek fd 0 seek-end of
+file-bytes fd = case file-size fd of
   Err e -> Err (fs-error-of-sys e)
   Ok size -> case bytes-of size of
     None -> Err IoError
