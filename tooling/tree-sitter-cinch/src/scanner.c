@@ -770,8 +770,35 @@ static bool scan_escape(Scanner *s, TSLexer *lexer) {
   }
 }
 
+/* The rest of a triple-quoted string, which can span lines. */
+static bool scan_triple_string(Scanner *s, TSLexer *lexer) {
+  unsigned quotes = 0;
+  while (!at_eof(s, lexer)) {
+    char c = peekc(s, lexer);
+    take(s, lexer, false);
+    if (c == '\\') {
+      if (!at_eof(s, lexer)) take(s, lexer, false);
+      quotes = 0;
+      continue;
+    }
+    quotes = c == '"' ? quotes + 1 : 0;
+    if (quotes == 3) {
+      mark(s, lexer);
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool scan_string(Scanner *s, TSLexer *lexer) {
   take(s, lexer, false); /* the opening quote */
+  if (peekc(s, lexer) == '"') {
+    take(s, lexer, false);
+    mark(s, lexer); /* the empty string, unless a third quote follows */
+    if (peekc(s, lexer) != '"') return true;
+    take(s, lexer, false);
+    return scan_triple_string(s, lexer);
+  }
   for (;;) {
     if (at_eof(s, lexer)) return false;
     char c = peekc(s, lexer);
