@@ -5026,9 +5026,12 @@ fn collect_global_and_lam_refs(e: &Core, out: &mut HashSet<String>) {
                 collect_global_and_lam_refs(&a.body, out);
             }
         }
+        Core::ClosureIs { closure, fn_id, .. } => {
+            out.insert(fn_id.to_string());
+            collect_global_and_lam_refs(closure, out);
+        }
         Core::DictProj(d, ..)
         | Core::Proj(d, _)
-        | Core::ClosureIs { closure: d, .. }
         | Core::ClosureEnv { closure: d, .. }
         | Core::Demand(d, _)
         | Core::BoxGet(d, _)
@@ -5099,9 +5102,14 @@ fn rewrite_global_and_lam_refs(e: &mut Core, renames: &HashMap<String, String>) 
                 rewrite_global_and_lam_refs(&mut a.body, renames);
             }
         }
+        Core::ClosureIs { closure, fn_id, .. } => {
+            if let Some(to) = renames.get(fn_id.as_str()) {
+                *fn_id = crate::core::GlobalId::from_interned((to.clone()).into());
+            }
+            rewrite_global_and_lam_refs(closure, renames);
+        }
         Core::DictProj(d, ..)
         | Core::Proj(d, _)
-        | Core::ClosureIs { closure: d, .. }
         | Core::ClosureEnv { closure: d, .. }
         | Core::Demand(d, _)
         | Core::BoxGet(d, _)
