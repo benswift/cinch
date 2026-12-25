@@ -353,24 +353,16 @@ dir-names dh out acc = case raw-fs-dir-next dh out of
       _ -> case buf-free out of
         _ -> Err IoError
     Some bs -> case from-bytes bs of
-      Some s -> dir-names dh out (insert-name s acc)
+      Some s -> dir-names dh out (s : acc)
       None -> case raw-fs-dir-close dh of
         _ -> case buf-free out of
           _ -> Err InvalidName
   0 -> case raw-fs-dir-close dh of
     _ -> case buf-free out of
-      _ -> Ok acc
+      _ -> Ok (sort acc)
   c -> case raw-fs-dir-close dh of
     _ -> case buf-free out of
       _ -> Err (fs-error-code c)
-
--- Insertion into the ascending listing.
-insert-name: String -> List String -> List String
-insert-name x xs = case xs of
-  Nil -> Cons x Nil
-  Cons y ys -> case x <= y of
-    True -> Cons x (Cons y ys)
-    False -> Cons y (insert-name x ys)
 
 -- =========================================================================
 -- Mockable fine-grained filesystem effect surface (`#[direct] effect Fs`)
