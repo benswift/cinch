@@ -6701,8 +6701,10 @@ fn tailcc_body(unit: &str) -> String {
 /// was the buffer-only twin `(ptr, i64, ptr)`, and `CINCHTL2` is the
 /// register twin `(ptr, i64, i64 x tail_regs)`, so a caller never enters a
 /// twin of the other shape (an object built by an older compiler takes the
-/// ordinary call instead).
-const TAIL_APPLY_MAGIC: u64 = 0x4349_4e43_4854_4c32;
+/// ordinary call instead). `CINCHTL3` has the same twin, and the word after
+/// it is the twin's distance from the stub in place of its address, so the
+/// code needs no relocation when the program is loaded.
+const TAIL_APPLY_MAGIC: u64 = 0x4349_4e43_4854_4c33;
 
 /// Words a guaranteed unknown tail call may pass: the thread-local
 /// argument buffer's length.
@@ -7803,16 +7805,17 @@ fn clo_def(reg: &Registry, name: &str, arity: usize) -> String {
 /// call's intermediate result is consumed by the `__apply` that receives
 /// the rest.
 fn stub_def(reg: &Registry, name: &str, arity: usize) -> String {
-    // The C entry the runtime and `__apply` call, carrying the `tailcc`
-    // twin's address in its prefix data, and the twin itself.
+    // The C entry the runtime and `__apply` call, carrying the distance to
+    // its `tailcc` twin in its prefix data, and the twin itself.
     let app = stub_def_with(reg, name, arity, false);
     if !reg.tail_apply {
         return app;
     }
     let tapp = stub_def_with(reg, name, arity, true);
     let prefix = format!(
-        " prefix <{{ i64, i64 }}> <{{ i64 {TAIL_APPLY_MAGIC}, i64 ptrtoint (ptr @{} to i64) }}>",
-        quote(&format!("{name}.tapp"))
+        " prefix <{{ i64, i64 }}> <{{ i64 {TAIL_APPLY_MAGIC}, i64 sub (i64 ptrtoint (ptr @{} to i64), i64 ptrtoint (ptr @{} to i64)) }}>",
+        quote(&format!("{name}.tapp")),
+        quote(&format!("{name}.app"))
     );
     let marker = format!("define i64 @{}(ptr %self, i64 %argc, ptr %argv)", quote(&format!("{name}.app")));
     let app = app.replacen(&marker, &format!("{marker}{prefix}"), 1);
@@ -18581,7 +18584,7 @@ impl CoreEmitter<'_, '_> {
                         let tw = self.b.reg();
                         self.b.line(&format!("{tw} = load i64, ptr {tp}"));
                         let twin = self.b.reg();
-                        self.b.line(&format!("{twin} = inttoptr i64 {tw} to ptr"));
+                        self.b.line(&format!("{twin} = getelementptr i8, ptr {code}, i64 {tw}"));
                         let words: Vec<String> = (0..regs)
                             .map(|i| format!(", i64 {}", vals.get(i).map_or("poison", String::as_str)))
                             .collect();
