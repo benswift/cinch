@@ -8253,6 +8253,20 @@ fn rewrite_flattened_body(
             Box::new(rewrite_flattened_body(d, flat_slots, lmap, next_local)),
             *c,
         ),
+        Core::LazyInit(v, d) => Core::LazyInit(
+            lmap.get(v).copied().unwrap_or(*v),
+            Box::new(rewrite_flattened_body(d, flat_slots, lmap, next_local)),
+        ),
+        Core::BoxInit(v, d, c) => Core::BoxInit(
+            lmap.get(v).copied().unwrap_or(*v),
+            Box::new(rewrite_flattened_body(d, flat_slots, lmap, next_local)),
+            *c,
+        ),
+        Core::RefSet(v, d, c) => Core::RefSet(
+            lmap.get(v).copied().unwrap_or(*v),
+            Box::new(rewrite_flattened_body(d, flat_slots, lmap, next_local)),
+            *c,
+        ),
         other => other.clone(),
     }
 }
