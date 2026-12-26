@@ -80,6 +80,7 @@ module Text.Lex where
   export Lexed, LexedTokens, LexedFail
   export eq-token, token-kind-name, render-token, chars-bytes, bytes-slice
   export lex-source, lex-source-slice, lex-tokens, lex-window-reversed, layout-tokens
+  export declaration-start, layout-declarations
 
 
   -- ---------------------------------------------------------------------------
@@ -1481,8 +1482,45 @@ module Text.Lex where
     -- fields: out, stack, prev, pending-span, pending-is-let, with-paren-pending,
     -- supply-close-pending
 
+  data LayoutResult where
+    LaidOut :: Lay -> LayoutResult
+    LayoutError :: Span -> LexErrorKind -> LayoutResult
+
   layout-tokens :: List LToken -> Lexed
-  layout-tokens toks = layout-run toks (Lay Nil Nil None None False False False)
+  layout-tokens toks = case layout-run toks (Lay Nil Nil None None False False False) of
+    LayoutError sp k -> LexedFail sp k
+    LaidOut lay -> LexedTokens (reverse (lay-out lay))
+
+  -- Preview the actual word. Virtual delimiters inserted before it
+  -- inherit its entire span, including the end byte. A keyword such as
+  -- `in` can change layout before the ordinary line-start rules run.
+  declaration-start :: Bytes -> Nat -> Nat -> Nat -> Option Span
+  declaration-start b offset i line =
+    case lex-word (Scan b i line 3 True None) of
+      Tok1 end word | not (is-in-tok word) -> Some (Span (offset + i) (offset + scan-off end) line 3)
+      other -> None
+
+  -- A continuation resumes just inside an implicit module at column
+  -- three. At a proposed cut, require normal line-start processing to
+  -- insert a separator with exactly that frame remaining. Only then can
+  -- the worker locally end its declaration list. Never detach an attribute
+  -- from its target or accept a pending layout opener at a cut.
+  layout-declarations :: Bool -> Option Span -> List LToken -> Option (List LToken)
+  layout-declarations first next toks =
+    let stack = if first then Nil else Cons (FImplicit 3 False) Nil in
+    case layout-run toks (Lay Nil stack None None False False False) of
+      LayoutError sp k -> None
+      LaidOut lay -> case next of
+        None -> Some (reverse (lay-out lay))
+        Some sp -> case line-start lay sp of
+          Lay (Cons sep (Cons prior rest)) (Cons (FImplicit 3 False) Nil) prev None pi wp sc ->
+            (case lt-token prior of
+              TAttr text -> None
+              other -> if lt-virtual sep && is-tok-punct (lt-token sep) ";" then
+                let closed = Cons (virtual-tok sp (TPunct "}")) (Cons sep (Cons prior rest)) in
+                Some (reverse (Cons (LTok sp False TEOF) closed))
+                else None)
+          other -> None
 
   virtual-tok :: Span -> Token -> LToken
   virtual-tok sp t = LTok sp True t
@@ -1599,15 +1637,15 @@ module Text.Lex where
   -- The per-token loop. `check` says whether this token is eligible
   -- for the line-start `;`/`}` logic (the first item of a block is
   -- not).
-  layout-run :: List LToken -> Lay -> Lexed
+  layout-run :: List LToken -> Lay -> LayoutResult
   layout-run toks lay = case toks of
     -- Without an end-of-input token the pass ends as the compiler's
     -- does: unclosed implicit blocks stay open and the stream passes
     -- through (end of input is what closes them).
-    Nil -> LexedTokens (reverse (lay-out lay))
+    Nil -> LaidOut lay
     Cons tok rest -> layout-step rest tok lay
 
-  layout-step :: List LToken -> LToken -> Lay -> Lexed
+  layout-step :: List LToken -> LToken -> Lay -> LayoutResult
   layout-step rest tok lay =
     let sp-tok = lt-span tok in
     let kind = lt-token tok in
@@ -1627,7 +1665,7 @@ module Text.Lex where
               let l1 = push-tok tok (push-frame (clear-pend base) (FDelim DBrace (if pi then 3 else 0))) in
               layout-run rest (set-prev l1 sp-tok)
             else if shallow-top s sp-tok then
-              LexedFail sp-tok (LayoutTooShallow (frame-col (top-frame s)))
+              LayoutError sp-tok (LayoutTooShallow (frame-col (top-frame s)))
             else
               let l1 = push-tok (virtual-tok sp-tok (TPunct ("{")))
                     (push-frame (clear-pend base) (FImplicit (span-col sp-tok) pi)) in
@@ -1646,30 +1684,30 @@ module Text.Lex where
   -- The tail of the per-token logic after the pending-block handling:
   -- the special token kinds, then the line-start logic, then the
   -- opener bookkeeping.
-  layout-cont :: List LToken -> LToken -> Lay -> Bool -> Bool -> Bool -> Lexed
+  layout-cont :: List LToken -> LToken -> Lay -> Bool -> Bool -> Bool -> LayoutResult
   layout-cont rest tok lay check with-group-open explicit-in =
     let sp-tok = lt-span tok in
     let kind = lt-token tok in
     if is-eof kind then
       let closed = close-all-implicit lay sp-tok in
-      LexedTokens (reverse (lay-out (push-tok tok closed)))
+      LaidOut (push-tok tok closed)
     else if is-closer kind then
       let l1 = close-all-implicit lay sp-tok in
       case lay-stack l1 of
         Cons f fs ->
-          if is-implicit f then LexedFail sp-tok MismatchedDelimiter
+          if is-implicit f then LayoutError sp-tok MismatchedDelimiter
           else if not (eq-delim (frame-delim f) (closer-delim kind)) then
-            LexedFail sp-tok MismatchedDelimiter
+            LayoutError sp-tok MismatchedDelimiter
           else if frame-flag f == 2 || frame-flag f == 3 then
             layout-run rest
               (set-prev (set-supply (push-tok tok (pop-frame l1)) True) sp-tok)
           else layout-run rest (set-prev (push-tok tok (pop-frame l1)) sp-tok)
-        Nil -> LexedFail sp-tok MismatchedDelimiter
+        Nil -> LayoutError sp-tok MismatchedDelimiter
     else if is-in-tok kind && explicit-in then
       layout-run rest (set-prev (push-tok tok lay) sp-tok)
     else if is-in-tok kind then
       case find-let-frame (lay-stack lay) of
-        None -> LexedFail sp-tok (in-error-kind (has-delim (lay-stack lay)))
+        None -> LayoutError sp-tok (in-error-kind (has-delim (lay-stack lay)))
         Some let-at ->
           let l1 = pop-to-let lay let-at sp-tok in
           layout-run rest (set-prev (push-tok tok l1) sp-tok)

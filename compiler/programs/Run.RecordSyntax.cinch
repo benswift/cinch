@@ -16,6 +16,9 @@ module Main where
     EVar sp name -> name
     ECon sp name args -> "constructor(" <> name <> ":" <> expression args <> ")"
     EBin sp op left right -> "(" <> expression left <> op <> expression right <> ")"
+    ECase sp value alts -> "case@" <> nat-to-string (span-start sp) <> "(" <> expression value <> ":" <> expression alts <> ")"
+    EAlt sp pat body rest -> pattern pat <> "=" <> expression body <> ";" <> expression rest
+    EAltsEnd sp -> ""
     EApp sp function argument -> "apply(" <> expression function <> ":" <> expression argument <> ")"
     ELitInt sp digits -> digits
     ELitStr sp text -> "string(" <> text <> ")"
@@ -42,6 +45,7 @@ module Main where
   declarations values = case values of
     Nil -> ""
     Cons (DFun sp name equations) rest -> clauses name equations <> declarations rest
+    Cons (DInlineHint sp name hint) rest -> "hint=" <> name <> "\n" <> declarations rest
     Cons (DUnmodeled sp text) rest -> "unmodeled=" <> text <> "\n" <> declarations rest
     Cons other rest -> declarations rest
   modules :: List Module -> String

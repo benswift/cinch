@@ -581,6 +581,38 @@ fn parallel_parse_preserves_source_order_spans_and_recovery() {
     );
     assert_eq!(run(&source, 0), expected);
 
+    // A lone CR bypasses speculative sectioning. Replace the first LF
+    // with it to compare against whole-source layout at identical offsets.
+    let compare_whole = |source: &str, status: i32| {
+        let expected = run(&source.replacen('\n', "\r", 1), status);
+        let got = run(source, status);
+        assert_eq!(got, expected, "windowed and whole-source parsing differ");
+        got
+    };
+    // These cuts close nested case blocks. The last job has to use the
+    // right-associative operator imported in the first window.
+    let grouped = format!(
+        "module Groups where\n  import Algebra.Semigroup\n  a = 1\n{pad}  b x = case x of\n    y -> y\n{pad}  c = 1 <> 2 <> 3\n{pad}  d = \"λ\"\n"
+    );
+    let report = compare_whole(&grouped, 0);
+    assert_eq!(report, format!(
+        "Groups 0 {} 1\na[]=1\nb[x;]=case@{}(x:y=y;)\nc[]=(1<>(2<>3))\nd[]=string(λ)\n",
+        grouped.len(), grouped.find("case x").unwrap()
+    ));
+
+    // These apparent declaration starts instead continue an expression,
+    // a let block, or the declaration following an attribute.
+    let parens = format!("module P where\n  a = (f\n{pad}  x)\n{pad}  b = 2\n");
+    assert!(compare_whole(&parens, 0).contains("a[]=apply(f:x)"));
+    let binding = format!("module L where\n  a = let\n    x = 1\n{pad}  in x\n{pad}  b = 2\n");
+    assert!(compare_whole(&binding, 0).ends_with("b[]=2\n"));
+    let hint = format!("module H where\n  a = 1\n{pad}  #[inline(never)]\n  b = 2\n{pad}  c = 3\n");
+    assert!(compare_whole(&hint, 0).contains("hint=b\nb[]=2"));
+    let late = format!("module I where\n  a = 1\n{pad}  import Algebra.Semigroup\n{pad}  b = 1 <> 2 <> 3\n");
+    assert!(compare_whole(&late, 0).contains("b[]=(1<>(2<>3))"));
+    let broken = format!("module B where\n  a = 1\n{pad}  broken =\n{pad}  c = 3\n");
+    assert!(compare_whole(&broken, 4).contains("unmodeled=broken ="));
+
     // Proposed cuts inside nested block comments must be retried, both
     // before a column-three word and before a column-one module keyword.
     let hidden = format!("module A where\n  {{- {{- {pad}  hidden = 3\n{pad}  stillHidden = 4\n-}} -}}\n  ok = 5\n");

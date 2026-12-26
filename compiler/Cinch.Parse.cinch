@@ -37,7 +37,8 @@ module Cinch.Parse where
                    Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TTickName, TTickType, TWord, TPrimFrag,
                    TPunct, TAttr, TEOF, LToken, mk-ltoken, lt-span, lt-virtual, lt-token,
                    Lexed, LexedTokens, LexedFail, LexErrorKind, lex-error-message,
-                   lex-source, lex-source-slice, lex-window-reversed, layout-tokens, bytes-slice)
+                   lex-source, lex-source-slice, lex-window-reversed, layout-tokens, bytes-slice,
+                   declaration-start, layout-declarations)
   import Text.Parse (ParseOutcome, Parsed, Failed, ParseErrorBundle, Bundle,
                      ParseError, EFail)
   import Text.Scan (string-index-of, string-take, string-drop, string-strip, string-split-on, string-starts-with, string-ends-with)
@@ -786,14 +787,15 @@ module Cinch.Parse where
         None -> []
         Some part -> reverse (part : acc)
 
-  -- Large modules expose lexical work to idle thieves too. Slices cut
-  -- inside a literal, comment, attribute or primitive fail independently.
-  -- Retry the unsplit module in that case, before running layout.
+  -- Keep the first piece small because it establishes the module scope
+  -- before parallel parsing can start. Later pieces amortize scheduling
+  -- over 32 KiB. These are speculative cuts, also usable for lexing alone
+  -- when a declaration depends on its neighbours.
   lex-pieces :: Bytes -> Nat -> Nat -> Nat -> Nat -> List Section -> List Section
   lex-pieces b i line start first acc =
     if i < bytes-len b then
       (if bytes-get b i == 10 then
-         (if i >= start + 32768 && i + 3 < bytes-len b
+         (if i >= start + (if start == 0 then 8192 else 32768) && i + 3 < bytes-len b
              && bytes-get b (i + 1) == 32 && bytes-get b (i + 2) == 32
              && bytes-get b (i + 3) >= 97 && bytes-get b (i + 3) <= 122 then
             (case section b start first (i + 1) True of
@@ -830,9 +832,8 @@ module Cinch.Parse where
     end : rest | more -> end : mk-ltoken (sp-of end) False (TWord "module") : rest
     other -> tokens
 
-  section-raw :: Bytes -> Nat -> Nat -> Bool -> Option (List LToken)
-  section-raw b start line more =
-    let pieces = if bytes-len b > 65536 then lex-pieces b 0 line 0 line [] else [] in
+  section-raw :: Bytes -> Nat -> Nat -> Bool -> List Section -> Option (List LToken)
+  section-raw b start line more pieces =
     let chunks = case pieces of
           [] -> None
           last : rest ->
@@ -864,16 +865,123 @@ module Cinch.Parse where
   parse-section part interfaces = case part of
     Section start line text more ->
       let b = string-to-bytes text in
-      case section-raw b start line more of
+      let pieces = if bytes-len b > 65536 then lex-pieces b 0 line 0 line [] else [] in
+      case parse-pieces b start more pieces interfaces of
+        Some result -> Some result
+        None -> case section-raw b start line more pieces of
+          None -> None
+          Some raw -> case layout-tokens raw of
+            LexedFail sp k -> None
+            LexedTokens toks -> parse-section-tokens toks (Source start b) more interfaces
+
+  parse-section-tokens :: List LToken -> Source -> Bool -> HashMap String Module -> Option SectionParse
+  parse-section-tokens toks src more interfaces = case toks of
+    t : rest | is-word-t (lt-token t) "module" && span-col (sp-of t) == 1 ->
+      case split-module-header-end rest (source-end src) of
+        Some (finish, tail) | section-end more tail -> parse-section-body toks src more interfaces
+        other -> None
+    other -> None
+
+  -- The lexer windows are already in reverse source order. Pair each
+  -- with the actual span of the following name while reversing them.
+  record DeclWindow where
+    part :: Section
+    next :: Option Span
+
+  decl-windows :: Bytes -> Nat -> List Section -> Option Span -> List DeclWindow -> List DeclWindow
+  decl-windows b offset pieces next acc = case pieces of
+    [] -> []
+    part : rest ->
+      let pending = DeclWindow part next : acc in
+      if part.offset == 0 then pending
+      else case declaration-start b offset (part.offset + 2) part.line of
+        None -> []
+        Some sp -> decl-windows b offset rest (Some sp) pending
+
+  -- Parse the leading window once for imports and operator scope. Each
+  -- remaining worker owns its bytes and tokens through layout and parsing.
+  -- If any window could affect the header, retry with whole-module layout.
+  parse-pieces :: Bytes -> Nat -> Bool -> List Section -> HashMap String Module -> Option SectionParse
+  parse-pieces b offset more pieces interfaces =
+    case decl-windows b offset pieces None [] of
+      DeclWindow first (Some next) : jobs ->
+        let prefix = string-to-bytes (first.text) in
+        case lex-window-reversed prefix offset (first.line) True of
+          None -> None
+          Some raw -> case layout-declarations True (Some next) (reverse raw) of
+            None -> None
+            Some (t : rest) -> case parse-section-tokens (t : rest) (Source offset b) False interfaces of
+              None -> None
+              Some (SectionParse header fixes body) ->
+                let results = parMap (\job -> parse-decl-window offset more fixes job) jobs in
+                let sp = sp-of t in
+                case assemble-decls sp results of
+                  None -> None
+                  Some tail ->
+                    let full = Span (span-start sp) (offset + bytes-len b) (span-line sp) (span-col sp) in
+                    let tree = prepend-decls sp (module-decls body) tail in
+                    Some (SectionParse (Module full (header.name) (header.decls)) fixes (Module full (body.name) tree))
+            Some [] -> None
+      other -> None
+
+  parse-decl-window :: Nat -> Bool -> List (String, Fix) -> DeclWindow -> Option (List Decl)
+  parse-decl-window offset more fixes job = case job of
+    DeclWindow (Section start line text continued) next ->
+      let b = string-to-bytes text in
+      let base = offset + start in
+      let boundary = more && not continued in
+      case lex-window-reversed b base line continued of
         None -> None
-        Some raw -> case layout-tokens raw of
-          LexedFail sp k -> None
-          LexedTokens toks -> case toks of
-            t : rest | is-word-t (lt-token t) "module" && span-col (sp-of t) == 1 ->
-              case split-module-header-end rest (start + bytes-len b) of
-                Some (finish, tail) | section-end more tail -> parse-section-body toks (Source start b) more interfaces
+        Some raw -> case layout-declarations False next (reverse (with-boundary boundary raw)) of
+          None -> None
+          Some toks -> case split-module-body-end toks (base + bytes-len b) 1 of
+            Some (finish, tail) | section-end boundary tail && no-fixity-declarations toks ->
+              case decls-loop toks (Source base b) fixes [] of
+                -- Recovery can copy through a virtual closing brace whose
+                -- span belongs to the next window. Retry with full source.
+                POk ds rest | section-end boundary rest && local-declarations ds && decls-unmodeled ds == 0 -> Some ds
                 other -> None
             other -> None
+
+  -- The preliminary pass scans all tokens, including quoted syntax.
+  no-fixity-declarations :: List LToken -> Bool
+  no-fixity-declarations toks = case scan-fixities toks of
+    [] -> True
+    other -> False
+
+  -- These declarations cannot change imports, exports or fixities.
+  -- In particular, operator signatures and equations require a retry.
+  local-declarations :: List Decl -> Bool
+  local-declarations ds = case ds of
+    [] -> True
+    d : rest -> local-declaration d && local-declarations rest
+
+  local-declaration :: Decl -> Bool
+  local-declaration d = case d of
+    DSig sp name ty -> not (is-operator-name name)
+    DFun sp name equations -> not (is-operator-name name)
+    DForeign sp direction abi symbol name ty -> not (is-operator-name name)
+    DData sp name params constructors -> True
+    DRecord sp name params fields -> True
+    DInstance sp is-impl name params cls members -> True
+    DPrim sp name ty check bodies -> True
+    DInlineHint sp name hint -> True
+    other -> False
+
+  -- Build the final spine directly, without flattening and reversing
+  -- the complete declaration list on the joining thread.
+  assemble-decls :: Span -> List (Option (List Decl)) -> Option Decl
+  assemble-decls sp results = case results of
+    [] -> Some (DDeclsEnd sp)
+    None : rest -> None
+    Some ds : rest -> case assemble-decls sp rest of
+      None -> None
+      Some tail -> Some (prepend-decls sp ds tail)
+
+  prepend-decls :: Span -> List Decl -> Decl -> Decl
+  prepend-decls sp ds tail = case ds of
+    [] -> tail
+    d : rest -> DDecl sp d (prepend-decls sp rest tail)
 
   parse-section-body :: List LToken -> Source -> Bool -> HashMap String Module -> Option SectionParse
   parse-section-body toks src more interfaces = case scan-fixities toks of

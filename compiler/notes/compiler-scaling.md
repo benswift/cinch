@@ -669,15 +669,12 @@ table. Explicit fixity declarations, different tables, ambiguous cuts
 and errors use the original whole-source path. This preserves diagnostics
 and forward imports but can duplicate work on those inputs.
 
-For modules over 64 KiB, a second `parMap` offers raw lexing jobs to the
-same pool. It looks for a lowercase word at column three after at least
-32 KiB. Workers return reversed token lists, which are prepended in reverse
-source order to avoid repeated appends. A failed cut retries the module
-unsplit. Layout sees a single ordered stream, so indentation, delimiters
-and `let` scopes can cross lexical windows. Layout and declaration parsing
-remain sequential within each module. Bundles under 4 KiB bypass the scan.
+Bundles under 4 KiB bypass the scan. The first implementation in
+`e0d6278cb` also split raw lexing for modules over 64 KiB, then joined
+the tokens before layout. The declaration benchmark below measures the
+subsequent change to process layout and declarations in parallel too.
 
-### Measurement
+### Module and lexer benchmark
 
 Run `python3 tooling/bench_compiler_parsing.py --workers 1 2 4 --samples 3`
 after bootstrap. The script builds a parser-only executable with the
@@ -717,6 +714,63 @@ allocations fell from 30.02 GB to 26.65 GB, with zero leaked blocks.
 Peak live memory remained about 749 MB. The parser timings above exclude
 type checking, lowering and code generation. They do not predict scaling
 of the full compilation or of hosts with more than four cores.
+
+### Work stealing within a module
+
+For modules larger than 64 KiB, the parser proposes cuts before words at
+column three. It looks for the first cut after 8 KiB and subsequent cuts
+after 32 KiB. Parsing the first window establishes the module name, imports
+and provisional operator scope. A nested `parMap` gives each remaining
+window to the same worker pool for lexing, layout and declaration parsing.
+Each worker can release its tokens when it finishes. The join builds the
+declaration spine in source order without concatenating token streams.
+
+A cut must pass three checks.
+
+1. The lexer finishes outside a comment, literal or primitive fragment.
+   The preview of the next word supplies the exact byte range for virtual
+   delimiters and rules out `in`, which has special layout behavior.
+2. The normal indentation rules insert a virtual semicolon with only
+   the implicit module block left on the stack. No opener can be pending
+   and no attribute can be waiting for its target.
+3. The worker consumes its entire group. Only declarations known to leave
+   the header unchanged are accepted. A late import, export, operator
+   declaration or recovery node triggers whole-module parsing. The original
+   parallel lexer remains available on that path.
+
+The initial source scan, the first window, final assembly and fixity
+validation still impose serial work. One long declaration cannot be split
+by this scheme. Speculation can duplicate work when a later window fails.
+
+#### Declaration benchmark
+
+The baseline is `e0d6278cb`, which already parallelized lexing. Both
+parser probes were built with its Stage 3 compiler, pinned runtime and
+Clang at `-O2`. The table shows median elapsed seconds on a four-CPU
+quota. Each worker count had 21 paired trials for the single module
+and five for each other input. The compiler input is the 7,074,218-byte
+bundle from that revision. The last column compares one and four workers
+on the new parser.
+
+| Parser input | Old 1 | Old 2 | Old 4 | New 1 | New 2 | New 4 | Scaling |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| One module, 12,000 functions | 1.087 | 0.849 | 0.668 | 1.217 | 0.779 | 0.492 | 2.47× |
+| 128 modules, 120 functions each | 1.166 | 0.779 | 0.432 | 1.131 | 0.814 | 0.424 | 2.66× |
+| Compiler, 87 modules | 8.539 | 5.086 | 3.465 | 8.125 | 5.032 | 3.302 | 2.46× |
+
+For the single module, the new parser finished sooner in 18 of 21 pairs
+at four workers and 13 of 21 at two. Its one-worker median regressed
+by 12%, and it won only 5 of those 21 pairs. On four workers the median
+fell by 26%. The balanced modules were individually below the size
+threshold. Their two-worker median rose by 4.5%. Differences of a few
+percent on these short runs should be interpreted cautiously.
+
+Separate instrumented runs at four workers recorded six steals across
+27 declaration jobs for the single module. Peak live parser memory on
+that input fell from 52.6 MB to 25.6 MB. Cumulative allocations remained
+about 459 MB. On the compiler bundle, peak live parser memory fell from
+148 MB to 126 MB and cumulative allocations increased by about 5 MB
+out of 3.20 GB. The counts depend on scheduling.
 
 ## Remaining costs
 
