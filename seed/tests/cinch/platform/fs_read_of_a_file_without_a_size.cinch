@@ -1,6 +1,4 @@
 -- expect: run 0
--- Stage 3 links the pinned library, which doesn't have the fix yet.
--- expect-broken: stage3
 -- `lseek` can't find the size of a file in Linux's `/proc`. Other systems have
 -- no such file.
 import data/bytes as bytes
