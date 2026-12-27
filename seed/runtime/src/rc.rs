@@ -94,19 +94,19 @@
 //!
 //! # Marking
 //!
-//! [`cinch_mark_mt`] is a pointer-reversal walk too, over live blocks,
-//! and also needs no memory beyond them. A block's count must survive the
-//! walk (it only changes sign), so there is no field for a resume cursor.
-//! Instead the slot through which the walk descended holds the parent
-//! link tagged with [`MARK_LINK`] in its low two bits, a pattern no
+//! [`cinch_mark_mt`] uses a fixed local stack, then pointer reversal
+//! over live blocks. A block's count must survive the walk (it only
+//! changes sign), so there is no header field for a resume cursor.
+//! The slot through which the walk descended holds the parent
+//! link tagged with [`MARK_LINK`] in its low three bits, a pattern no
 //! scanned slot otherwise holds (a block word has its low three bits
 //! clear, an immediate its low bit set). Returning to a block, the walk
-//! finds that slot by scanning down from the top for the tag, restores
-//! the child's word in it, and resumes below it. Finding the slot costs
-//! the counted slots above it, so a block of `w` scanned words costs at
-//! most `w^2 / 2` extra reads in all; every block a map covers inline has
-//! at most 16 words, and a constructor with one counted child (a list
-//! cell) costs one. A block is marked when the walk first reaches it,
+//! restores the child's word and resumes below it. A small second
+//! stack records the slot for wide blocks alone, so even below a long
+//! list spine a nested array normally takes linear time. Narrow blocks
+//! and wide blocks beyond that stack scan down from the top for the
+//! tag, at worst `w^2 / 2` extra reads for `w` counted words.
+//! A block is marked when the walk first reaches it,
 //! before its children, so a shared child or a cycle through a scanned
 //! slot is visited once.
 //!
@@ -147,6 +147,11 @@ fn untag_block(word: i64) -> i64 {
 /// Local stack capacity for [`cinch_mark_mt`]'s fast path before spilling
 /// deeper subtrees to O(1)-stack pointer reversal.
 const MARK_STACK: usize = 64;
+
+// Keep return cursors for wide blocks even when a deep spine has
+// exhausted the ordinary mark stack.
+const WIDE_MARK_STACK: usize = 8;
+const NARROW_WORDS: usize = 16;
 
 /// Low `RC_BITS` mask for in-place header count updates (`RC_SHIFT == 0`
 /// is asserted in `block_kinds.rs`).
@@ -694,6 +699,8 @@ pub unsafe extern "C" fn cinch_mark_mt(word: i64) {
 unsafe fn mark_mt_pointer_reversal(root: *mut u8, mut h: u64) {
     let mut cur = root;
     let mut parent: *mut u8 = std::ptr::null_mut();
+    let mut wide_slots = [0usize; WIDE_MARK_STACK];
+    let mut wide_depth = 0usize;
     // The slots of `cur` still to visit, or `None` on a fresh visit.
     let mut resume: Option<usize> = None;
     loop {
@@ -718,6 +725,14 @@ unsafe fn mark_mt_pointer_reversal(root: *mut u8, mut h: u64) {
                 if unsafe { is_leaf_block(c, ch) } {
                     continue;
                 }
+                // Count every pending wide parent, including overflow.
+                // Its word count is unchanged when we unwind the link.
+                if scan.words() > NARROW_WORDS {
+                    if let Some(cursor) = wide_slots.get_mut(wide_depth) {
+                        *cursor = at;
+                    }
+                    wide_depth += 1;
+                }
                 unsafe { slot.write(parent as usize as i64 | MARK_LINK) };
                 child = Some((c, ch));
                 break;
@@ -739,6 +754,13 @@ unsafe fn mark_mt_pointer_reversal(root: *mut u8, mut h: u64) {
         h = unsafe { block::read_header(cur) };
         let pscan = unsafe { Scan::of(cur, h) };
         let mut at = pscan.words();
+        if at > NARROW_WORDS {
+            wide_depth -= 1;
+            if let Some(cursor) = wide_slots.get(wide_depth) {
+                // counted_below is exclusive. Start on the link itself.
+                at = *cursor + 1;
+            }
+        }
         let link = loop {
             let Some((slot, _)) = pscan.counted_below(at) else {
                 corrupt();
@@ -1767,6 +1789,38 @@ mod tests {
         assert_eq!(freed_by(|| unsafe { cinch_drop_slow(w) }), vec![child as usize]);
         assert_eq!(rc_of(w), block::RC_FRAME_RELEASED);
         assert!(freed_by(|| unsafe { cinch_drop_slow(w) }).is_empty());
+    }
+
+    #[test]
+    fn mark_mt_restores_wide_slots_across_both_stack_limits() {
+        // The narrow spine fills the normal stack. Inside the spill,
+        // mix narrow and wide parents and exceed the wide cursor stack.
+        let mut root = ctor(CONS_O, &[immortal_nil(), immortal_nil()]);
+        let mut nodes = vec![root];
+        let mut wide_nodes = Vec::new();
+        for i in 0..WIDE_MARK_STACK + 3 {
+            let mut fields = vec![immortal_nil(); WIDE_WORDS as usize];
+            let sibling = ctor(CONS_O, &[immortal_nil(), immortal_nil()]);
+            fields[0] = sibling;
+            fields[3 + i % 4 * 3] = root;
+            fields[2] = MARK_LINK; // Raw data must never be treated as a link.
+            let parent = ctor(wide(), &fields);
+            wide_nodes.push((parent, fields));
+            root = ctor(CONS_O, &[immortal_nil(), parent]);
+            nodes.extend([sibling, parent, root]);
+        }
+        for _ in 0..MARK_STACK + 2 {
+            root = ctor(CONS_O, &[immortal_nil(), root]);
+            nodes.push(root);
+        }
+        unsafe { cinch_mark_mt(root) };
+        for (parent, fields) in wide_nodes {
+            assert_eq!(words_of(parent, fields.len()), fields);
+        }
+        for &node in &nodes {
+            assert_eq!(rc_of(node), -1);
+        }
+        assert_eq!(freed_by(|| unsafe { cinch_drop(root) }).len(), nodes.len());
     }
 
     #[test]
