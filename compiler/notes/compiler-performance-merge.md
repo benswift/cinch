@@ -109,3 +109,83 @@ Four-worker CPU rose 4.3% and teardown varied in both directions. The
 single 12,000-definition input still took longer with four workers
 (409 ms) than with one (310 ms). The 128-module synthetic input took
 551 ms and 540 ms respectively.
+
+## Parser task balance and runtime contention
+
+The next comparison uses the same frozen 445-file input and a bundle
+of 256 files with 32 large files at the front. Those 32 files accounted
+for 92.5% of the definitions and previously went to a single task at
+four workers. Grouping by remaining source bytes gives thieves more
+useful work while preserving source order. The parser also skips ordinary
+16-byte runs during island masking and avoids a second private copy of
+the source for each header task when masking left the input unchanged.
+
+To reproduce the uneven workload with a saved probe from the earlier
+stage, run the following against the new stage.
+
+```sh
+python3 tooling/bench_compiler_parsing.py --skewed --workers 1 2 4 \
+    --samples 5 --phase-times --baseline /tmp/main-parser
+```
+
+These are median parse seconds over five alternating pairs per worker
+count on Linux with a four-CPU quota. Each cell compares `f3140433f`
+to `dfc72a996`. The pinned rows keep the bootstrap runtime constant.
+The local rows link each parser against its own revision's release
+runtime. Compare revisions within a row, since the runs were separate.
+
+| Input | Runtime | 1 worker | 2 workers | 4 workers |
+| --- | --- | ---: | ---: | ---: |
+| Compiler | Pinned | 8.210 → 6.967 | 5.165 → 4.917 | 3.876 → 3.803 |
+| Compiler | Local | 8.301 → 8.512 | 5.230 → 5.046 | 4.445 → 3.723 |
+| Uneven | Pinned | 3.437 → 2.916 | 2.997 → 2.080 | 2.433 → 1.606 |
+| Uneven | Local | 2.733 → 2.666 | 3.127 → 1.959 | 2.706 → 1.419 |
+
+At four workers, median process CPU time for the uneven input grew
+42% with the pinned runtime and 2.8% with local runtimes. On the
+compiler input with local runtimes, CPU time fell from 10.52 to
+9.66 seconds. A separate leak-checked run reduced total allocation
+from 2.141 GB to 1.996 GB at four workers. One-worker allocation
+stayed at 64,749,910 blocks and 1.722 GB. This still leaves the
+recursive tree to release.
+
+### Sensitivity to CPU placement
+
+Repeating five pairs with local runtimes on CPU 0 for one worker and
+CPUs 0–3 for four workers reversed the direction of both compiler
+results. Median parse time went from 7.619 to 7.138 seconds at one
+worker and from 3.792 to 4.286 at four. Across both runs the new parser
+won seven of ten pairs at one worker and five of ten at four. The
+four-worker speedup over one worker was 2.29× in the first run and
+1.67× in the repeat. There is no reliable compiler-wide timing win
+here. The uneven input improved in all five four-worker pairs with
+each runtime configuration.
+
+Single-file parsing still starts with serial lexing and layout. With
+the same CPU placement and 11 pairs, four-worker medians grew from
+309 to 328 ms for 12,000 definitions and from 551 to 587 ms for
+128 modules in one file. One-worker medians were 274 → 277 ms and
+540 → 555 ms respectively. The N-1 bootstrap reached a fixed point
+with the pinned runtime but warned about CPU and peak RSS relative
+to the stored baseline. These measurements cover the parser only.
+
+### Page geometry and idle workers
+
+The page size stays fixed at 64 KiB. Alignment lets `page_of` recover
+the header by masking the block address. How many pages to claim from
+the shared pool at once is a separate choice. A worker now takes up to
+four fresh pages within the current committed range and returns unused
+pages when it exits. In a separate instrumented four-worker compiler
+parse, batching cut shared pool visits during parsing from 9,233 to
+2,560. Eight pages reduced visits further but failed the worker-exit
+reuse test (44,800 of 50,000 blocks reused against a minimum of 45,000).
+Four passed 12 consecutive runs. Keep this as an internal constant until
+there is evidence for a different tradeoff across workloads.
+
+Tracing the parser showed no timed sleeps. The work-stealing pool used
+to yield to the OS after a bounded search. In three traces the workers
+made 512 yields per run and the allocator made 42 to 92,431 additional
+yields waiting for the page lock. Idle workers now park after searching
+and recheck retirement while registering for a wakeup. Linux page-lock
+waiters use a futex-backed mutex. Three repeat traces recorded no yields.
+The fiber scheduler's timer handling is independent of these waits.
