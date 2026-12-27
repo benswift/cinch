@@ -36,17 +36,26 @@ use std::path::Path;
 /// and writes each one's rendered token stream.
 const RUN: &str = include_str!("../../compiler/programs/Run.Lex.cinch");
 
+// Exercise the checkout's scanner and layout together before the next
+// Stage 3 provider refresh. Both still use the base library's token types.
+fn lexer_project(tag: &str, main: &str) -> std::path::PathBuf {
+    let text = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib/text");
+    let main = main.replace("import text/lex ", "import current/scan ");
+    let scanner = std::fs::read_to_string(text.join("lex.cinch"))
+        .expect("read the checkout's lexer")
+        .replace("import text/lex/layout ", "import current/lay ");
+    let layout = std::fs::read_to_string(text.join("lex/layout.cinch")).expect("read layout");
+    common::project(tag, &[
+        ("Main.cinch", &main),
+        ("current/scan.cinch", &scanner),
+        ("current/lay.cinch", &layout),
+    ])
+}
+
 #[test]
 fn sliced_tokens_and_errors_keep_their_bundle_coordinates() {
-    // Stage 3 normally resolves text/lex from its pinned base library.
-    // Compile the checkout's scanner under a project name to test it
-    // before the next provider refresh.
-    let main = common::cinch_corpus::source("bootstrap_lexer", "source_slice")
-        .replace("text/lex", "current/scan");
-    let scanner = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib/text/lex.cinch"),
-    ).expect("read the checkout's lexer");
-    let dir = common::project("lexer-slice", &[("Main.cinch", &main), ("current/scan.cinch", &scanner)]);
+    let main = common::cinch_corpus::source("bootstrap_lexer", "source_slice");
+    let dir = lexer_project("lexer-slice", main);
     let result = common::run_executable(&dir, "Main.cinch");
     common::cleanup(&dir);
     assert_eq!(result, Ok(0));
@@ -245,6 +254,8 @@ fn bounded_corpus(root: &Path) -> Vec<(String, String)> {
         "../packages/stdlib/relation/eq.cinch",
         "../packages/stdlib/data/compose.cinch",
         "../packages/stdlib/data/ordering.cinch",
+        // Parenthesized handlers exercise the matched-paren lookahead.
+        "../packages/stdlib/effect/throw.cinch",
     ] {
         corpus.push(real(root, rel));
     }
@@ -286,6 +297,7 @@ fn whole_corpus(root: &Path) -> Vec<(String, String)> {
 fn run_program(exe: &Path, dir: &Path, label: &str) -> i32 {
     let out = std::process::Command::new(exe)
         .current_dir(dir)
+        .env("CINCH_LEAK_CHECK", "1")
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap_or_else(|e| panic!("run {}: {e}", exe.display()));
@@ -296,6 +308,7 @@ fn run_program(exe: &Path, dir: &Path, label: &str) -> i32 {
              CINCH_HEAP_LIMIT or its stack overflowed (the stderr line names which), so this \
              source needs more than one run is given. stderr:\n{stderr}"
         ),
+        Some(74) => panic!("{label}: lexer leak check failed: {stderr}"),
         Some(code) => code,
         None => panic!("{label}: Run.Lex was signalled ({}), not a lexing failure:\n{stderr}", out.status),
     }
@@ -306,12 +319,8 @@ fn run_program(exe: &Path, dir: &Path, label: &str) -> i32 {
 /// how many sources the two agreed on. `min_compared` is the floor this test
 /// insists on, so a corpus that silently shrank fails rather than passes.
 fn lex_and_compare(tag: &str, corpus: &[(String, String)], min_compared: usize) -> usize {
-    // The project: the driver program itself (it imports `text/lex` and
-    // `text/builder` from the base library). Each source
-    // goes in a `corpus/` subdirectory and is named by `corpus.txt`: the
-    // compiler indexes only the entry directory, so a corpus source is data
-    // for the lexer, never a module it compiles.
-    let dir = common::project(tag, &[("Main.cinch", RUN)]);
+    // Install each corpus source as data after building the lexer.
+    let dir = lexer_project(tag, RUN);
     std::fs::create_dir_all(dir.join("corpus")).unwrap();
     let exe = common::build_executable(&dir, "Main.cinch", "program")
         .unwrap_or_else(|e| panic!("build Run.Lex: {e}"));
