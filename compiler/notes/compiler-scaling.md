@@ -772,6 +772,79 @@ about 459 MB. On the compiler bundle, peak live parser memory fell from
 148 MB to 126 MB and cumulative allocations increased by about 5 MB
 out of 3.20 GB. The counts depend on scheduling.
 
+### Removing redundant parser passes
+
+The initial scan now records module boundaries and candidate declaration
+cuts together. Each worker builds its windows backwards from those cuts,
+attaching the next word's span while constructing the job list in source
+order. This removes a second byte scan of large modules.
+
+Layout emits a reversed token list. The parser checks its closing suffix
+and validates brace depth and fixity keywords as it restores source order.
+The same keyword predicate drives declaration parsing. Any fixity keyword
+forces whole-source parsing, including in quoted syntax. An accepted
+window therefore cannot contribute a fixity conflict or ownership error.
+The fallback still checks both, and the join still checks imported
+operator tables. Workers check for recovery nodes while checking whether
+declarations can affect the header.
+
+The larger cost was inside the lexer. It built a list of characters for
+each identifier and operator, reversed it and encoded it again. It now
+copies the spelling from the source range. Identifier scanning advances
+one column per ASCII byte, preserves the previous character for signed
+literals and looks ahead only at a dash or bang. UTF-8 decoding resumes
+at the first byte outside the run.
+
+Across ten single-worker runs of the 12,000-function input, the inclusive
+share of CPU samples in `lex-word` fell from 32.8% to 13.0%. The runtime
+release walk went from 40.0% to 35.5%. The samples overlap. These separate
+gperftools runs used frame pointers and an 800 Hz sampling frequency
+(3,611 samples before, 2,628 after).
+
+#### Paired timings
+
+All probes used the same Stage 3 compiler from `8e8940069`, pinned library
+and Clang at `-O2`. The table compares that revision with the changes above.
+The host had a four-CPU quota. Times are median seconds, including process
+startup, input, module span reporting and teardown. Probe order rotated
+between trials and worker order alternated. Each run checked module names,
+order and spans.
+
+| Input | Trials per cell | Old 1 | Old 2 | Old 4 | New 1 | New 2 | New 4 | 1→4 speedup, old → new |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12,000 functions in one module | 21 | 1.036 | 0.691 | 0.439 | 0.703 | 0.468 | 0.309 | 2.36× → 2.28× |
+| 128 modules of 120 functions | 7 | 0.880 | 0.574 | 0.375 | 0.678 | 0.439 | 0.325 | 2.35× → 2.09× |
+| Compiler, 87 modules | 5 | 6.319 | 4.378 | 2.431 | 3.867 | 2.595 | 1.609 | 2.60× → 2.40× |
+
+For the single module we also included `e0d6278cb`, before declaration
+jobs, in the same trials. Its medians were 0.916, 0.837 and 0.530 seconds
+(1.73×). At one worker the new parser beat that version in 20 of 21 pairs
+and the declaration version in all 21. At four workers it beat them in
+21 and 19 pairs respectively.
+
+The compiler input was the frozen 7,081,470-byte bundle from `8e8940069`.
+All five pairs improved at every worker count. Across all three inputs
+one worker improved more than four, so the four-worker speedup relative
+to one worker fell compared with the declaration version. These results
+do not establish near-linear scaling or performance beyond four CPUs.
+
+In a separate 13-pair check on the single module, median process CPU time
+divided by elapsed time at four workers was 3.03 before and 3.04 after.
+The new parser used 0.663 CPU seconds at one worker and 0.817 at four.
+The remaining gap includes both time with idle cores and extra CPU work.
+These process totals include setup and teardown. They cannot isolate
+scheduler overhead from memory contention or serial parsing.
+
+Separate four-worker runs with counters enabled recorded six steals across
+27 jobs for the single module. Cumulative allocations fell from 459 MB to
+291 MB for that input and from 3.21 GB to 1.73 GB for the compiler bundle.
+Peak live memory changed little, staying near 26 MB and 126 MB respectively.
+
+For an end-to-end check, the old and new Stage 3 compilers emitted identical
+LLVM IR for the frozen compiler bundle at four workers. With allocation
+and leak counters enabled, cumulative allocation fell from 26.80 GB to
+24.46 GB. Peak live memory remained 751 MB and both runs reported zero leaks.
+
 ## Remaining costs
 
 The native reference-count release walk still appears in 22.61% of CPU

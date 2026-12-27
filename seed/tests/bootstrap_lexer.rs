@@ -227,7 +227,17 @@ fn collect(dir: &Path, out: &mut Vec<(String, String)>) {
     }
 }
 
-/// The bounded corpus: small real sources, and the two synthetic ones.
+// Exercise both ends of a long ASCII run, including a non-ASCII prefix,
+// the previous-character test for minus, and symbol and macro lookahead.
+fn word_runs() -> (String, String) {
+    let source = format!(
+        "module Runs where\r\n  f = \"λ\" {}-tail'!?-3\r\n  g = _X-foo 'name ''Maybe a-3 x=-3\n  h = id!(x) id![x] id!{{x}} a <$> b +$(x)\n",
+        "word0Ab_".repeat(256)
+    );
+    ("synthetic-word-runs.cinch".into(), source)
+}
+
+/// The bounded corpus: small real sources, and synthetic inputs.
 /// The `prim` fixtures carry the attribute, `prim` body and tick lexemes
 /// whose tokens this rung adds; the prelude modules are the smallest real
 /// modules that exercise layout (nesting, `where`, `case`, comments).
@@ -245,6 +255,7 @@ fn bounded_corpus(root: &Path) -> Vec<(String, String)> {
     corpus.push(("synthetic-attrs.cinch".into(), ATTRS.to_string()));
     corpus.push(("synthetic-ticks.cinch".into(), TICKS.to_string()));
     corpus.push(("synthetic-sigils.cinch".into(), SIGILS.to_string()));
+    corpus.push(word_runs());
     corpus
 }
 
@@ -262,6 +273,7 @@ fn whole_corpus(root: &Path) -> Vec<(String, String)> {
     corpus.push(("synthetic-attrs.cinch".into(), ATTRS.to_string()));
     corpus.push(("synthetic-ticks.cinch".into(), TICKS.to_string()));
     corpus.push(("synthetic-sigils.cinch".into(), SIGILS.to_string()));
+    corpus.push(word_runs());
     corpus.sort_by(|a, b| a.0.cmp(&b.0));
     corpus
 }

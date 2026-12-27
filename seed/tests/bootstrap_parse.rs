@@ -613,6 +613,19 @@ fn parallel_parse_preserves_source_order_spans_and_recovery() {
     let broken = format!("module B where\n  a = 1\n{pad}  broken =\n{pad}  c = 3\n");
     assert!(compare_whole(&broken, 4).contains("unmodeled=broken ="));
 
+    // Explicit braces must balance across the entire module. A declaration
+    // cut inside the block cannot synthesize a replacement closing brace.
+    let explicit = format!("module E where {{\n  a = 1;\n{pad}  b = 2;\n{pad}  c = 3\n}}\n");
+    assert!(compare_whole(&explicit, 0).ends_with("a[]=1\nb[]=2\nc[]=3\n"));
+
+    // Even a fixity in a later window must affect earlier expressions and
+    // trigger the ordinary ownership and conflict diagnostics.
+    let ops = format!("module Ops where\n  val = 1 <+> 2 <+> 3\n{pad}  infixr 6 <+>\n{pad}");
+    let owned = format!("{ops}  (<+>) a b = a\n");
+    assert!(compare_whole(&owned, 0).contains("val[]=(1<+>(2<+>3))"));
+    assert!(compare_whole(&ops, 4).is_empty());
+    assert!(compare_whole(&format!("{owned}  infixl 5 <+>\n"), 4).is_empty());
+
     // Proposed cuts inside nested block comments must be retried, both
     // before a column-three word and before a column-one module keyword.
     let hidden = format!("module A where\n  {{- {{- {pad}  hidden = 3\n{pad}  stillHidden = 4\n-}} -}}\n  ok = 5\n");

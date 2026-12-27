@@ -80,7 +80,7 @@ module Text.Lex where
   export Lexed, LexedTokens, LexedFail
   export eq-token, token-kind-name, render-token, chars-bytes, bytes-slice
   export lex-source, lex-source-slice, lex-tokens, lex-window-reversed, layout-tokens
-  export declaration-start, layout-declarations
+  export declaration-start, layout-declarations, layout-declarations-reversed
 
 
   -- ---------------------------------------------------------------------------
@@ -469,30 +469,6 @@ module Text.Lex where
   is-ws-char ch =
     eq-char ch ' ' || eq-char ch '\t' || eq-char ch '\n' || eq-char ch '\r'
 
-  is-alpha-char :: Char -> Bool
-  is-alpha-char c =
-    eq-char c 'a' || eq-char c 'b' || eq-char c 'c' || eq-char c 'd' || eq-char c 'e'
-    || eq-char c 'f' || eq-char c 'g' || eq-char c 'h' || eq-char c 'i' || eq-char c 'j'
-    || eq-char c 'k' || eq-char c 'l' || eq-char c 'm' || eq-char c 'n' || eq-char c 'o'
-    || eq-char c 'p' || eq-char c 'q' || eq-char c 'r' || eq-char c 's' || eq-char c 't'
-    || eq-char c 'u' || eq-char c 'v' || eq-char c 'w' || eq-char c 'x' || eq-char c 'y'
-    || eq-char c 'z'
-    || eq-char c 'A' || eq-char c 'B' || eq-char c 'C' || eq-char c 'D' || eq-char c 'E'
-    || eq-char c 'F' || eq-char c 'G' || eq-char c 'H' || eq-char c 'I' || eq-char c 'J'
-    || eq-char c 'K' || eq-char c 'L' || eq-char c 'M' || eq-char c 'N' || eq-char c 'O'
-    || eq-char c 'P' || eq-char c 'Q' || eq-char c 'R' || eq-char c 'S' || eq-char c 'T'
-    || eq-char c 'U' || eq-char c 'V' || eq-char c 'W' || eq-char c 'X' || eq-char c 'Y'
-    || eq-char c 'Z'
-
-  is-upper-char :: Char -> Bool
-  is-upper-char c =
-    eq-char c 'A' || eq-char c 'B' || eq-char c 'C' || eq-char c 'D' || eq-char c 'E'
-    || eq-char c 'F' || eq-char c 'G' || eq-char c 'H' || eq-char c 'I' || eq-char c 'J'
-    || eq-char c 'K' || eq-char c 'L' || eq-char c 'M' || eq-char c 'N' || eq-char c 'O'
-    || eq-char c 'P' || eq-char c 'Q' || eq-char c 'R' || eq-char c 'S' || eq-char c 'T'
-    || eq-char c 'U' || eq-char c 'V' || eq-char c 'W' || eq-char c 'X' || eq-char c 'Y'
-    || eq-char c 'Z'
-
   -- Identifier characters (`lex_word`'s set): ASCII alphanumeric, `_`,
   -- `'`, and the sigils `!` and `?`. A sigil never starts a word (the
   -- dispatch tests a letter or `_` first), so `!` and `?` in symbol
@@ -501,7 +477,7 @@ module Text.Lex where
   -- ending in a sigil ends the word like any other.
   is-ident-char :: Char -> Bool
   is-ident-char c =
-    is-alpha-char c || is-ascii-digit c || eq-char c '_' || eq-char c '\''
+    is-ascii-alpha c || is-ascii-digit c || eq-char c '_' || eq-char c '\''
     || eq-char c '!' || eq-char c '?'
 
   -- The characters a dash may glue onto inside a word (amendment
@@ -509,16 +485,16 @@ module Text.Lex where
   -- sigil is a continuation character, so it glues like a letter.
   is-dash-glue-char :: Char -> Bool
   is-dash-glue-char c =
-    is-alpha-char c || eq-char c '_' || eq-char c '\'' || eq-char c '!'
+    is-ascii-alpha c || eq-char c '_' || eq-char c '\'' || eq-char c '!'
     || eq-char c '?'
 
   -- Is a `!` with `next` after it the macro invocation's bang rather
   -- than part of the name? `name!(...)`, `name![...]` and
   -- `name!{...}` are macro calls, so a `!` tight before a token tree
   -- opener ends the word (the compiler's `is_macro_bang`).
-  is-macro-bang :: Char -> Option Char -> Bool
-  is-macro-bang c next = case next of
-    Some d -> eq-char c '!' && (eq-char d '(' || eq-char d '[' || eq-char d '{')
+  macro-opener :: Option Char -> Bool
+  macro-opener next = case next of
+    Some d -> eq-char d '(' || eq-char d '[' || eq-char d '{'
     None -> False
 
   -- Characters that end an expression and keep a following `-` in
@@ -619,28 +595,36 @@ module Text.Lex where
     Tok2 :: Scan -> Token -> Token -> TokenStep
     ErrAt :: Span -> LexErrorKind -> TokenStep
 
-  -- The identifier spelling at the cursor (`lex_word`'s shape: ident
-  -- characters with dash glue, including the sigils `!` and `?`),
-  -- without the keyword lookup. The first character is taken by the
-  -- loop, so a sigil can only continue a word, never start one, and a
-  -- `!` tight before a token tree opener stays the macro invocation's
-  -- bang.
-  scan-ident :: Scan -> PairScan
-  scan-ident s = scan-ident-acc s Nil
+  -- Words and symbols are ASCII runs. Only consume ASCII bytes, so each
+  -- step advances one column and a non-ASCII scalar stays at its first
+  -- byte for normal UTF-8 dispatch. Retain the last character for the
+  -- signed-literal rule. Neither spelling needs a reversed character list.
+  ascii-at :: Bytes -> Nat -> Option Char
+  ascii-at b i = if i < bytes-len b then
+    let byte = bytes-get b i in
+    if byte < 128 then char-from-code byte else None
+    else None
 
-  scan-ident-acc :: Scan -> List Char -> PairScan
-  scan-ident-acc s acc = case peek-char s of
-    None -> Pair s (reverse acc)
-    Some c ->
-      if is-ident-char c then
-        if (not (is-nil-chars acc)) && is-macro-bang c (peek-at s 1) then
-          Pair s (reverse acc)
-        else scan-ident-acc (skip-char s) (Cons c acc)
-      else if eq-char c '-' then
-        case peek-at s 1 of
-          Some d | is-dash-glue-char d -> scan-ident-acc (skip-char s) (Cons '-' acc)
-          _ -> Pair s (reverse acc)
-      else Pair s (reverse acc)
+  run-text :: Scan -> Scan -> String
+  run-text start end = case bytes-to-string-at (scan-src start) (scan-off start) (scan-off end) of
+    Some text -> text
+    None -> empty-string
+
+  -- Dispatch already consumed the first letter or underscore logically.
+  -- Look ahead only for dash glue and a macro invocation's bang.
+  scan-ident :: Scan -> Char -> Scan
+  scan-ident s first = case s of
+    Scan b i l col leading prev -> ident-tail b (i + 1) l (col + 1) first
+
+  ident-tail :: Bytes -> Nat -> Nat -> Nat -> Char -> Scan
+  ident-tail b i line col last = case ascii-at b i of
+    Some c | is-ident-char c ->
+      if eq-char c '!' && macro-opener (ascii-at b (i + 1)) then Scan b i line col False (Some last)
+      else ident-tail b (i + 1) line (col + 1) c
+    Some c | eq-char c '-' -> case ascii-at b (i + 1) of
+      Some d | is-dash-glue-char d -> ident-tail b (i + 1) line (col + 1) '-'
+      other -> Scan b i line col False (Some last)
+    other -> Scan b i line col False (Some last)
 
   -- The reserved word table: every quoted alphabetic terminal of the
   -- EBNF plus the amendment keywords. `letrec` scans as the pair the
@@ -719,19 +703,14 @@ module Text.Lex where
   -- `letrec` scans as the pair the compiler emits (`letrec` then
   -- `let`, sharing one span). `prim` is an ordinary keyword here; its
   -- inline body fragments are captured by the scan loop.
-  lex-word :: Scan -> TokenStep
-  lex-word s = case scan-ident s of
-    Pair s2 cs ->
-      let str = case string-from-bytes (chars-bytes cs) of Some s -> s; None -> empty-string in
-      if string-compare str ("letrec") == 0 then
-        Tok2 s2 (TWord str) (TWord ("let"))
-      else case keyword-token str of
-        Some t -> Tok1 s2 t
-        None ->
-          case cs of
-            Nil -> ErrAt (scan-span s) UnexpectedChar
-            Cons c rest ->
-              if is-upper-char c then Tok1 s2 (TCon str) else Tok1 s2 (TVar str)
+  lex-word :: Scan -> Char -> TokenStep
+  lex-word s first =
+    let end = scan-ident s first in
+    let str = run-text s end in
+    if is-spelled str "letrec" then Tok2 end (TWord str) (TWord "let")
+    else case keyword-token str of
+      Some t -> Tok1 end t
+      None -> if is-ascii-upper first then Tok1 end (TCon str) else Tok1 end (TVar str)
 
   -- Reserved punctuation from a symbol run: the multi-character forms
   -- and the bare reserved symbols. Anything else is an operator. Every
@@ -753,11 +732,6 @@ module Text.Lex where
       is-spelled s "::" || is-spelled s "->" || is-spelled s "<-" || is-spelled s "=>"
     else False
 
-  is-nil-chars :: List Char -> Bool
-  is-nil-chars xs = case xs of
-    Nil -> True
-    Cons y ys -> False
-
   is-dollar-paren :: Scan -> Bool
   is-dollar-paren s = case peek-at s 1 of
     Some c | eq-char c '(' -> True
@@ -768,18 +742,16 @@ module Text.Lex where
   -- negative-literal sign never joining (`=-3` is `=` applied to the
   -- atom `-3`).
   lex-symbol :: Scan -> TokenStep
-  lex-symbol s = case lex-symbol-acc s Nil of
-    Pair s2 cs -> Tok1 s2 (symbol-token (case string-from-bytes (chars-bytes cs) of Some s -> s; None -> empty-string))
+  lex-symbol s =
+    let end = symbol-tail (skip-char s) in
+    Tok1 end (symbol-token (run-text s end))
 
-  lex-symbol-acc :: Scan -> List Char -> PairScan
-  lex-symbol-acc s acc = case peek-char s of
-    None -> Pair s (reverse acc)
-    Some c ->
-      let continues = is-symbol-char c ||
-            (eq-char c '$' && not (is-nil-chars acc) && not (is-dollar-paren s)) in
-      if not continues then Pair s (reverse acc)
-      else if eq-char c '-' && at-sign-minus s then Pair s (reverse acc)
-      else lex-symbol-acc (skip-char s) (Cons c acc)
+  symbol-tail :: Scan -> Scan
+  symbol-tail s = case peek-char s of
+    Some c | is-symbol-char c ->
+      if eq-char c '-' && at-sign-minus s then s else symbol-tail (skip-char s)
+    Some c | eq-char c '$' && not (is-dollar-paren s) -> symbol-tail (skip-char s)
+    other -> s
 
   -- `%0`, `%1`, `%aff`, `%many` are reserved multiplicities; any
   -- other symbol run starting with `%` is an ordinary operator.
@@ -995,22 +967,22 @@ module Text.Lex where
             _ ->
               if eq-char c '\'' then
                 case peek-char (skip-char (skip-char s)) of
-                  Some d | is-ident-start-char d -> tick-name-step True (skip-char (skip-char s))
+                  Some d | is-ident-start-char d -> tick-name-step True (skip-char (skip-char s)) d
                   _ -> ErrAt (scan-span s) RefusedTickName
               else if is-ident-start-char c then
-                tick-name-step False (skip-char s)
+                tick-name-step False (skip-char s) c
               else ErrAt (scan-span s) RefusedTickName
 
   is-ident-start-char :: Char -> Bool
-  is-ident-start-char c = is-alpha-char c || eq-char c '_'
+  is-ident-start-char c = is-ascii-alpha c || eq-char c '_'
 
   -- The name after the tick(s): `'name` is a symbol, `''T` a type
   -- name (the caller has already checked the name's first character).
-  tick-name-step :: Bool -> Scan -> TokenStep
-  tick-name-step is-type s = case scan-ident s of
-    Pair s2 cs ->
-      let name = case string-from-bytes (chars-bytes cs) of Some x -> x; None -> empty-string in
-      if is-type then Tok1 s2 (TTickType name) else Tok1 s2 (TTickName name)
+  tick-name-step :: Bool -> Scan -> Char -> TokenStep
+  tick-name-step is-type s first =
+    let end = scan-ident s first in
+    let name = run-text s end in
+    if is-type then Tok1 end (TTickType name) else Tok1 end (TTickName name)
 
   -- ---------------------------------------------------------------------------
   -- Attributes and `prim` body fragments (the self-hosting forms).
@@ -1310,7 +1282,7 @@ module Text.Lex where
             let ctx1 = note-token at-line-start (span-col sp0) (TPunct ("$")) ctx in
             scan-all offset ctx1 s3 (Cons (LTok sp1 False (TPunct ("(")))
               (Cons (LTok sp1 False (TPunct ("$"))) acc))
-          else case scan-token s2 sp0 of
+          else case scan-token s2 sp0 c of
             ErrAt sp k -> ScanError sp k
             Tok1 s3 t ->
               let ctx1 = note-token at-line-start (span-col sp0) t ctx in
@@ -1321,47 +1293,44 @@ module Text.Lex where
               scan-all offset ctx1 s3 (Cons (LTok sp1 False t2) (Cons (LTok sp1 False t1) acc))
 
   -- scan_token: the dispatch order is the compiler's exactly.
-  scan-token :: Scan -> Span -> TokenStep
-  scan-token s sp0 =
-    case peek-char s of
-      None -> Tok1 s TEOF
-      Some c ->
-        if eq-char c '.' then
-          case peek-at s 1 of
-            Some d | eq-char d '.' -> Tok1 (skip-char (skip-char s)) (TPunct (".."))
-            _ -> Tok1 (skip-char s) (TPunct ("."))
-        else if eq-char c '(' then Tok1 (skip-char s) (TPunct ("("))
-        else if eq-char c ')' then Tok1 (skip-char s) (TPunct (")"))
-        else if eq-char c ']' then Tok1 (skip-char s) (TPunct ("]"))
-        else if eq-char c '{' then Tok1 (skip-char s) (TPunct ("{"))
-        else if eq-char c '}' then Tok1 (skip-char s) (TPunct ("}"))
-        else if eq-char c ',' then Tok1 (skip-char s) (TPunct (","))
-        else if eq-char c ';' then Tok1 (skip-char s) (TPunct (";"))
-        else if eq-char c '[' then
-          case peek-at s 1 of
-            Some d | eq-char d '|' -> Tok1 (skip-char (skip-char s)) (TPunct ("[|"))
-            _ -> Tok1 (skip-char s) (TPunct ("["))
-        else if eq-char c '|' then
-          case peek-at s 1 of
-            Some d | eq-char d ']' -> Tok1 (skip-char (skip-char s)) (TPunct ("|]"))
-            _ -> lex-symbol s
-        else if eq-char c '#' then
-          case peek-at s 1 of
-            Some d | eq-char d '[' -> lex-attr s
-            _ -> lex-symbol s
-        else if eq-char c '%' then
-          case lex-multiplicity s of
-            Some step -> step
-            None -> lex-symbol s
-        else if eq-char c '$' then Tok1 (skip-char s) (TPunct ("$"))
-        else if eq-char c '\\' then Tok1 (skip-char s) (TPunct ("\\"))
-        else if eq-char c '-' then lex-minus s
-        else if eq-char c '"' then lex-string s
-        else if eq-char c '\'' then lex-tick s
-        else if is-ascii-digit c then lex-number s
-        else if is-alpha-char c || eq-char c '_' then lex-word s
-        else if is-symbol-char c then lex-symbol s
-        else ErrAt sp0 UnexpectedChar
+  scan-token :: Scan -> Span -> Char -> TokenStep
+  scan-token s sp0 c =
+    if eq-char c '.' then
+      case peek-at s 1 of
+        Some d | eq-char d '.' -> Tok1 (skip-char (skip-char s)) (TPunct (".."))
+        _ -> Tok1 (skip-char s) (TPunct ("."))
+    else if eq-char c '(' then Tok1 (skip-char s) (TPunct ("("))
+    else if eq-char c ')' then Tok1 (skip-char s) (TPunct (")"))
+    else if eq-char c ']' then Tok1 (skip-char s) (TPunct ("]"))
+    else if eq-char c '{' then Tok1 (skip-char s) (TPunct ("{"))
+    else if eq-char c '}' then Tok1 (skip-char s) (TPunct ("}"))
+    else if eq-char c ',' then Tok1 (skip-char s) (TPunct (","))
+    else if eq-char c ';' then Tok1 (skip-char s) (TPunct (";"))
+    else if eq-char c '[' then
+      case peek-at s 1 of
+        Some d | eq-char d '|' -> Tok1 (skip-char (skip-char s)) (TPunct ("[|"))
+        _ -> Tok1 (skip-char s) (TPunct ("["))
+    else if eq-char c '|' then
+      case peek-at s 1 of
+        Some d | eq-char d ']' -> Tok1 (skip-char (skip-char s)) (TPunct ("|]"))
+        _ -> lex-symbol s
+    else if eq-char c '#' then
+      case peek-at s 1 of
+        Some d | eq-char d '[' -> lex-attr s
+        _ -> lex-symbol s
+    else if eq-char c '%' then
+      case lex-multiplicity s of
+        Some step -> step
+        None -> lex-symbol s
+    else if eq-char c '$' then Tok1 (skip-char s) (TPunct ("$"))
+    else if eq-char c '\\' then Tok1 (skip-char s) (TPunct ("\\"))
+    else if eq-char c '-' then lex-minus s
+    else if eq-char c '"' then lex-string s
+    else if eq-char c '\'' then lex-tick s
+    else if is-ascii-digit c then lex-number s
+    else if is-ascii-alpha c || eq-char c '_' then lex-word s c
+    else if is-symbol-char c then lex-symbol s
+    else ErrAt sp0 UnexpectedChar
 
   -- `-` tight only to what follows signs a negative literal; any
   -- other `-` is the operator (amendment section 8).
@@ -1495,30 +1464,39 @@ module Text.Lex where
   -- inherit its entire span, including the end byte. A keyword such as
   -- `in` can change layout before the ordinary line-start rules run.
   declaration-start :: Bytes -> Nat -> Nat -> Nat -> Option Span
-  declaration-start b offset i line =
-    case lex-word (Scan b i line 3 True None) of
-      Tok1 end word | not (is-in-tok word) -> Some (Span (offset + i) (offset + scan-off end) line 3)
-      other -> None
+  declaration-start b offset i line = case ascii-at b i of
+    Some first | is-ident-start-char first ->
+      case lex-word (Scan b i line 3 True None) first of
+        Tok1 end word | not (is-in-tok word) -> Some (Span (offset + i) (offset + scan-off end) line 3)
+        other -> None
+    other -> None
 
+  layout-declarations :: Bool -> Option Span -> List LToken -> Option (List LToken)
+  layout-declarations first next toks = case layout-declarations-reversed first next toks of
+    None -> None
+    Some output -> Some (reverse output)
+
+  -- Keep layout's native order for callers that inspect the closing
+  -- delimiter and check the window while restoring source order.
   -- A continuation resumes just inside an implicit module at column
   -- three. At a proposed cut, require normal line-start processing to
   -- insert a separator with exactly that frame remaining. Only then can
   -- the worker locally end its declaration list. Never detach an attribute
   -- from its target or accept a pending layout opener at a cut.
-  layout-declarations :: Bool -> Option Span -> List LToken -> Option (List LToken)
-  layout-declarations first next toks =
+  layout-declarations-reversed :: Bool -> Option Span -> List LToken -> Option (List LToken)
+  layout-declarations-reversed first next toks =
     let stack = if first then Nil else Cons (FImplicit 3 False) Nil in
     case layout-run toks (Lay Nil stack None None False False False) of
       LayoutError sp k -> None
       LaidOut lay -> case next of
-        None -> Some (reverse (lay-out lay))
+        None -> Some (lay-out lay)
         Some sp -> case line-start lay sp of
           Lay (Cons sep (Cons prior rest)) (Cons (FImplicit 3 False) Nil) prev None pi wp sc ->
             (case lt-token prior of
               TAttr text -> None
               other -> if lt-virtual sep && is-tok-punct (lt-token sep) ";" then
                 let closed = Cons (virtual-tok sp (TPunct "}")) (Cons sep (Cons prior rest)) in
-                Some (reverse (Cons (LTok sp False TEOF) closed))
+                Some (Cons (LTok sp False TEOF) closed)
                 else None)
           other -> None
 
