@@ -24,8 +24,12 @@ not eliminate the cost of dropping child nodes.
 
 ## Comparing parser snapshots
 
-Use a built stage with its frozen `sources/`, `base.cpk` and
-`base-objects.json`. Both runs must use the same probe source and inputs.
+Use a built stage with its frozen inputs and pinned library available.
+On a modular stage the benchmark reads the sources listed by
+`modules.json`, compiles just the probe entry against the stage's
+interface layers and links the corresponding object shards in build order.
+Older stages use their `sources/` snapshot. Both runs must use the same
+probe source and inputs.
 The phase columns separate parsing, process CPU time and tree release.
 The report compares module names and spans. Use the parser and contract
 tests for declaration and recovery checks.

@@ -44,27 +44,80 @@ def probe_sources(files):
     return sources
 
 
+def module_dir(stage, name):
+    return stage / "modules" / name.replace("/", "__")
+
+
+def stage_sources(stage):
+    # A modular build keeps each source with its compiled layer. Only use
+    # entries in the stage manifest, never stale directories or the checkout.
+    manifest = stage / "modules.json"
+    if manifest.is_file():
+        names = json.loads(manifest.read_text())["modules"]
+        return {name + ".cinch": (module_dir(stage, name) / (name + ".cinch")).read_bytes()
+                for name in [*names, "Main"]}
+    frozen = stage / "sources"
+    return {path.relative_to(frozen).as_posix(): path.read_bytes()
+            for path in frozen.rglob("*.cinch")}
+
+
+def probe_layers(stage, sources):
+    # Use the linker's dependency order. A module can have multiple
+    # object shards but must contribute exactly one interface layer.
+    manifest = json.loads((stage / "modules.json").read_text())["modules"]
+    needed = {module_dir(stage, name): manifest[name]["layer_sha256"]
+              for name in manifest if name + ".cinch" in sources}
+    layers = {}
+    objects = []
+    for relative in json.loads((stage / "link-objects.json").read_text())["objects"]:
+        obj = stage / relative
+        module = obj.parent.parent
+        if module in needed:
+            layers[module] = dict(cpk=str(module / "layer.cpk"), delta=str(module / "delta.json"),
+                                  key=needed[module])
+            objects.append(obj)
+    if layers.keys() != needed.keys():
+        raise RuntimeError(f"missing stage objects for {needed.keys() - layers.keys()}")
+    return list(layers.values()), objects
+
+
 def build_probe(stage, directory, files):
+    stage = stage.resolve()
     sources = probe_sources(files)
     source = directory / "Main.cinch"
     ir = directory / "probe.ll"
     exe = directory / "probe"
-    source.write_bytes(bundle(sources))
     objects = stage / "base-objects.json"
     manifest = json.loads(objects.read_text())
     library = Path(manifest["object"])
     runtime = Path(manifest["runtime_archive"])
+    shards = []
     try:
-        subprocess.run([stage / "cinch", "--emit-ir-only", "--interfaces", stage / "base.cpk",
-                        "--objects", objects, source, ir], check=True)
-    except subprocess.CalledProcessError:
+        if (stage / "modules.json").is_file():
+            source.write_bytes(sources.pop("Main.cinch"))
+            layers, shards = probe_layers(stage, sources)
+            request = dict(name=source.name, source=str(source), ir=str(ir), layers=layers,
+                           client="release-ir")
+            response = subprocess.run(
+                [stage / "cinch", "--serve-object", "--interfaces", stage / "base.cpk",
+                 "--objects", stage / "serve-base-objects.json"], check=True,
+                input=json.dumps(request, separators=(",", ":")) + "\n", text=True,
+                stdout=subprocess.PIPE)
+            ready, status = response.stdout.splitlines()
+            if ready != "ready" or json.loads(status)["status"] != 0:
+                raise RuntimeError(f"stage refused parser probe: {status}")
+        else:
+            source.write_bytes(bundle(sources))
+            subprocess.run([stage / "cinch", "--emit-ir-only", "--interfaces", stage / "base.cpk",
+                            "--objects", objects, source, ir], check=True)
+    except (subprocess.CalledProcessError, RuntimeError, ValueError):
         diagnostics = ir.with_suffix(".ll.diagnostics")
         if diagnostics.exists():
             print(diagnostics.read_text(), file=sys.stderr)
         raise
     link = ["-no-pie", "-ldl", "-lpthread", "-lm"] if sys.platform == "linux" else []
     subprocess.run([os.environ.get("CINCH_CLANG", "clang"), "-O2", "-Wno-override-module",
-                    ir, library, runtime, "-o", exe, *link], check=True)
+                    ir, *shards, library, runtime, "-o", exe, *link], check=True)
     return exe
 
 
@@ -149,9 +202,7 @@ def main():
     if soft != resource.RLIM_INFINITY and soft < stack:
         limit = stack if hard == resource.RLIM_INFINITY else min(hard, stack)
         resource.setrlimit(resource.RLIMIT_STACK, (limit, hard))
-    frozen = args.stage / "sources"
-    files = {path.relative_to(frozen).as_posix(): path.read_bytes()
-             for path in frozen.rglob("*.cinch")}
+    files = stage_sources(args.stage)
     if "cinch/parse.cinch" not in files:
         parser.error(f"missing compiler snapshot in {frozen}. Build the selected stage first")
     with tempfile.TemporaryDirectory() as tmp:
