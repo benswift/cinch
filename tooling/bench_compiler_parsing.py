@@ -170,6 +170,19 @@ def short_range_bundle():
     return bundle({f"src/file{i:03d}.cinch": heavy if i < 4 else light for i in range(8)})
 
 
+def shape_bundle():
+    # Keep the modules import-free so the parser lowers their shapes locally.
+    # The first 15 of 64 ten-label windows fit every 24-field record.
+    fields = ", ".join(f"label{i}: Int" for i in reversed(range(24)))
+    records = "".join(f"data Config{i} = {{ {fields} }}\n" for i in range(96))
+    views = []
+    for i in range(64):
+        labels = ", ".join(f"label{j}: Int" for j in range(i, i + 10))
+        views.append(f"read{i}: {{ {labels} }} -> Int\nread{i} cfg = cfg.label{i}\n")
+    source = (records + "".join(views)).encode()
+    return bundle({f"src/shape{i}.cinch": source for i in range(8)})
+
+
 def child_cpu_seconds():
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return usage.ru_utime + usage.ru_stime
@@ -252,6 +265,7 @@ def main():
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument("--source", type=Path, help="measure only this source file")
     workload.add_argument("--skewed", action="store_true", help="measure a bundle with clustered large files")
+    workload.add_argument("--shapes", action="store_true", help="measure structural adapters across eight files")
     workload.add_argument("--short-range", action="store_true",
                           help="measure stealing across four large files followed by four small files")
     mode = parser.add_mutually_exclusive_group()
@@ -290,6 +304,8 @@ def main():
             measure(directory, args, probes, args.source.name, args.source.read_bytes(), writer)
         elif args.skewed:
             measure(directory, args, probes, "skewed", skewed_bundle(), writer)
+        elif args.shapes:
+            measure(directory, args, probes, "shapes", shape_bundle(), writer)
         elif args.short_range:
             measure(directory, args, probes, "short-range", short_range_bundle(), writer)
         else:

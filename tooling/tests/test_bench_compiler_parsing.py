@@ -76,6 +76,22 @@ class ParserStage(unittest.TestCase):
 
 
 class ParserTimings(unittest.TestCase):
+    def test_shape_bundle_has_matching_and_missing_fields(self):
+        sections = bench.shape_bundle().split(b"-- source: ")[1:]
+        self.assertEqual(len(sections), 8)
+        for section in sections:
+            lines = section.splitlines()
+            self.assertNotIn(b"import ", section)
+            records = [line for line in lines if line.startswith(b"data Config")]
+            views = [line for line in lines if b"} -> Int" in line]
+            self.assertEqual(len(records), 96)
+            self.assertEqual(len(views), 64)
+            fields = set(records[0].split(b"{ ")[1].split(b" }")[0].split(b", "))
+            requests = [set(line.split(b"{ ")[1].split(b" }")[0].split(b", ")) for line in views]
+            self.assertEqual(len(fields), 24)
+            self.assertTrue(all(len(view) == 10 for view in requests))
+            self.assertEqual(sum(view <= fields for view in requests), 15)
+
     def test_short_range_exposes_the_expensive_half_to_stealing(self):
         sections = bench.short_range_bundle().split(b"-- source: ")[1:]
         self.assertEqual(len(sections), 8)

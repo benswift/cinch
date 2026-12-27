@@ -203,6 +203,14 @@ fn modules() {
     refuse("private_contract");
 }
 #[test]
+fn indexed_views() {
+    run("indexed");
+    // The pinned string hash puts both dune and fog in bit 5. The
+    // candidate passes the mask, but must fail exact label matching.
+    refuse("indexed_collision");
+}
+
+#[test]
 fn caller_records() {
     run("caller");
     run("caller_update");
