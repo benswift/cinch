@@ -279,7 +279,42 @@ with a shorter parse in the new version.
 
 The four-worker parse was 9.1% faster. Speedup over one worker moved
 from 2.13× to 2.17×. Most of the gain also benefited one worker.
-The parser still has to publish the token groups to workers after
-indexing headers, then release the retained groups after the join.
+At this revision the parser still published the token groups to workers
+after indexing headers and released the retained groups after the join.
 The figures describe parsing the compiler sources, not an end-to-end
 bootstrap.
+
+### Worker-local bundle tokens and shared fixity walks
+
+In `033a1a885` a worker parses its own token groups and returns the
+headers, provisional bodies and operator scopes. The coordinator checks
+each raw module's ordered scope against the complete index, including
+forward imports and reexports. Changed scopes, recoveries and sections
+without a single raw root go through the full parser again. Only their
+source ranges go back on the queue. A bundle with many such sections can
+pay for two parses. One worker uses the original header-first algorithm.
+Both paths reuse completed export lookups across roots, excluding
+cycle-dependent results and falling back to independent walks when
+the graph traversal could exhaust its budget.
+
+The comparison against `116399d27` used the same frozen 445-file input,
+checkout lexer and release runtime as above. Each probe used its own
+fixed-point Stage 3 compiler. Seven alternating pairs per worker count
+ran with the same CPU affinity convention. The new parser won all seven
+pairs at each count. Medians are in seconds.
+
+| Workers | Parse before → after | Process CPU | Tree teardown | Whole probe |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 6.671 → 5.815 | 7.022 → 6.113 | 0.300 → 0.265 | 7.073 → 6.142 |
+| 2 | 4.492 → 3.027 | 8.306 → 6.139 | 0.269 → 0.318 | 4.816 → 3.552 |
+| 4 | 3.223 → 1.828 | 8.390 → 5.819 | 0.261 → 0.277 | 3.569 → 2.144 |
+
+Four-worker parse speedup rose from 2.07× to 3.18×. Separate allocation
+runs showed peak live memory falling from 591 to 381 MB at four workers
+and holding near 551 MB at one. Four-worker allocations fell from
+64.67 to 58.15 million. Final tree teardown still took longer with two
+and four workers. Reports matched and leak checks passed.
+
+With `--skewed` (32 adjacent large files among 256), five pairs gave
+2.391 → 2.273 seconds at one worker (3/5 faster) and 1.492 → 1.256 at
+four (5/5 faster). That leaves a 1.81× four-worker speedup on this input.
