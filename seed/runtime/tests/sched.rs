@@ -386,6 +386,10 @@ fn cancel() {
     // The close requests cancellation of the unjoined child and waits
     // for it: the request must reach the parked body.
     unsafe { cinch_scope_close(scope) };
+    // The child publishes its result before switching off its fiber.
+    // On another thread, close can return before the scheduler counts
+    // that final switch. Keep the two-switch assertion independent of it.
+    eventually("the scheduler records the resumed task's return", || sched::stats().switches >= 2);
     println!(
         "sched: ended={} sleepers={} switches={} leaked={}",
         WAIT_ENDED.load(SeqCst),
