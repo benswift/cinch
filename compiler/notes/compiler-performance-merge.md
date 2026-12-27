@@ -613,3 +613,61 @@ IDs would lose information here. The checker uses `UType`, a store with
 mutable metavariables, and local assumptions that can be invalidated.
 The packed type pool currently serves ANF passes. Reuse in inference
 needs a restricted closed domain or keys that account for those inputs.
+
+## Comparing Stage 3 checkers
+
+Use the same stage's base package for both executables. Save the old
+binary before rebuilding. The timing command starts a new process for
+each sample. It uses the default compiler tuning with a runtime thread
+budget set by `CINCH_THREADS`. In particular a one-thread run still
+includes any work needed to prepare parallel batches.
+
+```sh
+node tooling/bench_compiler_checking.mjs --baseline "$old" --workers 1,2,4 --samples 7
+node tooling/bench_compiler_checking.mjs --baseline "$old" --workers 1,4 --alloc-stats --samples 1
+```
+
+Select a workload with `--case` and vary the number of generated
+definitions with `--count`. Compare median `check_ns` separately from
+`parse_ns` and whole-process `wall_ns`. The checker interval includes
+overlays, elaboration and diagnostics. Allocation counts include startup.
+The runner fails on a refused program or missing counters. Run negative
+tests for invalidated evidence and mismatched calls separately.
+
+| Workload | What to look for |
+| --- | --- |
+| `facts` | Tuple components read a local under a live bound. The last component uses the bound. |
+| `callbacks` | A later list argument determines which of two record types supplies a field to a lambda. |
+| `lattice` | Separate functions weaken the same pair of refinements under different local binders. |
+| `skewed` | A block of expensive tuple checks precedes many trivial definitions. Compare the tail at several worker counts. |
+
+### Where the shortcuts fit
+
+* `infer/bisim.prime-lambda-domains` already probes later monomorphic
+  arguments before checking a lambda. Its eligibility scan and the
+  subsequent trial unifications inspect some arguments twice. A fused
+  walk must use the original store to locate ordinary arrows. An earlier
+  trial can solve a result variable and expose an arrow the original
+  check would never reach. Keep actual argument checks in source order.
+* `proof.search-normal` and `search-omega-normal` prepare citations for
+  every nontrivial conjunct and again on fallback. One search can share
+  its ordered normalized hypotheses. Keep alternatives, negated goals
+  and derived rows local to each branch. The kernel must still reconstruct
+  evidence from the original hypotheses and goal.
+* `infer/laws.check-body-work-parallel` already starts each definition
+  from an independent logical store. `finish-body-items` threads a
+  dictionary table in source order and stops at the first fatal error.
+  Moving work across that boundary must preserve both properties.
+* The modular builder already sends a checked interface before code
+  generation. With shared module caching and prebuilt inputs disabled,
+  compare cold builds with `CINCH_MODULE_OVERLAP=0` and the default
+  using the same worker count above one. The consumer may have one
+  unfinished producer. It must wait for the final ABI and the preview
+  must match the completed row. Signature-only publication would need
+  a separate contract for transparent bodies, proofs and inferred facts.
+* The payloads of `List`, `Option` and both `Result` parameters in
+  `data/core` occur positively. A variance mask alone cannot authorize
+  generic weakening. `core/reduce.forgotten` checks carrier, tuple and
+  qualified-closure projections. Generic application would need a new
+  checked Core rule and matching interface evidence. Function inputs
+  reverse polarity and writable payloads must remain invariant.
