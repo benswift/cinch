@@ -318,3 +318,49 @@ and four workers. Reports matched and leak checks passed.
 With `--skewed` (32 adjacent large files among 256), five pairs gave
 2.391 → 2.273 seconds at one worker (3/5 faster) and 1.492 → 1.256 at
 four (5/5 faster). That leaves a 1.81× four-worker speedup on this input.
+
+### Stealing work behind a slow callback
+
+With four items and two participants, the caller used to publish items
+2 and 3 together and start item 0. A worker that finished 2 and 3 could
+sit idle while item 1 remained private to the caller. In `87ebba6df`
+the first split still requires demand. Once a range with at most two
+items per participant has split, each participant makes its remaining
+siblings stealable before entering the callback. Large ranges retain
+lazy splitting throughout. The one-worker path bypasses this logic.
+
+The comparison against `d27407f2b` links the same Stage 3 parser objects
+and checkout lexer with two local runtime archives. The bootstrap pin
+is unchanged. Build both runtimes from the same working directory with
+the same Cargo configuration. Running Cargo inside `seed/runtime` picks
+up extra flags from nested configuration files. These measurements
+use the release profile with no extra rustflags. Each process used the
+first N CPUs for N workers on a four-CPU quota. Times are medians of
+alternating pairs in seconds. Compare within rows because the host's
+performance varied between runs.
+
+| Input | Workers | Parse before → after | Process CPU | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| 445 compiler files | 1 | 5.239 → 5.426 | 5.477 → 5.667 | 3/9 |
+| 445 compiler files | 2 | 3.334 → 3.303 | 6.480 → 6.576 | 4/9 |
+| 445 compiler files | 4 | 2.320 → 1.846 | 6.578 → 6.397 | 6/9 |
+| `--skewed` | 1 | 2.277 → 2.318 | 2.434 → 2.441 | 5/9 |
+| `--skewed` | 2 | 1.525 → 1.462 | 2.980 → 2.882 | 5/9 |
+| `--skewed` | 4 | 0.991 → 0.934 | 3.343 → 3.289 | 6/9 |
+| `--short-range` | 4 | 0.667 → 0.447 | 1.454 → 1.586 | 7/7 |
+
+Use `--short-range --workers 4 --samples 7 --phase-times` to exercise
+eight individual jobs, four files with 11,000 functions each followed
+by four with 30 each. With half as many files of each size and two
+workers, the median fell from 0.592 to 0.332 seconds (7/7 faster).
+The eight-file run traded more simultaneous work for lower latency.
+In a separate leak-checked four-worker run peak live bytes rose from
+124 to 136 MB, with the same 14,253,831 allocations.
+
+The alternating runs showed a 3.6% slower one-worker compiler median
+despite the unchanged sequential path. A separate control ran both
+one-worker probes concurrently on CPUs 1 and 2, swapping assignments
+each pair to reduce sensitivity to changes in host load. Over 12 pairs
+the compiler medians were 6.184 and 6.192 seconds (6/12 faster), and
+the skewed medians were 3.056 and 3.067 (2/12 faster). These paired
+controls share machine resources and are separate from the scaling runs.
