@@ -701,6 +701,23 @@ pub unsafe extern "C" fn cinch_alloc_shaped_desc(size: i64, kind: i64, desc: *co
     unsafe { crate::block::allocate_shaped_desc(size as usize, shaped_kind(kind), desc, false) }
 }
 
+/// Can a small block go straight to the allocator after its children
+/// have been released? Exclude escape words and any pending destructor.
+///
+/// # Safety
+/// `p` is a dead heap block with original header `h` and intact box payload.
+#[inline(always)]
+pub(crate) unsafe fn can_free_directly(p: *mut u8, h: u64) -> bool {
+    use crate::block;
+    let k = block::kind(h);
+    if block::kind_has_shape(k) {
+        return k != block::KIND_FINALIZED && !block::shape_escaped(block::layout(h));
+    }
+    k == block::KIND_BYTES
+        && block::layout(h) != block::LAYOUT_BIG
+        && unsafe { (*p.cast::<crate::bytes::Bytes>()).is_inline() }
+}
+
 /// Deallocate the header block behind `word`: the raw release of a block
 /// whose count has reached zero. It does not visit the block's children
 /// (that is [`crate::rc::cinch_drop_slow`]); it only releases what a
@@ -727,11 +744,8 @@ pub unsafe extern "C" fn cinch_free(word: i64) {
         return;
     }
     let k = crate::block::kind(h);
-    // A finalized block is shaped too, but its reclaimer runs below.
     if !crate::heap::rc_debug()
-        && crate::block::kind_has_shape(k)
-        && k != crate::block::KIND_FINALIZED
-        && !crate::block::shape_escaped(crate::block::layout(h))
+        && unsafe { can_free_directly(p, h) }
         && unsafe {
             crate::heap::try_free_small_fast(crate::small::local(), p.sub(crate::block::HEADER_BYTES), None)
         }
@@ -2052,6 +2066,20 @@ pub extern "C" fn cinch_io_sleep(millis: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_inline_byte_storage_can_skip_the_destructor() {
+        let inline = box_bytes_copy_slice(b"payload");
+        let external = box_bytes(crate::bytes::Bytes::new(7).unwrap());
+        let empty = box_bytes_inline(0, false);
+        for (word, direct) in [(inline, true), (external, false), (empty, false)] {
+            let p = word as usize as *mut u8;
+            unsafe {
+                assert_eq!(can_free_directly(p, crate::block::read_header(p)), direct);
+                cinch_free(word);
+            }
+        }
+    }
 
     #[cfg(not(target_os = "unknown"))]
     #[test]

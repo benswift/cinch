@@ -8,7 +8,7 @@ on x86_64 Linux, arm64 Linux and arm64 macOS.
 
 | Target | Work included |
 | --- | --- |
-| `//:diagnostics` | Compiler layout and bootstrap driver tests |
+| `//:diagnostics` | Compiler layout, checkout runtime unit and allocator tests, and bootstrap driver tests |
 | `//:pins` | Platform check, pinned compilers and runtime |
 | `//:ladder` | Pins and the checked bootstrap ladder |
 | `//:native` | Ladder, seven tool crates, Stage 3 LSP and model CLI |

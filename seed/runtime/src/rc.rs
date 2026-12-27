@@ -1097,13 +1097,9 @@ unsafe fn dispose_fast(
     local: Option<&crate::small::Heap>,
     batch: Option<&mut crate::small::RemoteBatch>,
 ) {
-    let k = block::kind(h);
-    // A finalized block is shaped too, but its reclaimer runs in `dispose`.
     if !debug
         && !recording_disposal_order()
-        && block::kind_has_shape(k)
-        && k != block::KIND_FINALIZED
-        && !block::shape_escaped(block::layout(h))
+        && unsafe { crate::abi::can_free_directly(p, h) }
         && unsafe { crate::heap::try_free_small_fast(local, p.sub(block::HEADER_BYTES), batch) }
     {
         return;
@@ -1230,6 +1226,32 @@ mod tests {
             })
             .expect("spawn");
         assert_eq!(handle.join().expect("release thread"), N);
+    }
+
+    #[test]
+    fn releasing_remote_inline_bytes_keeps_a_shared_leaf_alive() {
+        // Several full remote batches and a partial one after the owner exits.
+        const N: u64 = 257;
+        let (root, retained) = std::thread::spawn(|| {
+            let retained = crate::abi::box_bytes_copy_slice(b"keep");
+            unsafe { cinch_dup(retained) };
+            let mut list = ctor(CONS_O, &[retained, immortal_nil()]);
+            for _ in 1..N {
+                let leaf = crate::abi::box_bytes_copy_slice(b"drop");
+                list = ctor(CONS_O, &[leaf, list]);
+            }
+            (list, retained)
+        })
+        .join()
+        .unwrap();
+
+        let before = crate::heap::thread_freed();
+        unsafe { cinch_drop(root) };
+        assert_eq!(crate::heap::thread_freed() - before, 2 * N - 1);
+        assert_eq!(rc_of(retained), 1);
+        assert_eq!(unsafe { crate::abi::as_bytes(retained) }.as_slice(), b"keep");
+        unsafe { cinch_drop(retained) };
+        assert_eq!(crate::heap::thread_freed() - before, 2 * N);
     }
 
     #[test]
