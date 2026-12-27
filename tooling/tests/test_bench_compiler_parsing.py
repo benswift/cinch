@@ -76,6 +76,11 @@ class ParserStage(unittest.TestCase):
 
 
 class ParserTimings(unittest.TestCase):
+    def test_short_range_exposes_the_expensive_half_to_stealing(self):
+        sections = bench.short_range_bundle().split(b"-- source: ")[1:]
+        self.assertEqual(len(sections), 8)
+        self.assertEqual([s.count(b": Int -> Int") for s in sections], [11000] * 4 + [30] * 4)
+
     def test_skewed_bundle_keeps_large_files_in_one_count_based_batch(self):
         sections = bench.skewed_bundle().split(b"-- source: ")[1:]
         self.assertEqual(len(sections), 256)

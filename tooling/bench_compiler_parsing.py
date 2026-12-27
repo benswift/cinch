@@ -163,6 +163,13 @@ def skewed_bundle():
     return bundle({f"src/file{i:03d}.cinch": heavy if i < 32 else light for i in range(256)})
 
 
+def short_range_bundle():
+    # Four workers get eight individual files, with all the slow callbacks
+    # in the lower half. Keep the input fixed across worker counts.
+    heavy, light = generated(1, 11000), generated(1, 30)
+    return bundle({f"src/file{i:03d}.cinch": heavy if i < 4 else light for i in range(8)})
+
+
 def child_cpu_seconds():
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return usage.ru_utime + usage.ru_stime
@@ -245,6 +252,8 @@ def main():
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument("--source", type=Path, help="measure only this source file")
     workload.add_argument("--skewed", action="store_true", help="measure a bundle with clustered large files")
+    workload.add_argument("--short-range", action="store_true",
+                          help="measure stealing across four large files followed by four small files")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--phase-times", action="store_true", help="include parse, process CPU and tree teardown times")
     mode.add_argument("--alloc-stats", action="store_true", help="measure process allocations and check leaks without timing")
@@ -281,6 +290,8 @@ def main():
             measure(directory, args, probes, args.source.name, args.source.read_bytes(), writer)
         elif args.skewed:
             measure(directory, args, probes, "skewed", skewed_bundle(), writer)
+        elif args.short_range:
+            measure(directory, args, probes, "short-range", short_range_bundle(), writer)
         else:
             measure(directory, args, probes, "balanced", generated(128, 120), writer)
             measure(directory, args, probes, "single", generated(1, 12000), writer)
