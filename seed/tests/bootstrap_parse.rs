@@ -357,10 +357,11 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
         .collect();
     let markers = common::cinch_corpus::source("bootstrap_parse", "module_markers");
     let islands = common::cinch_corpus::source("bootstrap_parse", "section_islands");
+    let windows = common::cinch_corpus::source("bootstrap_parse", "section_windows");
     let operators = common::cinch_corpus::source("bootstrap_parse", "section_operators");
     for (tag, input) in [
         ("GROUPS", large.as_str()), ("BUNDLE", sections), ("REC", recovery), ("MARKERS", markers),
-        ("ISLANDS", islands), ("OPERATORS", operators),
+        ("ISLANDS", islands), ("OPERATORS", operators), ("WINDOWS", windows),
     ] {
         let mut reports = BTreeSet::new();
         for workers in ["1", "2", "4"] {
@@ -379,6 +380,17 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
                     let name = format!("function{i}");
                     assert_eq!(pair, [name.as_str(), name.as_str()]);
                 }
+            }
+            if tag == "WINDOWS" {
+                // The two comment openers straddle 16-byte windows starting
+                // at the newline after a header. The quote in the first
+                // comment must not hide the later Unicode operator.
+                assert_eq!(parse_report(&report).0[tag].unmodeled, 0, "{report}");
+                let names: Vec<_> = report.lines()
+                    .filter_map(|s| s.strip_prefix("D WINDOWS "))
+                    .collect();
+                assert_eq!(names, ["dash-name", "next-name", "text", "window", "tail"], "{report}");
+                assert!(report.lines().any(|s| s == "B WINDOWS window <= left"), "{report}");
             }
             if tag == "OPERATORS" {
                 // Each importer parses successfully without the later module,
@@ -435,7 +447,7 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
         );
         assert_eq!(code, Some(5), "{workers} workers: {stderr}\n{report}");
         assert!(stderr.split_whitespace().any(|word| word == "leaked=0"), "{stderr}");
-        assert!(report.contains("ERROR failed ERROR:4:17:"), "{report}");
+        assert!(report.contains("ERROR failed ERROR:11:17:"), "{report}");
         reports.insert(report);
     }
     assert_eq!(reports.len(), 1, "first lexical error changed with worker count");
