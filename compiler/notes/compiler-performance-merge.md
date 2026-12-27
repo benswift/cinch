@@ -620,11 +620,17 @@ Use the same stage's base package for both executables. Save the old
 binary before rebuilding. The timing command starts a new process for
 each sample. It uses the default compiler tuning with a runtime thread
 budget set by `CINCH_THREADS`. In particular a one-thread run still
-includes any work needed to prepare parallel batches.
+includes any work needed to prepare parallel batches. To vary compiler
+batch sizes too, use `--explicit-jobs`. That mode uses the regular
+`--check-types --jobs N` path for process wall time or allocation counts.
+At 96 definitions the default tuning uses one item per batch, while
+explicitly selecting four workers targets three items per batch in
+`tuning-chunk-size` when all 96 belong to one work list.
 
 ```sh
 node tooling/bench_compiler_checking.mjs --baseline "$old" --workers 1,2,4 --samples 7
 node tooling/bench_compiler_checking.mjs --baseline "$old" --workers 1,4 --alloc-stats --samples 1
+node tooling/bench_compiler_checking.mjs --baseline "$old" --workers 1,2,4 --explicit-jobs --case skewed
 ```
 
 Select a workload with `--case` and vary the number of generated

@@ -3,7 +3,8 @@
 // node tooling/bench_compiler_checking.mjs --baseline /path/to/old/cinch --workers 1,4 --samples 7
 // Add --alloc-stats --samples 1 for a separate, leak-checked measurement.
 // --time-check-types measures resolution through diagnostics as check_ns.
-// CINCH_THREADS sets the runtime budget. Keep the driver's default tuning.
+// By default CINCH_THREADS sets the runtime budget. Pass --explicit-jobs
+// to tune compiler batches with -j too. That CLI only reports wall time.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -75,15 +76,16 @@ function positive(value) {
   return Number(value);
 }
 
-function measure(compiler, interfaces, cwd, workers, stats) {
+function measure(compiler, interfaces, cwd, workers, stats, jobs) {
   const env = { ...process.env, CINCH_THREADS: String(workers) };
   delete env.CINCH_ALLOC_STATS;
   delete env.CINCH_LEAK_CHECK;
   if (stats) Object.assign(env, { CINCH_ALLOC_STATS: '1', CINCH_LEAK_CHECK: '1' });
   const errors = path.join(cwd, 'client.ll.diagnostics');
   fs.rmSync(errors, { force: true });
+  const mode = jobs ? ['--check-types', '--jobs', String(workers)] : ['--time-check-types'];
   const start = process.hrtime.bigint();
-  const run = spawnSync(compiler, ['--time-check-types', '--interfaces', interfaces, 'Main.cinch', 'client.ll'],
+  const run = spawnSync(compiler, [...mode, '--interfaces', interfaces, 'Main.cinch', 'client.ll'],
     { cwd, env, encoding: 'utf8' });
   const wall = process.hrtime.bigint() - start;
   if (run.error) throw run.error;
@@ -98,6 +100,7 @@ function measure(compiler, interfaces, cwd, workers, stats) {
     }
     return counts.slice(1);
   }
+  if (jobs) return [wall.toString()];
   const timed = JSON.parse(run.stdout);
   const fields = ['open_ns', 'decode_ns', 'validate_ns', 'parse_ns', 'check_ns'];
   return [wall.toString(), ...fields.map(key => {
@@ -115,15 +118,18 @@ function main() {
     workers: { type: 'string', default: '1,4' },
     samples: { type: 'string', default: '3' },
     'alloc-stats': { type: 'boolean' },
+    'explicit-jobs': { type: 'boolean' },
   } });
   const workers = values.workers.split(',').map(positive);
   const samples = positive(values.samples);
   const count = positive(values.count);
   const stats = values['alloc-stats'];
+  const jobs = values['explicit-jobs'];
   const interfaces = path.resolve(values.stage, 'base.cpk');
   const compilers = [['current', path.resolve(values.stage, 'cinch')]];
   if (values.baseline) compilers.unshift(['baseline', path.resolve(values.baseline)]);
-  const columns = stats ? 'blocks,bytes,peak' : 'wall_ns,open_ns,decode_ns,validate_ns,parse_ns,check_ns';
+  const timing = jobs ? 'wall_ns' : 'wall_ns,open_ns,decode_ns,validate_ns,parse_ns,check_ns';
+  const columns = stats ? 'blocks,bytes,peak' : timing;
   console.log('case,generated_definitions,compiler,workers,sample,' + columns);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cinch-check-'));
   try {
@@ -137,7 +143,7 @@ function main() {
         for (const threads of counts) {
           const order = trial % 2 ? [...compilers].reverse() : compilers;
           for (const [label, binary] of order) {
-            const row = measure(binary, interfaces, dir, threads, stats);
+            const row = measure(binary, interfaces, dir, threads, stats, jobs);
             if (trial >= 0) console.log([name, count, label, threads, trial + 1, ...row].join(','));
           }
         }
