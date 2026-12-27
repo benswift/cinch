@@ -364,3 +364,60 @@ each pair to reduce sensitivity to changes in host load. Over 12 pairs
 the compiler medians were 6.184 and 6.192 seconds (6/12 faster), and
 the skewed medians were 3.056 and 3.067 (2/12 faster). These paired
 controls share machine resources and are separate from the scaling runs.
+
+## Source preparation before parallel parsing
+
+In `0f571fd37` the Unicode normalizer and island masker share a 16-byte
+search for quotes, comment openers and pass-specific bytes. A second
+load offset by one checks the dash after a dash or opening brace,
+including at the last lane. Each caller still interprets quotes and
+handles the short tail using its own rules. The section splitter searches
+for a newline followed by a file marker, with a separate check at byte
+zero. It counts line feeds in blocks between markers. The newline after
+a header can also introduce the next header of an empty file.
+
+The comparison against `f2991fdd2` uses the same checkout lexer, local
+runtime archive, CPU affinity and frozen 445-file input (16,115,304 bytes)
+as the preceding scheduler experiment. The rebuilt compiler itself has
+446 files. The bootstrap pins are unchanged. Each row gives the medians
+of alternating pairs in seconds. Process wall time includes I/O, reporting
+and tree release. The last column counts pairs with a faster parse.
+
+| Input | Workers | Parse before → after | Process wall | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Compiler | 1 | 6.066 → 6.210 | 6.463 → 6.591 | 4/7 |
+| Compiler | 2 | 3.372 → 3.192 | 3.838 → 3.572 | 4/7 |
+| Compiler | 4 | 2.003 → 1.748 | 2.366 → 2.285 | 6/7 |
+| `--skewed` | 1 | 2.553 → 2.612 | 3.027 → 2.794 | 3/5 |
+| `--skewed` | 4 | 1.278 → 1.134 | 1.469 → 1.270 | 4/5 |
+
+The alternating compiler medians give 3.55× from one to four workers.
+That ratio benefits from a slow one-worker median. A second control
+ran one worker per binary simultaneously on CPUs 1 and 2, swapping CPUs
+each pair. Compiler medians were 6.458 → 6.116 seconds (12/12 faster),
+and skewed medians were 3.017 → 2.970 seconds (9/12 faster). These
+concurrent controls share resources and are excluded from scaling ratios.
+
+In separate four-worker probes, monotonic timestamps around the three
+calls at the start of `parse-program-with-index-tuned` gave these medians
+in milliseconds. The total is the median of per-run sums. Both inputs
+improved in all seven pairs for that total. The larger differences in
+whole-parser medians also include variation in parallel execution.
+
+| Input | Unicode | Island masking | Section boundaries | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Compiler | 86.7 → 67.6 | 93.3 → 72.6 | 74.7 → 24.2 | 256.7 → 163.4 |
+| `--skewed` | 1.0 → 2.0 | 0.5 → 0.7 | 27.8 → 10.4 | 29.6 → 13.4 |
+
+In the new compiler probe, thread CPU clocks inside the eight section
+callbacks attributed a median 53% of callback CPU to lexing and header
+construction, 40% to bodies and under 1% to local scope construction.
+Between the first callback starting and the last finishing, 4.5% of
+available worker time fell outside callbacks. This includes scheduling
+and time waiting for the final jobs. These clocks were added to probe
+IR only. The table of whole-parser times uses uninstrumented callbacks.
+
+Module names, byte ranges and line numbers matched across all runs.
+Separate leak-checked runs of the compiler input saved 1,334 allocations
+and 32,023 allocated bytes at both one and four workers. Four-worker
+peak live bytes varied from 405 to 409 MB across those two runs.
