@@ -2240,7 +2240,7 @@ actual-index-scoped gamma facts term = case term of
     case core-tuple-fields carrier of
       Some types -> case actual-tuple-indices gamma facts types fields of
         Some values -> let index = UIndexTuple carrier values in
-          if valid-type index && typed-index-admissible index then Some index else None
+          if typed-index-admissible index then Some index else None
         None -> None
       None -> None
   other -> case scoped-structural-call-index gamma facts term of

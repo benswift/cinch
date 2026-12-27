@@ -1068,7 +1068,7 @@ scope-remove id entries = filter (\(key, value) -> id /= key) entries
 scope-local: Nat -> UType -> ProofScope -> ProofScope
 scope-local id ty scope = case scope of ProofScope types values proofs bodies guards effs actual-sources observations -> ProofScope ((id, ty) : types) (scope-remove id values) (scope-remove id proofs) bodies guards effs actual-sources (core-observations-without id observations)
 scope-index-valid: UType -> UType -> Bool
-scope-index-valid carrier value = valid-type value && typed-index-admissible value && kind-equal (type-kind value) (value-kind carrier)
+scope-index-valid carrier value = typed-index-admissible value && kind-equal (type-kind value) (value-kind carrier)
 -- | A number literal, possibly under the refinement and cast wrappers the
 -- checker puts round one.
 core-number-literal: CoreTerm -> Bool

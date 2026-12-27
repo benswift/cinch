@@ -1592,18 +1592,18 @@ closed-bisim-operand ty = case ty of
 
 closed-type: UType -> Bool
 closed-type ty = case ty of
-  UIndexForget value -> valid-type ty && typed-index-admissible ty && closed-type value
-  UIndexByteLength value -> valid-type ty && typed-index-admissible ty && closed-type value
-  UIndexMeasure measure value -> valid-type ty && typed-index-admissible ty && closed-type value
-  UIndexStringLength value -> valid-type ty && typed-index-admissible ty && closed-type value
-  UIndexBorrowRead value -> valid-type ty && typed-index-admissible ty && closed-type value
+  UIndexForget value -> typed-index-admissible ty && closed-type value
+  UIndexByteLength value -> typed-index-admissible ty && closed-type value
+  UIndexMeasure measure value -> typed-index-admissible ty && closed-type value
+  UIndexStringLength value -> typed-index-admissible ty && closed-type value
+  UIndexBorrowRead value -> typed-index-admissible ty && closed-type value
   UIndexConstructor name arrow input -> valid-type ty && closed-type arrow && closed-type input
   UIndexList element fields -> valid-type ty && closed-type element && closed-type fields
   UIndexTuple element fields -> valid-type ty && closed-type element && closed-type fields
-  UIndexCall function args -> valid-type ty && typed-index-admissible ty && closed-type args
-  UIndexStructural function actuals args -> valid-type ty && typed-index-admissible ty && closed-type actuals && closed-type args
-  UIndexPromote value -> valid-type ty && typed-index-admissible ty && closed-type value
-  UIndexMath op left right -> valid-type ty && typed-index-admissible ty && closed-type left && closed-type right
+  UIndexCall function args -> typed-index-admissible ty && closed-type args
+  UIndexStructural function actuals args -> typed-index-admissible ty && closed-type actuals && closed-type args
+  UIndexPromote value -> typed-index-admissible ty && closed-type value
+  UIndexMath op left right -> typed-index-admissible ty && closed-type left && closed-type right
   URefine id name carrier predicate -> valid-type ty && closed-type carrier && closed-type predicate
   URefineFormer name ids body -> valid-type ty && closed-type body
   UPropLit value -> valid-type ty && (True)
