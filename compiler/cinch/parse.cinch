@@ -324,12 +324,14 @@ parse-body-sections src indexed section-toks acc = case section-toks of
 -- Each task needs a private Bytes view because byte literals are mutable.
 -- Bound the number of full-source copies even for thousands of tiny files.
 -- An explicit single worker keeps the original buffers throughout.
+parser-budget: CompileTuning -> Nat
+parser-budget tuning = if tuning.workers == 0 then 16 else tuning.workers * 2
+
 parser-width: CompileTuning -> Nat -> Nat
 parser-width tuning count =
   if tuning.workers == 1 then count
   else
-    let workers = if tuning.workers == 0 then 8 else tuning.workers
-        budget = workers * 2
+    let budget = parser-budget tuning
         minimum = case checked-div (saturating-sub (count + budget) 1) budget of Some n -> n; None -> count
         width = tuning-chunk-size tuning count
     in if minimum > width then minimum else width
@@ -363,18 +365,50 @@ section-bodies text indexed count groups = case groups of
   _ -> case split-at (count / 2) groups of
     (left, right) -> section-pair text indexed count left right
 
+-- Keep sections in source order so diagnostics and duplicate names are
+-- deterministic. Divide the remaining bytes among the remaining tasks.
+-- Recompute the target after a large file overshoots a boundary.
+section-groups:
+  Nat -> Nat -> Nat -> List (String, Nat, Nat, Nat) ->
+  List (String, Nat, Nat, Nat) -> List (List (String, Nat, Nat, Nat)) ->
+  List (List (String, Nat, Nat, Nat))
+section-groups size start remaining sections group acc = case sections of
+  [] -> case group of
+    [] -> reverse acc
+    _ -> reverse (reverse group : acc)
+  first : rest -> case first of
+    (_, _, end, _) ->
+      if remaining > 1 && (saturating-sub end start) * remaining >= saturating-sub size start then
+        section-groups size end (remaining - 1) rest [] (reverse (first : group) : acc)
+      else section-groups size start remaining rest (first : group) acc
+
+-- When there is no island to mask, copy the source just once per
+-- header task. Both consumers read it without mutating it.
+section-sources: Bytes -> Bytes -> Option (String, Option String)
+section-sources src lex-src = case from-bytes src of
+  None -> None
+  Some text ->
+    if content-eq src lex-src then Some (text, None)
+    else case from-bytes lex-src of
+      None -> None
+      Some masked -> Some (text, Some masked)
+
 parse-sections: CompileTuning -> String -> Bytes -> Bytes -> HashMap String Module -> List (String, Nat, Nat, Nat) -> Result ErrorBundle (List Module)
 parse-sections tuning name src lex-src interfaces sections =
   let count = length-nat sections
-      width = parser-width tuning count
       sequential = \() -> case lex-and-header-sections name src lex-src sections [] [] of
         Err bundle -> Err bundle
         Ok (tokens, headers) -> Ok (parse-body-sections src (index-module-names headers interfaces) tokens [])
-  in if count <= width then sequential ()
-    else case (from-bytes src, from-bytes lex-src) of
-      (Some text, Some masked) ->
-        let groups = chunk-list width sections
-            results = parMap (\group -> lex-and-header-sections name (to-bytes text) (to-bytes masked) group [] []) groups
+  in if tuning.workers == 1 || count <= 1 then sequential ()
+    else case section-sources src lex-src of
+      Some (text, masked) ->
+        let budget = parser-budget tuning
+            groups = if count <= budget then chunk-list 1 sections
+              else section-groups (len src) 0 budget sections [] []
+            results = parMap (\group ->
+              let bytes = to-bytes text
+                  input = case masked of None -> bytes; Some m -> to-bytes m
+              in lex-and-header-sections name bytes input group [] []) groups
         in case collect-section-headers results [] [] of
           Err bundle -> Err bundle
           Ok (batches, headers) ->

@@ -356,8 +356,10 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
         .map(|i| common::cinch_corpus::fill(template, &[("index", &i.to_string())]))
         .collect();
     let markers = common::cinch_corpus::source("bootstrap_parse", "module_markers");
+    let islands = common::cinch_corpus::source("bootstrap_parse", "section_islands");
     for (tag, input) in [
         ("GROUPS", large.as_str()), ("BUNDLE", sections), ("REC", recovery), ("MARKERS", markers),
+        ("ISLANDS", islands),
     ] {
         let mut reports = BTreeSet::new();
         for workers in ["1", "2", "4"] {
@@ -376,6 +378,21 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
                     let name = format!("function{i}");
                     assert_eq!(pair, [name.as_str(), name.as_str()]);
                 }
+            }
+            if tag == "ISLANDS" {
+                // The first real bang follows a complete 16-byte scan window
+                // starting at the preceding newline. Keep the padding in the
+                // fixture. Eighteen sections exceed the default 16 tasks,
+                // exercising source-size partitioning and ordered reassembly.
+                assert_eq!(parse_report(&report).0[tag].unmodeled, 0, "{report}");
+                let names: Vec<_> = report.lines()
+                    .filter_map(|s| s.strip_prefix("D ISLANDS "))
+                    .collect();
+                assert_eq!(names, [
+                    "before", "quoted", "line", "nested", "plain", "fenced",
+                    "ticks", "letter", "after", "pad0", "pad1", "pad2", "pad3",
+                    "pad4", "pad5", "pad6", "pad7", "pad8", "tail",
+                ], "{report}");
             }
             if tag == "MARKERS" {
                 // A quoted marker contributes nothing. Only the second module
