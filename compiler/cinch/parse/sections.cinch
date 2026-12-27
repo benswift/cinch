@@ -3,60 +3,62 @@ import cinch/ast (Module)
 import cinch/parallel (flatten-lists)
 import cinch/parse/boundary (skip-line-comment)
 import cinch/parse/token (Fix, slice-src)
-import cinch/soa/index (nat-to-u64-clamped)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import cinch/source-label (path-basename, source-section-module-name)
 import data/bool
 import data/bytes
 import data/list (List, reverse)
+import data/machine (count-ones-u32, u32-to-u64, wrapping-sub-i64)
 import data/nat
 import data/option (None, Option, Some)
 import data/string (from-bytes, to-bytes)
+import prim/wide (simd-u8x16-cmpeq, simd-u8x16-movemask, simd-u8x16-splat)
 import text/lex/token (Span)
 import text/parse (ErrorBundle)
 
 export SectionBody, LocalBody, RetryBody, collect-sections, section-groups, section-sources
 export split-source-sections, plan-sections, finish-sections
 
-has-source-header-at: Bytes -> Bytes -> Nat -> Bool
-has-source-header-at header bs pos =
-  if pos <= 9223372036854775807 then match-range bs (to-i64 pos) header 0 (len-i64 header)
-  else False
+-- Count only LF, as in the lexer. Do not read into the next header.
+#[decreases(end - i)]
+line-at: Bytes -> Nat -> Nat -> Nat -> Nat
+line-at src i end line =
+  if i + 16 <= end && i + 16 <= len src then
+    let hits = simd-u8x16-movemask (simd-u8x16-cmpeq (load-u128 src i) (simd-u8x16-splat 10))
+    in line-at src (i + 16) end (line + u64-to-nat-clamped (u32-to-u64 (count-ones-u32 hits)))
+  else if i < end && i < len src then
+    line-at src (i + 1) end (if get-u8 src i == 10 then line + 1 else line)
+  else line
 
-#[decreases(len bs - pos)]
-scan-source-sections: String -> Bytes -> Bytes -> Nat -> Nat -> Option (String, Nat, Nat) -> List (String, Nat, Nat, Nat) -> List (String, Nat, Nat, Nat)
-scan-source-sections entry-base header bs pos line cur acc =
-  let n = len bs in
-  if pos >= n then
-    let done = case cur of
-          None -> acc
-          Some (mname, start-b, start-l) -> (mname, start-b, n, start-l) : acc in
-    reverse done
-  else
-    let eol = skip-line-comment bs pos n
-        next-pos = if eol < n then eol + 1 else n
-    in if next-pos <= pos then
-      let done = case cur of
-            None -> acc
-            Some (mname, start-b, start-l) -> (mname, start-b, n, start-l) : acc in
-      reverse done
-    else
-      let next-line = line + 1 in
-      if has-source-header-at header bs pos then
-        let acc1 = case cur of
-              None -> acc
-              Some (mname, start-b, start-l) -> (mname, start-b, pos, start-l) : acc in
-        let raw = slice-src bs (Span (nat-to-u64-clamped (pos + len header)) (nat-to-u64-clamped eol) 1 1)
-            mname = source-section-module-name entry-base raw
-        in scan-source-sections entry-base header bs next-pos next-line (Some (mname, next-pos, next-line)) acc1
-      else
-        scan-source-sections entry-base header bs next-pos next-line cur acc
+-- After offset zero the LF is part of the search key. Mid-line markers
+-- never split a file, and the LF belongs to the preceding section.
+next-header: Bytes -> Bytes -> Nat -> Nat
+next-header src marker pos =
+  if pos > 9223372036854775807 then len src else
+  let found = find-substring-from src (to-i64 pos) marker in
+  if found < 0 then len src else from-i64 found + 1
+
+#[decreases(len src - pos)]
+scan-source-sections: String -> Bytes -> Bytes -> Nat -> Nat -> List (String, Nat, Nat, Nat) -> List (String, Nat, Nat, Nat)
+scan-source-sections entry-base marker src pos line acc =
+  let end = len src
+      label = pos + saturating-sub (len marker) 1
+      eol = skip-line-comment src label end
+      start = if eol < end then eol + 1 else end
+      stop = next-header src marker eol
+      raw = slice-src src (Span (nat-to-u64-clamped label) (nat-to-u64-clamped eol) 1 1)
+      name = source-section-module-name entry-base raw
+      done = (name, start, stop, line + 1) : acc
+  in if stop > pos && stop < end then
+    scan-source-sections entry-base marker src stop (line-at src start stop (line + 1)) done
+  else reverse done
 
 split-source-sections: String -> Bytes -> List (String, Nat, Nat, Nat)
 split-source-sections entry-name src =
-  -- Allocate one marker for the bundle and reuse it across lines.
-  let header = to-bytes "-- source: " in
-  if find-substring-from src 0 header < 0 then []
-  else scan-source-sections (path-basename entry-name) header src 0 1 None []
+  let marker = to-bytes "\n-- source: "
+      first = if match-range src 0 marker 1 (wrapping-sub-i64 (len-i64 marker) 1) then 0 else next-header src marker 0
+  in if first == len src then []
+    else scan-source-sections (path-basename entry-name) marker src first (line-at src 0 first 1) []
 
 -- Keep sections in source order so diagnostics and duplicate names are
 -- deterministic. Divide the remaining bytes among the remaining tasks.

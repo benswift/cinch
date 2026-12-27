@@ -5,7 +5,6 @@ import cinch/ast as ast
 import cinch/document (JStr)
 import cinch/nominal (definition-member)
 import cinch/parallel (CompileTuning, chunk-list, default-tuning, flatten-lists, tuning-chunk-size)
-import cinch/parse/boundary (scan-quoted, skip-block-comment, skip-line-comment)
 import cinch/parse/decl (DeriveExpandState, JsonDeriveOptions, parse-block, parse-json-attr-bool)
 import cinch/parse/decl (parse-json-attr-casing, submodule-marker-owner, unquote-json-attr-str)
 import cinch/parse/expr (parse-expr, parse-record-expr-fields)
@@ -23,6 +22,7 @@ import cinch/parse/sections (
 )
 import cinch/parse/shapes (derive-lib)
 import cinch/parse/shapes (lower-shapes)
+import cinch/parse/source (normalize-unicode-source)
 import cinch/parse/temporal-attribute (unchecked-attributes)
 import cinch/parse/token (
   Fix, attach-module-hotpatch-name, recover-decl
@@ -47,7 +47,7 @@ import data/char as char
 import data/hash-map (HashMap)
 import data/hash-map as hash-map
 import data/list hiding (foldr)
-import data/machine (bit-and-u64, bit-or-u64, checked-u64-to-i64, eq-u64, wrapping-add-u64)
+import data/machine (checked-u64-to-i64, wrapping-add-u64)
 import data/nat
 import data/option (None, Option, Some)
 import data/string hiding (
@@ -144,65 +144,6 @@ parse-module-ranges tuning src table interfaces fix =
             Some text -> parse-ranges text scopes width count ranges
             None -> None
     _ -> None
-
-unicode-math-alias: Nat -> Option String
-unicode-math-alias code = case code of
-  8704 -> Some "forall " -- ∀
-  8707 -> Some "exists " -- ∃
-  8594 -> Some "->" -- →
-  8658 -> Some "==>" -- ⇒
-  8596 -> Some "<->" -- ↔
-  8804 -> Some "<=" -- ≤
-  8805 -> Some ">=" -- ≥
-  8800 -> Some "/=" -- ≠
-  8743 -> Some "&&" -- ∧
-  8744 -> Some "||" -- ∨
-  172 -> Some "Not " -- ¬
-  8592 -> Some "<-" -- ←
-  8739 -> Some "%|" -- ∣
-  215 -> Some "*" -- ×
-  _ -> None
-
--- Keep the input slab intact unless an operator actually changes.
--- Only materialize the runs between replacements, never individual chars.
-source-run: Bytes -> Nat -> Nat -> String
-source-run src start end = slice-src src (Span (nat-to-u64-clamped start) (nat-to-u64-clamped end) 1 1)
-
-#[diverges]
-normalize-runs: Bytes -> Nat -> Nat -> List String -> Bytes
-normalize-runs src start i acc =
-  let end = len src in
-  if i >= end then case acc of
-    [] -> src
-    _ -> to-bytes (concat-all (reverse (source-run src start end : acc)))
-  else
-    let c = get src i in
-    if c == 34 || c == 39 then
-      normalize-runs src start (scan-quoted src (i + 1) end (get-u8 src i)) acc
-    else if (c == 45 || c == 123) && i + 1 < end && get src (i + 1) == 45 then
-      let next = if c == 45 then skip-line-comment src (i + 2) end else skip-block-comment src (i + 2) end 1 in
-      normalize-runs src start next acc
-    else if c < 128 then normalize-runs src start (i + 1) acc
-    else case utf8-at src i of
-      None -> src
-      Some (ch, width) -> case unicode-math-alias (char/code ch) of
-        None -> normalize-runs src start (i + width) acc
-        Some ascii -> normalize-runs src (i + width) (i + width) (ascii : source-run src start i : acc)
-
--- An ASCII file cannot contain a math alias. Check four words at once
--- before paying for the quote- and comment-aware normalization pass.
-#[decreases(len src - pos)]
-ascii-source: Bytes -> Nat -> Bool
-ascii-source src pos =
-  if pos + 32 <= len src then
-    let a = bit-or-u64 (load-le64 src pos) (load-le64 src (pos + 8))
-        b = bit-or-u64 (load-le64 src (pos + 16)) (load-le64 src (pos + 24))
-    in eq-u64 (bit-and-u64 (bit-or-u64 a b) 0x8080808080808080) 0 && ascii-source src (pos + 32)
-  else if pos < len src then get-u8 src pos < 128 && ascii-source src (pos + 1)
-  else True
-
-normalize-unicode-source: Bytes -> Bytes
-normalize-unicode-source src = if ascii-source src 0 then src else normalize-runs src 0 0 []
 
 default-module-name: String -> String
 default-module-name name =

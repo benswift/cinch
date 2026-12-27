@@ -15,6 +15,7 @@ import algebra/semigroup
 import cinch/ast
 import cinch/ast/codec (source-expression-children)
 import cinch/parse/boundary (scan-quoted, skip-block-comment, skip-line-comment)
+import cinch/parse/source (source-candidate)
 import cinch/parse/token (Fix)
 import cinch/parse/type (PBad, POk, Ps, is-punct-t, sp-of)
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
@@ -22,7 +23,6 @@ import data/bool
 import data/bytes
 import data/list
 import data/machine (
-  bit-or-u32, trailing-zeros-u32, u32-to-u64,
   le-u64, lt-u64, u8-to-u64, wrapping-add-u64, wrapping-mul-u64, wrapping-sub-u8,
   wrapping-u64-to-u32, wrapping-u64-to-u8
 )
@@ -32,7 +32,6 @@ import data/string hiding (
   compare, concat, find-byte-from, find-substring-from, get-u8-at, length, load-le64-at,
   load-u128-at, sb-is-empty, sb-len, sb-new
 )
-import prim/wide (simd-u8x16-cmpeq, simd-u8x16-movemask, simd-u8x16-splat)
 import relation/eq ((/=), (==))
 import relation/ord ((<), (<=), (>), (>=))
 import text/lex (
@@ -576,32 +575,13 @@ mask-island dst start last =
     set-u8 dst last 125
   else ()
 
--- Only quotes, comment openers and island delimiters change the scan.
--- Skip ordinary bytes in whole windows. The scalar scanner handles the
--- tail and checks context at each candidate, including across windows.
-#[decreases(len src - i)]
-mask-candidate: Bytes -> Nat -> Nat
-mask-candidate src i =
-  if i + 16 <= len src then
-    let x = load-u128 src i
-        quotes = bit-or-u32 (simd-u8x16-movemask (simd-u8x16-cmpeq x (simd-u8x16-splat 34)))
-          (simd-u8x16-movemask (simd-u8x16-cmpeq x (simd-u8x16-splat 39)))
-        comments = bit-or-u32 (simd-u8x16-movemask (simd-u8x16-cmpeq x (simd-u8x16-splat 45)))
-          (simd-u8x16-movemask (simd-u8x16-cmpeq x (simd-u8x16-splat 123)))
-        islands = bit-or-u32 (simd-u8x16-movemask (simd-u8x16-cmpeq x (simd-u8x16-splat 96)))
-          (simd-u8x16-movemask (simd-u8x16-cmpeq x (simd-u8x16-splat 33)))
-        hits = bit-or-u32 quotes (bit-or-u32 comments islands)
-    in if hits == 0 then mask-candidate src (i + 16)
-       else i + u64-to-nat-clamped (u32-to-u64 (trailing-zeros-u32 hits))
-  else i
-
 -- Only byte offsets survive masking. Reuse the lexer's byte cursors for
 -- comments and quotes, and track source coordinates only when parsing
 -- the original island for its syntax and hole spans.
 #[diverges]
 mask-walk: Bytes -> Nat -> Option Bytes -> Bytes
 mask-walk src pos output =
-  let idx = mask-candidate src pos in
+  let idx = source-candidate src pos True in
   let end = len src in
   if idx >= end then (case output of None -> src; Some dst -> dst)
   else
