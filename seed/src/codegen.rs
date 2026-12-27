@@ -5340,9 +5340,8 @@ fn scan_body(text: &str, units: &HashSet<String>, extra: Option<&str>) -> UnitSc
 /// happen anywhere" property, so a cycle (or an invisible edge) anywhere
 /// below the unit is what makes it false.
 fn recursive_units(units: &[EmittedUnit]) -> HashSet<String> {
-    // Follow local edges explicitly; opaque external edges seed the
-    // callback-capable set below rather than disappearing from the proof.
-    let defined: HashSet<&str> = units.iter().map(|u| u.name.as_str()).collect();
+    // Keep edges to separately emitted units. Without the body we cannot
+    // rule out a callback into this unit.
     let edges: HashMap<&str, Vec<&str>> = units
         .iter()
         .map(|u| {
@@ -5351,7 +5350,6 @@ fn recursive_units(units: &[EmittedUnit]) -> HashSet<String> {
                 .callees
                 .iter()
                 .map(String::as_str)
-                .filter(|g| defined.contains(g))
                 .collect();
             out.sort_unstable();
             (u.name.as_str(), out)
@@ -5386,9 +5384,11 @@ fn recursive_units(units: &[EmittedUnit]) -> HashSet<String> {
                 recursive = true;
                 break;
             }
-            if let Some(next) = edges.get(n) {
-                stack.extend(next.iter().copied());
-            }
+            let Some(next) = edges.get(n) else {
+                recursive = true;
+                break;
+            };
+            stack.extend(next.iter().copied());
         }
         if recursive || indirect.contains(start) {
             out.insert(u.name.clone());
@@ -5468,7 +5468,16 @@ fn classify_units(units: &[EmittedUnit]) -> HashMap<String, UnitClass> {
             let mut c = out[&u.name];
             for g in &u.scan.callees {
                 let Some(gc) = out.get(g) else {
-                    continue;
+                    // Registry membership proves the symbol exists, but its
+                    // body may live in another object. Treat the call like
+                    // an extern. In particular, LLVM must not coalesce two
+                    // owned results of an allocating imported function.
+                    c.mem = MemClass::ReadWrite;
+                    c.externs = true;
+                    c.speculatable = false;
+                    c.willreturn = false;
+                    c.nofree = false;
+                    break;
                 };
                 c.mem = c.mem.max(gc.mem);
                 c.externs = c.externs || gc.externs;
