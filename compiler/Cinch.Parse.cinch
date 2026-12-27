@@ -55,7 +55,7 @@ module Cinch.Parse where
   import Text.Show (nat-to-string, char-string)
   import Algebra.Semigroup
   import Data.HashMap (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-  import Cinch.Parallel (CompileTuning, default-tuning, tuning-chunk-size, chunk-list, flatten-lists)
+  import Cinch.Parallel (CompileTuning, default-tuning, tuning-chunk-size, chunk-list, prepend-reversed, flatten-lists)
 
   export parse-program, parse-program-with, parse-program-with-index, parse-program-with-index-tuned, parse-scheme, exported-fixities, indexed-exported-fixities
   export macro-argument-groups, parse-tree-value-fields, parse-tree-record-fields, parse-tree-term, module-scope-fixes, indexed-module-scope-fixes
@@ -946,11 +946,11 @@ module Cinch.Parse where
               Some (SectionParse header fixes body) ->
                 let results = parMap (\job -> parse-decl-window offset more fixes job) jobs in
                 let sp = sp-of t in
-                case assemble-decls sp results of
+                case assemble-decls results of
                   None -> None
                   Some tail ->
                     let full = Span (span-start sp) (offset + bytes-len b) (span-line sp) (span-col sp) in
-                    let tree = prepend-decls sp (module-decls body) tail in
+                    let tree = (module-decls body) <> tail in
                     Some (SectionParse (Module full (header.name) (header.decls)) fixes (Module full (body.name) tree))
             Some [] -> None
       other -> None
@@ -1018,20 +1018,15 @@ module Cinch.Parse where
     DInlineHint sp name hint -> True
     other -> False
 
-  -- Build the final spine directly, without flattening and reversing
-  -- the complete declaration list on the joining thread.
-  assemble-decls :: Span -> List (Option (List Decl)) -> Option Decl
-  assemble-decls sp results = case results of
-    [] -> Some (DDeclsEnd sp)
+  -- Workers return their accumulators in reverse order. Restore each
+  -- window directly onto the suffix, building the module list once.
+  assemble-decls :: List (Option (List Decl)) -> Option (List Decl)
+  assemble-decls results = case results of
+    [] -> Some []
     None : rest -> None
-    Some ds : rest -> case assemble-decls sp rest of
+    Some rev : rest -> case assemble-decls rest of
       None -> None
-      Some tail -> Some (prepend-decls sp ds tail)
-
-  prepend-decls :: Span -> List Decl -> Decl -> Decl
-  prepend-decls sp ds tail = case ds of
-    [] -> tail
-    d : rest -> DDecl sp d (prepend-decls sp rest tail)
+      Some tail -> Some (prepend-reversed rev tail)
 
   parse-section-body :: List LToken -> Source -> Bool -> HashMap String Module -> Option SectionParse
   parse-section-body toks src more interfaces =
@@ -1119,7 +1114,7 @@ module Cinch.Parse where
     PBad -> case take-bal toks 0 [] of
       consumed ->
         let sp = run-span toks consumed in
-        let m = Module sp "(unparsed)" (decl-spine sp ([DUnmodeled sp (slice-src src sp)])) in
+        let m = Module sp "(unparsed)" [DUnmodeled sp (slice-src src sp)] in
         POk (reverse (m : acc)) (drop-toks toks (list-length consumed))
 
   profile-attribute :: String -> Option String
@@ -1168,7 +1163,7 @@ module Cinch.Parse where
         if is-word-t (lt-token w) "where" then
           case parse-module-block name rest3 src headers fix of
             POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> source-end src in
-              POk (Module (Span (span-start start) finish (span-line start) (span-col start)) name (decl-spine start (profiles <> ds))) rest4
+              POk (Module (Span (span-start start) finish (span-line start) (span-col start)) name (profiles <> ds)) rest4
             PBad -> PBad
         else PBad
       [] -> PBad
@@ -1192,7 +1187,7 @@ module Cinch.Parse where
       TPunct p | (p == "}") -> POk (reverse acc) rest
       TEOF -> POk (reverse acc) toks
       TVar name | (name /= "when") && not (is-operator-name name) -> header-decls (skip-header-body rest 0) src fix acc
-      TAttr text -> decls-loop toks src fix acc
+      TAttr text -> ordered-decls toks src fix acc
       other -> (case parse-decl-recover toks src fix of
         POk d tail -> header-decls tail src fix (d : acc)
         PBad -> POk (reverse acc) toks)
@@ -1245,16 +1240,23 @@ module Cinch.Parse where
   parse-block :: List LToken -> Source -> List (String, Fix) -> Ps (List Decl)
   parse-block toks src fix = case toks of
     t : rest ->
-      if is-punct-t (lt-token t) "{" then decls-loop rest src fix []
+      if is-punct-t (lt-token t) "{" then ordered-decls rest src fix []
       else PBad
     [] -> PBad
+
+  -- Whole blocks (including nested groups and header fallback) need
+  -- source order immediately. Parallel windows defer this to the join.
+  ordered-decls :: List LToken -> Source -> List (String, Fix) -> List Decl -> Ps (List Decl)
+  ordered-decls toks src fix acc = case decls-loop toks src fix acc of
+    POk rev rest -> POk (reverse rev) rest
+    PBad -> PBad
 
   decls-loop :: List LToken -> Source -> List (String, Fix) -> List Decl -> Ps (List Decl)
   decls-loop toks src fix acc = case toks of
     t : rest -> case lt-token t of
       TPunct p ->
         if p == ";" then decls-loop rest src fix acc
-        else if p == "}" then POk (reverse acc) rest
+        else if p == "}" then POk acc rest
         else decl-step toks src fix acc
       TAttr text -> (if string-strip text == "capability" then capability-decl (sp-of t) rest src fix acc
         else case repr-arguments text of
@@ -1272,9 +1274,9 @@ module Cinch.Parse where
           None -> (case test-attribute text of
             Some item -> function-hint-decl [] [(sp-of t, item)] rest src fix acc
             None -> decl-step toks src fix acc)))
-      TEOF -> POk (reverse acc) toks
+      TEOF -> POk acc toks
       _ -> decl-step toks src fix acc
-    [] -> POk (reverse acc) []
+    [] -> POk acc []
 
   repr-arguments :: String -> Option String
   repr-arguments text = let trimmed = string-strip text in
@@ -1980,7 +1982,7 @@ module Cinch.Parse where
   decl-step :: List LToken -> Source -> List (String, Fix) -> List Decl -> Ps (List Decl)
   decl-step toks src fix acc = case parse-decl-recover toks src fix of
     POk d rest -> decls-loop rest src fix (d : acc)
-    PBad -> POk (reverse acc) toks
+    PBad -> POk acc toks
 
   parse-decl-recover :: List LToken -> Source -> List (String, Fix) -> Ps Decl
   parse-decl-recover toks src fix = case parse-decl toks src fix of

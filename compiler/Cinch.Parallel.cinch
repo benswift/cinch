@@ -35,7 +35,7 @@ module Cinch.Parallel where
   export tuning-with-strategy, tuning-with-workers, tuning-with-prim-verify, tuning-with-jpl, tuning-with-proof-cache, tuning-with-replay-only, tuning-with-deny-todo, tuning-with-word-size, tuning-word-size
   export tuning-is-latency, tuning-is-throughput, tuning-is-release
   export strategy-name, parse-compile-strategy, parse-nat-word
-  export tuning-chunk-size, chunk-list, flatten-lists, apply-worker-budget
+  export tuning-chunk-size, chunk-list, prepend-reversed, flatten-lists, apply-worker-budget
 
   data CompileStrategy where
     Latency :: CompileStrategy

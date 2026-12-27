@@ -27,8 +27,8 @@ const MAIN: &str = r#"module Main where
   clause = (Nil, EIf sp (EBin sp "==" (ELitInt sp "1") (ELitInt sp "2")) (ELitInt sp "0") (ELitInt sp "1"))
 
   -- one module, one function declaration.
-  decls :: Decl
-  decls = decl-spine sp (Cons (DFun sp "main" (Cons clause Nil)) Nil)
+  decls :: List Decl
+  decls = Cons (DFun sp "main" (Cons clause Nil)) Nil
 
   ast :: Program
   ast = Program sp (Cons (Module sp "Main" decls) Nil)
@@ -53,14 +53,27 @@ const MAIN: &str = r#"module Main where
     Nil -> "none"
     Cons m rest -> m.name
 
+  -- Direct coverage walks must stop at a malformed tail just like
+  -- exprs-of, alts-of and decls-of, counting only the valid prefix.
+  nested :: Decl
+  nested =
+    let bad = EUnmodeled sp "missing" in
+    let args = EArg sp bad bad in
+    let arms = EAlt sp (PUnmodeled sp "missing") (ETuple sp args) bad in
+    let f = DFun sp "f" [(Nil, ECase sp bad arms)] in
+    DClass sp "Nested" Nil (DDecl sp f (DUnmodeled sp "tail"))
+
   main :: Int
-  main = if program-unmodeled-count ast == 0 then step1 else 1
+  main = if program-unmodeled-count ast == 0 then nested-count else 1
+
+  nested-count :: Int
+  nested-count = if decl-unmodeled-count nested == 3 then step1 else 9
 
   step1 :: Int
   step1 = if string-compare (program-name ast) "Main" == 0 then step2 else 2
 
   step2 :: Int
-  step2 = if list-length (module-decls (case ast.modules of Cons m rest -> m; Nil -> Module sp "x" (DDeclsEnd sp))) == 1 then step3 else 3
+  step2 = if list-length (module-decls (case ast.modules of Cons m rest -> m; Nil -> Module sp "x" Nil)) == 1 then step3 else 3
 
   step3 :: Int
   step3 = if list-length (ctor-arg-exprs ctor-args) == 2 then step4 else 4

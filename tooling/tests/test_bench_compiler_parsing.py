@@ -12,11 +12,13 @@ import bench_compiler_parsing as bench
 
 
 class ParserTimings(unittest.TestCase):
-    def measure(self, phases, timed_probe="new"):
+    def measure(self, phases, timed_probe="new", teardown_probe="new"):
         def run(command, *, cwd, **kwargs):
             (cwd / "result.txt").write_text("M 0 15 1\n")
             if command == [timed_probe]:
                 (cwd / "parse-ns.txt").write_text("125000000")
+            if command == [teardown_probe]:
+                (cwd / "teardown-ns.txt").write_text("10000000")
 
         out = io.StringIO()
         args = Namespace(workers=[1], samples=2, phase_times=phases)
@@ -29,6 +31,11 @@ class ParserTimings(unittest.TestCase):
         rows = self.measure(True)
         self.assertEqual([r[7] for r in rows], ["", "0.125000", "0.125000", ""])
         self.assertTrue(all(float(r[8]) >= 0 for r in rows))
+        self.assertEqual([r[9] for r in rows], ["", "0.010000", "0.010000", ""])
+
+    def test_missing_current_teardown_cannot_borrow_the_baseline_time(self):
+        with self.assertRaisesRegex(RuntimeError, "teardown"):
+            self.measure(True, teardown_probe="old")
 
     def test_missing_current_timestamp_cannot_borrow_the_baseline_time(self):
         with self.assertRaisesRegex(RuntimeError, "current probe"):

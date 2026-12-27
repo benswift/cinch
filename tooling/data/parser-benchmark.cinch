@@ -19,20 +19,33 @@ module Main where
       name : " " : nat-to-string (span-start sp) : " " : nat-to-string (span-end sp)
         : " " : nat-to-string (span-line sp) : "\n" : describe rest
 
+  -- Own the parse result inside this call. The report retains no tree
+  -- nodes. Time the return separately so teardown includes dropping the
+  -- program and soft diagnostics, plus the small cost of the return.
+  #[inline(never)]
+  parse-report :: forall r. using (io :: Io r) => Bytes ->{IO r} Option (Nat, String, Nat)
+  parse-report b = case parse-program "input" b of
+    Failed bundle -> None
+    Parsed p soft -> case clock-monotonic-ns () of
+      stop ->
+        let report = string-concat-all (describe (p.modules)) in
+        case clock-monotonic-ns () of
+          release -> Some (stop, report, release)
+
   main :: Unit ->{IO r} Int
   main u = with (io = newIO ()) in case fs-read (path-from-string "input.cinch") of
     Err e -> 1
     Ok b -> case clock-monotonic-ns () of
-      start -> case parse-program "input" b of
-        Failed bundle -> 2
-        -- Keep the AST live across the second timestamp. The process
-        -- measurement also includes reporting and releasing that tree.
-        Parsed p soft -> case clock-monotonic-ns () of
-          stop ->
+      start -> case parse-report b of
+        None -> 2
+        Some (stop, report, release) -> case clock-monotonic-ns () of
+          done ->
             let elapsed = nat-to-string (saturating-sub stop start) in
-            let report = string-concat-all (describe (p.modules)) in
+            let teardown = nat-to-string (saturating-sub done release) in
             case fs-write (path-from-string "parse-ns.txt") (string-to-bytes elapsed) of
               Err e -> 4
-              Ok done -> case fs-write (path-from-string "result.txt") (string-to-bytes report) of
-                Ok saved -> 0
-                Err e -> 3
+              Ok saved -> case fs-write (path-from-string "teardown-ns.txt") (string-to-bytes teardown) of
+                Err e -> 5
+                Ok timed -> case fs-write (path-from-string "result.txt") (string-to-bytes report) of
+                  Ok written -> 0
+                  Err e -> 3

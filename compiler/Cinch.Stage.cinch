@@ -131,7 +131,7 @@ module Cinch.Stage where
     <> quote-function site "quoteBool" "Bool"
 
   quotation-scope :: Span -> Module
-  quotation-scope site = Module site stage-quotation-module (decl-spine site (quotation-declarations site))
+  quotation-scope site = Module site stage-quotation-module (quotation-declarations site)
 
   -- The carrier a splice site expects, read off the spliced expression: the
   -- `t` of a `Code t`, whether the splice names a stage function returning
@@ -385,7 +385,7 @@ module Cinch.Stage where
       case (stage-declarations name helpers (owner == name) (runtime-value-names body) body body, stage-modules owner reachable rest) of
         (Ok declarations, Ok tail) -> let site = first.span in
           let visible = if owner == name then (DImport site stage-quotation-module [] None [] [] []) : declarations else declarations in
-          Ok ((Module site name (decl-spine site visible)) : tail)
+          Ok ((Module site name visible) : tail)
         (Err errors, other) -> Err errors
         (other, Err errors) -> Err errors
 
@@ -1111,7 +1111,7 @@ module Cinch.Stage where
       let owner = current.name in
       let finish = \evaluator -> case expand-declarations evaluator (MacroSite owner (indexed-module-scope-fixes owner headers []) headers names RootCall) owner declarations declarations fuel of
             Err errors -> Err errors
-            Ok (body, emitted, remaining) -> let site = current.span in Ok (Module site owner (decl-spine site body), emitted, remaining) in
+            Ok (body, emitted, remaining) -> Ok (Module (current.span) owner body, emitted, remaining) in
       if not (needs-stage-check declarations) then finish None else let modules = program.modules in case stage-modules owner (source-import-closure owner modules) modules of
         Err errors -> Err errors
         Ok modules -> let site = program.span in case resolve (Program site ((quotation-scope site) : modules)) of
@@ -1166,7 +1166,7 @@ module Cinch.Stage where
   prepare-stage-module :: MacroNamespaces -> Module -> Module
   prepare-stage-module names m = let declarations = module-decls m in
     if not (needs-stage-check declarations) then m else let home = m.name in
-      let site = m.span in Module site home (decl-spine site (map (prepare-stage-code home (stage-operation-available names home) declarations) declarations))
+      Module (m.span) home (map (prepare-stage-code home (stage-operation-available names home) declarations) declarations)
 
   expand-stages-with :: (Program -> (Program, List Diagnostic)) -> (Unit -> List Module) -> Program -> Result (List Diagnostic) Program
   expand-stages-with resolve import-headers program = case expand-stages-with-report resolve import-headers program of

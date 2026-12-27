@@ -237,6 +237,18 @@ fn word_runs() -> (String, String) {
     ("synthetic-word-runs.cinch".into(), source)
 }
 
+// Every single-letter name, single-symbol token and canonical digit,
+// followed by longer spellings with the same prefixes.
+fn short_spellings() -> (String, String) {
+    let names = ('a'..='z').chain('A'..='Z').chain(['_']);
+    let symbols = "!#%&*+/<=>?@^|~:-".chars();
+    let words = names.chain(symbols).map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+    let source = format!(
+        "module Short where\n  {words}\n  :: -> <- => ::: ->> <-- =>= == != ++ <$>\n  0 1 2 3 4 5 6 7 8 9 10 001 0x7 1_0 1.5 -3 123456789012345678901234567890\n"
+    );
+    ("synthetic-short-spellings.cinch".into(), source)
+}
+
 /// The bounded corpus: small real sources, and synthetic inputs.
 /// The `prim` fixtures carry the attribute, `prim` body and tick lexemes
 /// whose tokens this rung adds; the prelude modules are the smallest real
@@ -256,6 +268,7 @@ fn bounded_corpus(root: &Path) -> Vec<(String, String)> {
     corpus.push(("synthetic-ticks.cinch".into(), TICKS.to_string()));
     corpus.push(("synthetic-sigils.cinch".into(), SIGILS.to_string()));
     corpus.push(word_runs());
+    corpus.push(short_spellings());
     corpus
 }
 
@@ -274,6 +287,7 @@ fn whole_corpus(root: &Path) -> Vec<(String, String)> {
     corpus.push(("synthetic-ticks.cinch".into(), TICKS.to_string()));
     corpus.push(("synthetic-sigils.cinch".into(), SIGILS.to_string()));
     corpus.push(word_runs());
+    corpus.push(short_spellings());
     corpus.sort_by(|a, b| a.0.cmp(&b.0));
     corpus
 }

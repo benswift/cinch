@@ -534,7 +534,7 @@ module Cinch.Resolve where
     (DExternal site name role declared-type metadata) : rest -> (Binding name home name) : (external-names home rest)
     other : rest -> external-names home rest
   macro-header :: Module -> Module
-  macro-header m = Module (m.span) (m.name) (decl-spine (m.span) (map macro-declaration (module-decls m)))
+  macro-header m = Module (m.span) (m.name) (map macro-declaration (module-decls m))
   macro-declaration :: Decl -> Decl
   macro-declaration declaration = case declaration of
     DStage s (DDeclarationMacro at name patterns body) -> DMacroBinding s name
@@ -1790,7 +1790,7 @@ module Cinch.Resolve where
         (body, errors) -> let retained = (case (prepared, errors) of
           (Some package, []) -> True
           other -> False) in
-          (Program sp ([Module sp "Main" (decl-spine sp (contexts <> body))]), errors, retained)
+          (Program sp ([Module sp "Main" (contexts <> body)]), errors, retained)
     (done, indexed, errors) -> (p, errors, False)
 
   resolution-declarations :: Option PreparedDeclarations -> List Scoped -> List Scoped -> (List (List String) -> List Decl, List String, HashMap String Bool)

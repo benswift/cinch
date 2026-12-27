@@ -48,8 +48,7 @@ module Cinch.Contracts where
   interface-headers :: List LoadedInterface -> List Module
   interface-headers interfaces = case interfaces of
     [] -> []
-    i : rest -> (Module zero (i.name) (decl-spine zero
-      (entries i (i.exports) <> fixities (i.fixities)))) : (interface-headers rest)
+    i : rest -> (Module zero (i.name) (entries i (i.exports) <> fixities (i.fixities))) : (interface-headers rest)
 
   -- Parsing and exported fixities use just the operators, including
   -- those without a declared fixity that shadow an inherited spelling.
@@ -58,8 +57,7 @@ module Cinch.Contracts where
   interface-fixity-headers interfaces = map interface-fixity-header interfaces
 
   interface-fixity-header :: LoadedInterface -> Module
-  interface-fixity-header i = Module zero (i.name) (decl-spine zero
-    (operator-entries i (i.exports) <> fixities (i.fixities)))
+  interface-fixity-header i = Module zero (i.name) (operator-entries i (i.exports) <> fixities (i.fixities))
 
   operator-entries :: LoadedInterface -> List (String, String, String) -> List Decl
   operator-entries i names = case names of

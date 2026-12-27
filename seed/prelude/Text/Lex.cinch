@@ -699,6 +699,84 @@ module Text.Lex where
   keywords-nine :: String -> Bool
   keywords-nine w = is-spelled w "signature" || is-spelled w "component"
 
+  -- The complete one-character word and symbol alphabet fits in a
+  -- fixed table of immutable literals. Let tokens and AST nodes share
+  -- these without allocating a byte slice and a private copy per use.
+  -- No input-dependent pool or source buffer survives a parse.
+  short-spelling :: U32 -> String
+  short-spelling code = case code of
+    33 -> "!"
+    35 -> "#"
+    37 -> "%"
+    38 -> "&"
+    42 -> "*"
+    43 -> "+"
+    45 -> "-"
+    47 -> "/"
+    58 -> ":"
+    60 -> "<"
+    61 -> "="
+    62 -> ">"
+    63 -> "?"
+    64 -> "@"
+    65 -> "A"
+    66 -> "B"
+    67 -> "C"
+    68 -> "D"
+    69 -> "E"
+    70 -> "F"
+    71 -> "G"
+    72 -> "H"
+    73 -> "I"
+    74 -> "J"
+    75 -> "K"
+    76 -> "L"
+    77 -> "M"
+    78 -> "N"
+    79 -> "O"
+    80 -> "P"
+    81 -> "Q"
+    82 -> "R"
+    83 -> "S"
+    84 -> "T"
+    85 -> "U"
+    86 -> "V"
+    87 -> "W"
+    88 -> "X"
+    89 -> "Y"
+    90 -> "Z"
+    94 -> "^"
+    95 -> "_"
+    97 -> "a"
+    98 -> "b"
+    99 -> "c"
+    100 -> "d"
+    101 -> "e"
+    102 -> "f"
+    103 -> "g"
+    104 -> "h"
+    105 -> "i"
+    106 -> "j"
+    107 -> "k"
+    108 -> "l"
+    109 -> "m"
+    110 -> "n"
+    111 -> "o"
+    112 -> "p"
+    113 -> "q"
+    114 -> "r"
+    115 -> "s"
+    116 -> "t"
+    117 -> "u"
+    118 -> "v"
+    119 -> "w"
+    120 -> "x"
+    121 -> "y"
+    122 -> "z"
+    124 -> "|"
+    126 -> "~"
+    other -> case u32-to-char code of Some c -> char-string c; None -> empty-string
+
   -- The word at the cursor: a reserved word or a var/con identifier.
   -- `letrec` scans as the pair the compiler emits (`letrec` then
   -- `let`, sharing one span). `prim` is an ordinary keyword here; its
@@ -706,31 +784,27 @@ module Text.Lex where
   lex-word :: Scan -> Char -> TokenStep
   lex-word s first =
     let end = scan-ident s first in
-    let str = run-text s end in
+    let str = if scan-off end == scan-off s + 1 then short-spelling (char-to-u32 first) else run-text s end in
     if is-spelled str "letrec" then Tok2 end (TWord str) (TWord "let")
     else case keyword-token str of
       Some t -> Tok1 end t
       None -> if is-ascii-upper first then Tok1 end (TCon str) else Tok1 end (TVar str)
 
-  -- Reserved punctuation from a symbol run: the multi-character forms
-  -- and the bare reserved symbols. Anything else is an operator. Every
-  -- reserved form is one or two bytes, so a longer run is an operator
-  -- without a comparison.
-  symbol-token :: String -> Token
-  symbol-token s =
-    case checked-nat-to-i64 (string-byte-length s) of
-      Some n -> if reserved-symbol n s then TPunct s else TOp s
-      None -> TOp s
-
-  -- Is the run `s`, of byte length `n`, a reserved symbol?
-  reserved-symbol :: I64 -> String -> Bool
-  reserved-symbol n s =
-    if eq-i64 n 1 then
-      is-spelled s "!" || is-spelled s "@" || is-spelled s "="
-      || is-spelled s "|" || is-spelled s "~"
-    else if eq-i64 n 2 then
-      is-spelled s "::" || is-spelled s "->" || is-spelled s "<-" || is-spelled s "=>"
-    else False
+  -- Classify only after maximal munch. For a two-byte run the scan's
+  -- previous character is its second byte. Longer runs are operators.
+  symbol-token :: Scan -> Scan -> Char -> Token
+  symbol-token start end first =
+    if scan-off end == scan-off start + 1 then
+      let text = short-spelling (char-to-u32 first) in
+      if eq-char first '!' || eq-char first '@' || eq-char first '=' || eq-char first '|' || eq-char first '~'
+      then TPunct text else TOp text
+    else if scan-off end == scan-off start + 2 then case scan-prev end of
+      Some last | eq-char first ':' && eq-char last ':' -> TPunct "::"
+      Some last | eq-char first '-' && eq-char last '>' -> TPunct "->"
+      Some last | eq-char first '<' && eq-char last '-' -> TPunct "<-"
+      Some last | eq-char first '=' && eq-char last '>' -> TPunct "=>"
+      other -> TOp (run-text start end)
+    else TOp (run-text start end)
 
   is-dollar-paren :: Scan -> Bool
   is-dollar-paren s = case peek-at s 1 of
@@ -741,10 +815,10 @@ module Text.Lex where
   -- characters, `$` continuing but never starting a run, and a
   -- negative-literal sign never joining (`=-3` is `=` applied to the
   -- atom `-3`).
-  lex-symbol :: Scan -> TokenStep
-  lex-symbol s =
+  lex-symbol :: Scan -> Char -> TokenStep
+  lex-symbol s first =
     let end = symbol-tail (skip-char s) in
-    Tok1 end (symbol-token (run-text s end))
+    Tok1 end (symbol-token s end first)
 
   symbol-tail :: Scan -> Scan
   symbol-tail s = case peek-char s of
@@ -787,6 +861,22 @@ module Text.Lex where
   skip-n-chars :: Scan -> Nat -> Scan
   skip-n-chars s n = if n == 0 then s else skip-n-chars (skip-char s) (n - 1)
 
+  -- Share canonical single digits too, including after folding hex
+  -- digits, underscores and leading zeroes.
+  integer-spelling :: Nat -> String
+  integer-spelling n = case n of
+    0 -> "0"
+    1 -> "1"
+    2 -> "2"
+    3 -> "3"
+    4 -> "4"
+    5 -> "5"
+    6 -> "6"
+    7 -> "7"
+    8 -> "8"
+    9 -> "9"
+    other -> nat-to-string n
+
   -- Integer and float literals (`lex_number`): hexadecimal folds to
   -- the canonical decimal digit string; a float needs `.` immediately
   -- followed by a digit; underscores are dropped from the scanned
@@ -797,12 +887,12 @@ module Text.Lex where
     if is-zero-x s then
       case scan-hex-digits (skip-char (skip-char s)) 0 False of
         HS s3 digits any ->
-          if any then Tok1 s3 (TInt (nat-to-string digits))
+          if any then Tok1 s3 (TInt (integer-spelling digits))
           else ErrAt (scan-span s) MalformedNumber
     else case scan-dec-digits s 0 Nil of
       NumScan s2 n rev ->
         case scan-float-frac s2 rev of
-          None -> Tok1 s2 (TInt (nat-to-string n))
+          None -> Tok1 s2 (TInt (integer-spelling n))
           Some p -> case p of
             Pair s3 cs -> Tok1 s3 (TFloat (case string-from-bytes (chars-bytes cs) of Some s -> s; None -> empty-string))
 
@@ -1313,15 +1403,15 @@ module Text.Lex where
     else if eq-char c '|' then
       case peek-at s 1 of
         Some d | eq-char d ']' -> Tok1 (skip-char (skip-char s)) (TPunct ("|]"))
-        _ -> lex-symbol s
+        _ -> lex-symbol s c
     else if eq-char c '#' then
       case peek-at s 1 of
         Some d | eq-char d '[' -> lex-attr s
-        _ -> lex-symbol s
+        _ -> lex-symbol s c
     else if eq-char c '%' then
       case lex-multiplicity s of
         Some step -> step
-        None -> lex-symbol s
+        None -> lex-symbol s c
     else if eq-char c '$' then Tok1 (skip-char s) (TPunct ("$"))
     else if eq-char c '\\' then Tok1 (skip-char s) (TPunct ("\\"))
     else if eq-char c '-' then lex-minus s
@@ -1329,7 +1419,7 @@ module Text.Lex where
     else if eq-char c '\'' then lex-tick s
     else if is-ascii-digit c then lex-number s
     else if is-ascii-alpha c || eq-char c '_' then lex-word s c
-    else if is-symbol-char c then lex-symbol s
+    else if is-symbol-char c then lex-symbol s c
     else ErrAt sp0 UnexpectedChar
 
   -- `-` tight only to what follows signs a negative literal; any
@@ -1340,7 +1430,7 @@ module Text.Lex where
       case lex-number (skip-char s) of
         Tok1 s2 t -> Tok1 s2 (signed-token t)
         other -> other
-    else lex-symbol s
+    else lex-symbol s '-'
 
   signed-token :: Token -> Token
   signed-token t = case t of

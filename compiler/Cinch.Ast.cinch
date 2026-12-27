@@ -5,7 +5,7 @@
 -- See compiler/README.md for the ladder, the corpus and the discipline
 -- every rung follows.
 --
--- Sequences are IN-TYPE SPINES with end markers, not `List X`: a Cinch data
+-- Recursive sequences are IN-TYPE SPINES with end markers, not `List X`: a Cinch data
 -- type cannot nest itself inside another type constructor (`TApp :: ... ->
 -- List TypeExpr -> TypeExpr` is refused by the positivity discipline), which
 -- is the same constraint `Data.Json`'s `JArr`/`JArrEnd` answers. A parser
@@ -951,12 +951,14 @@ module Cinch.Ast where
 
   -- -------------------------------------------------------- modules, programs
 
+  -- A module is outside the recursive Decl type. Keep the parser's list
+  -- here so every reader shares one spine. Only nested declaration
+  -- groups (classes, instances, templates, etc.) need DDecl cells.
   record Module where
     span :: Span
     name :: String
-    decls :: Decl
+    decls :: List Decl
 
-  -- The module's declarations, flattened out of its spine.
   declaration-inline-hints :: List Decl -> List (String, String)
   declaration-inline-hints ds = case ds of
     [] -> []
@@ -1029,7 +1031,7 @@ module Cinch.Ast where
   strip-test-module m =
     let ds = module-decls m in
     let names = collect-test-decl-names ds hash-map-empty in
-    Module m.span m.name (decl-spine m.span (strip-test-decl-list names ds))
+    Module m.span m.name (strip-test-decl-list names ds)
 
   strip-test-modules :: List Module -> List Module
   strip-test-modules ms = case ms of
@@ -1043,8 +1045,7 @@ module Cinch.Ast where
   strip-test-declarations p = Program p.span (strip-test-modules p.modules)
 
   module-decls :: Module -> List Decl
-  module-decls m = case m of
-    Module s name decls -> decls-of decls
+  module-decls m = m.decls
 
   -- Source headers precede interfaces, and the first occurrence of a
   -- repeated source name remains visible until the resolver diagnoses it.
@@ -1069,20 +1070,20 @@ module Cinch.Ast where
     TIndexLambda s name body -> type-unmodeled-count body
     TInfix s op a b -> type-unmodeled-count a + type-unmodeled-count b
     TRefined s predicate carrier -> type-unmodeled-count predicate + type-unmodeled-count carrier
-    TApp s h args -> type-unmodeled-count h + type-unmodeleds (type-args-of args)
+    TApp s h args -> type-unmodeled-count h + type-args-unmodeled args
     TFun s a b -> type-unmodeled-count a + type-unmodeled-count b
     TFunEff s a row b -> type-unmodeled-count a + type-unmodeled-count row + type-unmodeled-count b
     TUsageArrow s usage arrow -> type-unmodeled-count arrow
     TRow s labels tail -> type-unmodeled-count labels
-    TTuple s xs -> type-unmodeleds (type-args-of xs)
-    TList s xs -> type-unmodeleds (type-args-of xs)
+    TTuple s xs -> type-args-unmodeled xs
+    TList s xs -> type-args-unmodeled xs
     TStrLit s text -> 0
     TSigma s name dom body -> type-unmodeled-count dom + type-unmodeled-count body
     TForall s vs body -> type-unmodeled-count vs + type-unmodeled-count body
     TQuantifier s name is-implicit kind rest -> type-unmodeled-count kind + type-unmodeled-count rest
     TQuantifiersEnd s -> 0
     TNoKind s -> 0
-    TUsing s bounds body -> bounds-unmodeled (type-bounds-of bounds) + type-unmodeled-count body
+    TUsing s bounds body -> bounds-unmodeled bounds + type-unmodeled-count body
     TArg s x rest -> type-unmodeled-count x + type-unmodeled-count rest
     TArgsEnd s -> 0
     TBound s name ty rest -> type-unmodeled-count ty + type-unmodeled-count rest
@@ -1091,40 +1092,44 @@ module Cinch.Ast where
     TEvidenceField s name ty -> type-unmodeled-count ty
     TUnpackField s unpacked ty -> type-unmodeled-count ty
 
-  type-unmodeleds :: List TypeExpr -> Nat
-  type-unmodeleds ts = case ts of
-    [] -> 0
-    t : rest -> type-unmodeled-count t + type-unmodeleds rest
+  -- Check a nested spine in place. As with the *-of accessors, a
+  -- malformed tail ends the sequence. Counting that tail as a normal
+  -- node would change coverage and the parallel parser's retry decision.
+  type-args-unmodeled :: TypeExpr -> Nat
+  type-args-unmodeled args = case args of
+    TArg s x rest -> type-unmodeled-count x + type-args-unmodeled rest
+    other -> 0
 
-  bounds-unmodeled :: List (String, TypeExpr) -> Nat
-  bounds-unmodeled bs = case bs of
-    [] -> 0
-    b : rest -> bound-unmodeled b + bounds-unmodeled rest
-
-  bound-unmodeled :: (String, TypeExpr) -> Nat
-  bound-unmodeled b = case b of
-    (name, t) -> type-unmodeled-count t
+  bounds-unmodeled :: TypeExpr -> Nat
+  bounds-unmodeled bounds = case bounds of
+    TBound s name ty rest -> type-unmodeled-count ty + bounds-unmodeled rest
+    other -> 0
 
   pat-unmodeled-count :: Pat -> Nat
   pat-unmodeled-count p = case p of
     PWild s -> 0
     PVar s n -> 0
-    PCon s n args -> pats-unmodeled (pats-of args)
-    PFamilyCon s fallback candidate args -> pats-unmodeled (pats-of args)
+    PCon s n args -> pat-args-unmodeled args
+    PFamilyCon s fallback candidate args -> pat-args-unmodeled args
     PRecord s name fields -> pat-unmodeled-count fields
     PRecordField s name value rest -> pat-unmodeled-count value + pat-unmodeled-count rest
     PLitInt s text -> 0
     PLitStr s text -> 0
     PLitChar s text -> 0
     PLitSym s text -> 0
-    PTuple s xs -> pats-unmodeled (pats-of xs)
-    PList s xs -> pats-unmodeled (pats-of xs)
+    PTuple s xs -> pat-args-unmodeled xs
+    PList s xs -> pat-args-unmodeled xs
     PCons s h t -> pat-unmodeled-count h + pat-unmodeled-count t
     PAs s n inner -> pat-unmodeled-count inner
     PAnn s inner t -> pat-unmodeled-count inner + type-unmodeled-count t
     PArg s x rest -> pat-unmodeled-count x + pat-unmodeled-count rest
     PArgsEnd s -> 0
     PUnmodeled s text -> 1
+
+  pat-args-unmodeled :: Pat -> Nat
+  pat-args-unmodeled args = case args of
+    PArg s x rest -> pat-unmodeled-count x + pat-args-unmodeled rest
+    other -> 0
 
   pats-unmodeled :: List Pat -> Nat
   pats-unmodeled ps = case ps of
@@ -1134,8 +1139,8 @@ module Cinch.Ast where
   expr-unmodeled-count :: Expr -> Nat
   expr-unmodeled-count e = case e of
     EVar s n -> 0
-    ECon s n args -> exprs-unmodeled (exprs-of args)
-    EFamilyCon s fallback candidate args -> exprs-unmodeled (exprs-of args)
+    ECon s n args -> expr-args-unmodeled args
+    EFamilyCon s fallback candidate args -> expr-args-unmodeled args
     ERecord s name fields -> expr-unmodeled-count fields
     ERecordField s name value rest -> expr-unmodeled-count value + expr-unmodeled-count rest
     EProject s value name -> expr-unmodeled-count value
@@ -1145,15 +1150,15 @@ module Cinch.Ast where
     ELitChar s text -> 0
     ELitSym s text -> 0
     EUnit s -> 0
-    ETuple s xs -> exprs-unmodeled (exprs-of xs)
-    EList s xs -> exprs-unmodeled (exprs-of xs)
-    ERange s xs -> exprs-unmodeled (exprs-of xs)
-    EMap s xs -> exprs-unmodeled (exprs-of xs)
+    ETuple s xs -> expr-args-unmodeled xs
+    EList s xs -> expr-args-unmodeled xs
+    ERange s xs -> expr-args-unmodeled xs
+    EMap s xs -> expr-args-unmodeled xs
     EApp s f a -> expr-unmodeled-count f + expr-unmodeled-count a
     EBin s op l r -> expr-unmodeled-count l + expr-unmodeled-count r
     ENeg s x -> expr-unmodeled-count x
     ELam s ps body -> pats-unmodeled ps + expr-unmodeled-count body
-    ELet s bs body -> bindings-unmodeled (bindings-of bs) + expr-unmodeled-count body
+    ELet s bs body -> bindings-unmodeled bs + expr-unmodeled-count body
     ELetScope s body -> expr-unmodeled-count body
     ELocalGroup s bs body -> expr-unmodeled-count bs + expr-unmodeled-count body
     ELetRec s bs body -> expr-unmodeled-count bs + expr-unmodeled-count body
@@ -1162,21 +1167,21 @@ module Cinch.Ast where
     ELocalMemo s name value rest -> expr-unmodeled-count value + expr-unmodeled-count rest
     ELocalEnd s -> 0
     EIf s c t f -> expr-unmodeled-count c + expr-unmodeled-count t + expr-unmodeled-count f
-    ECase s scrut alts -> expr-unmodeled-count scrut + alts-unmodeled (alts-of alts)
+    ECase s scrut alts -> expr-unmodeled-count scrut + alts-unmodeled alts
     EGuarded s guard body -> expr-unmodeled-count guard + expr-unmodeled-count body
     EForget s atoms x -> type-unmodeled-count atoms + expr-unmodeled-count x
     EAnn s x t -> expr-unmodeled-count x + type-unmodeled-count t
     EForall s vs body -> expr-unmodeled-count body
-    EUsing s bounds body -> bounds-unmodeled (type-bounds-of bounds) + expr-unmodeled-count body
+    EUsing s bounds body -> bounds-unmodeled bounds + expr-unmodeled-count body
     EBind s n rhs -> expr-unmodeled-count rhs
     EDoLet s simple group -> expr-unmodeled-count group
-    EDo s stmts -> exprs-unmodeled (exprs-of stmts)
+    EDo s stmts -> expr-args-unmodeled stmts
     EHandle s body h -> expr-unmodeled-count body + expr-unmodeled-count h
     EHandler s label clauses -> type-unmodeled-count label + expr-unmodeled-count clauses
     EHandlerClause s name pats continuation body rest -> pats-unmodeled pats + expr-unmodeled-count body + expr-unmodeled-count rest
     EHandlerEnd s -> 0
     ESupplied s bs body -> expr-unmodeled-count bs + expr-unmodeled-count body
-    EWith s bs body -> bindings-unmodeled (bindings-of bs) + expr-unmodeled-count body
+    EWith s bs body -> bindings-unmodeled bs + expr-unmodeled-count body
     EArg s x rest -> expr-unmodeled-count x + expr-unmodeled-count rest
     EArgsEnd s -> 0
     EBinding s name rhs rest -> expr-unmodeled-count rhs + expr-unmodeled-count rest
@@ -1202,23 +1207,20 @@ module Cinch.Ast where
     [] -> 0
     e : rest -> expr-unmodeled-count e + exprs-unmodeled rest
 
-  bindings-unmodeled :: List (String, Expr) -> Nat
+  expr-args-unmodeled :: Expr -> Nat
+  expr-args-unmodeled args = case args of
+    EArg s x rest -> expr-unmodeled-count x + expr-args-unmodeled rest
+    other -> 0
+
+  bindings-unmodeled :: Expr -> Nat
   bindings-unmodeled bs = case bs of
-    [] -> 0
-    b : rest -> binding-unmodeled b + bindings-unmodeled rest
+    EBinding s name rhs rest -> expr-unmodeled-count rhs + bindings-unmodeled rest
+    other -> 0
 
-  binding-unmodeled :: (String, Expr) -> Nat
-  binding-unmodeled b = case b of
-    (name, e) -> expr-unmodeled-count e
-
-  alts-unmodeled :: List (Pat, Expr) -> Nat
+  alts-unmodeled :: Expr -> Nat
   alts-unmodeled alts = case alts of
-    [] -> 0
-    a : rest -> alt-unmodeled a + alts-unmodeled rest
-
-  alt-unmodeled :: (Pat, Expr) -> Nat
-  alt-unmodeled a = case a of
-    (p, e) -> pat-unmodeled-count p + expr-unmodeled-count e
+    EAlt s p body rest -> pat-unmodeled-count p + expr-unmodeled-count body + alts-unmodeled rest
+    other -> 0
 
   clauses-unmodeled :: List (List Pat, Expr) -> Nat
   clauses-unmodeled cs = case cs of
@@ -1258,8 +1260,8 @@ module Cinch.Ast where
     DDataInstance s fam args ctors -> type-unmodeled-count args + ctors-unmodeled ctors
     DOpaque s n params kind -> params-unmodeled params + type-unmodeled-count kind
     DRefine s n params binder predicate -> params-unmodeled (binder : params) + type-unmodeled-count predicate
-    DClass s n params members -> params-unmodeled params + decls-unmodeled (decls-of members)
-    DInstance s is-implicit name params class-app members -> params-unmodeled params + type-unmodeled-count class-app + decls-unmodeled (decls-of members)
+    DClass s n params members -> params-unmodeled params + members-unmodeled members
+    DInstance s is-implicit name params class-app members -> params-unmodeled params + type-unmodeled-count class-app + members-unmodeled members
     DFixity s assoc prec ops -> 0
     DImport s path mods alias members hidden args -> exprs-unmodeled args
     DExport s text items -> 0
@@ -1337,6 +1339,11 @@ module Cinch.Ast where
     LawEquation left right -> expr-unmodeled-count left + expr-unmodeled-count right
     LawProposition ty -> type-unmodeled-count ty
 
+  members-unmodeled :: Decl -> Nat
+  members-unmodeled members = case members of
+    DDecl s d rest -> decl-unmodeled-count d + members-unmodeled rest
+    other -> 0
+
   decls-unmodeled :: List Decl -> Nat
   decls-unmodeled ds = case ds of
     [] -> 0
@@ -1344,7 +1351,7 @@ module Cinch.Ast where
 
   module-unmodeled-count :: Module -> Nat
   module-unmodeled-count m = case m of
-    Module s name decls -> decl-unmodeled-count decls
+    Module s name decls -> decls-unmodeled decls
 
   program-unmodeled-count :: Program -> Nat
   program-unmodeled-count p = case p of

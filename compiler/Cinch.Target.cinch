@@ -752,7 +752,7 @@ module Cinch.Target where
   apply-view :: TargetProfile -> Module -> List String -> Result String Module
   apply-view profile m dropped = case prune-decls profile dropped (module-decls m) [] of
     Err message -> Err message
-    Ok kept -> Ok (Module (m.span) (m.name) (decl-spine (m.span) kept))
+    Ok kept -> Ok (Module (m.span) (m.name) kept)
 
   -- The module names every false import would have contributed.
   dropped-modules :: TargetProfile -> List Decl -> List String -> Result String (List String)

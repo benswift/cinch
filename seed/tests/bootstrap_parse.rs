@@ -601,6 +601,16 @@ fn parallel_parse_preserves_source_order_spans_and_recovery() {
         );
     }
 
+    // Several declarations per worker distinguish reversed windows
+    // from reversed declarations within one window.
+    let ordered = format!(
+        "module Ordered where\n  a = 1\n  b = 2\n{pad}  c = 3\n  d = 4\n{pad}  e = 5\n  f = 6\n"
+    );
+    assert_eq!(
+        compare_whole(&ordered, 0),
+        format!("Ordered 0 {} 1\na[]=1\nb[]=2\nc[]=3\nd[]=4\ne[]=5\nf[]=6\n", ordered.len())
+    );
+
     // These cuts close nested case blocks. The last job has to use the
     // right-associative operator imported in the first window.
     let grouped = format!(

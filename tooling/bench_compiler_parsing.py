@@ -5,8 +5,9 @@ Run python3 tooling/bench_compiler_parsing.py --workers 1 2 4 --samples 3
 after bootstrap. To compare revisions, save the first probe with --save-probe
 and pass that executable to --baseline on the second run. Each pair reads
 the same input. Times include process startup, file I/O and AST teardown.
---phase-times also reports wall time inside parse-program and total process
-CPU seconds across all threads. Older probes leave the parse column empty.
+--phase-times also reports wall time inside parse-program, process CPU
+seconds across all threads and the return that releases the tree. Saved
+probes leave columns empty for intervals they did not measure.
 """
 import argparse
 import csv
@@ -63,10 +64,19 @@ def child_cpu_seconds():
     return usage.ru_utime + usage.ru_stime
 
 
+def read_interval(path, label, phase):
+    if path.exists():
+        return f"{int(path.read_text()) / 1e9:.6f}"
+    if label == "current":
+        raise RuntimeError(f"current probe did not record {phase} time")
+    return ""
+
+
 def measure(directory, args, probes, case, data, writer):
     (directory / "input.cinch").write_bytes(data)
     report = directory / "result.txt"
     timing = directory / "parse-ns.txt"
+    teardown = directory / "teardown-ns.txt"
     expected = None
     env = os.environ.copy()
     for key in ("CINCH_ALLOC_STATS", "CINCH_LEAK_CHECK"):
@@ -80,6 +90,7 @@ def measure(directory, args, probes, case, data, writer):
                 report.unlink(missing_ok=True)
                 if args.phase_times:
                     timing.unlink(missing_ok=True)
+                    teardown.unlink(missing_ok=True)
                     cpu_start = child_cpu_seconds()
                 start = time.monotonic()
                 subprocess.run([probe], cwd=directory, env=env, check=True)
@@ -87,12 +98,9 @@ def measure(directory, args, probes, case, data, writer):
                 row = [label, workers, trial + 1, f"{elapsed:.6f}"]
                 if args.phase_times:
                     cpu = child_cpu_seconds() - cpu_start
-                    parse = ""
-                    if timing.exists():
-                        parse = f"{int(timing.read_text()) / 1e9:.6f}"
-                    elif label == "current":
-                        raise RuntimeError("current probe did not record parse time")
-                    row.extend([parse, f"{cpu:.6f}"])
+                    parse = read_interval(timing, label, "parse")
+                    release = read_interval(teardown, label, "teardown")
+                    row.extend([parse, f"{cpu:.6f}", release])
                 result = report.read_bytes()
                 if not result or (expected is not None and result != expected):
                     raise RuntimeError(f"{case} module names or spans differ with {label} at {workers} workers")
@@ -115,7 +123,7 @@ def main():
     parser.add_argument("--baseline", type=Path, help="previously built parser probe")
     parser.add_argument("--save-probe", type=Path, help="keep the executable for later comparisons")
     parser.add_argument("--source", type=Path, help="measure only this source file")
-    parser.add_argument("--phase-times", action="store_true", help="include parse wall time and process CPU time")
+    parser.add_argument("--phase-times", action="store_true", help="include parse, process CPU and tree teardown times")
     args = parser.parse_args()
     soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
     stack = 256 << 20
@@ -136,7 +144,7 @@ def main():
         writer = csv.writer(sys.stdout)
         columns = ["case", "bytes", "modules", "revision", "workers", "trial", "seconds"]
         if args.phase_times:
-            columns.extend(["parse_seconds", "cpu_seconds"])
+            columns.extend(["parse_seconds", "cpu_seconds", "teardown_seconds"])
         writer.writerow(columns)
         if args.source:
             measure(directory, args, probes, args.source.name, args.source.read_bytes(), writer)

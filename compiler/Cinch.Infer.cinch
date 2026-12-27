@@ -14451,7 +14451,7 @@ module Cinch.Infer where
       else
         let declarations = source-total-merge (sort-by source-total-order selected) shared in
         elaborate-module-with-source-bodies imports False (label <> " total bodies")
-          (Module (m.span) (m.name) (decl-spine (m.span) declarations))
+          (Module (m.span) (m.name) declarations)
   -- The elaboration's own lists, whatever its diagnostics say.
   --
   -- A module elaboration that reports an error still registers a total body
