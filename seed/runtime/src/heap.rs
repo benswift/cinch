@@ -148,6 +148,12 @@ impl<'a> Counter<'a> {
     }
 }
 
+/// Allocation assertions on one thread must exclude concurrent test traffic.
+#[cfg(test)]
+pub(crate) fn local_blocks_allocated() -> u64 {
+    small::local().expect("test thread heap").tally.blocks.load(Relaxed)
+}
+
 /// The sum of one counter over every tally.
 fn total(field: fn(&Tally) -> &AtomicU64) -> u64 {
     small::heaps().fold(field(&UNHOMED).load(Relaxed), |n, h| n.wrapping_add(field(&h.tally).load(Relaxed)))
