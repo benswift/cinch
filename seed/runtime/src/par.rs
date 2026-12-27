@@ -103,10 +103,12 @@ const DEQUE_MASK: usize = DEQUE_CAP - 1;
 /// The most splits one range frame makes: each halves what remains.
 const MAX_SPLITS: usize = 64;
 
-/// Search rounds an idle participant makes before it sleeps.
-const SPIN_ROUNDS: u32 = 128;
-/// `spin_loop` hints per early search round.
+/// Search rounds before an idle worker waits for publication.
+const SEARCH_ROUNDS: u32 = 64;
+/// `spin_loop` hints between searches.
 const SPIN_HINTS: u32 = 64;
+/// A joiner waits on a specific latch, checking for work on every hint.
+const JOIN_SPINS: u32 = 8192;
 
 // ---------------------------------------------------------------------------
 // The budget
@@ -559,7 +561,7 @@ fn worker(index: usize) {
             POOL.idle.fetch_add(1, SeqCst);
             continue;
         }
-        if enter_sleepers(me) {
+        if enter_sleepers(me, Some(index)) {
             POOL.slept.fetch_add(1, Relaxed);
             me.sleep();
             leave_sleepers(me);
@@ -567,22 +569,19 @@ fn worker(index: usize) {
     }
 }
 
-/// An idle worker's search: steal, spinning then yielding between
-/// attempts, for a bounded number of rounds.
+/// Search briefly, then use the publication wakeup. Yielding to the OS
+/// here can delay a worker behind unrelated tasks while it is counted
+/// as idle but cannot yet be signaled by a publisher.
 fn search(me: &'static Participant, index: usize) -> Option<*const JobHeader> {
-    for round in 0..SPIN_ROUNDS {
+    for _ in 0..SEARCH_ROUNDS {
         if let Some(job) = steal_any(me, std::ptr::null()) {
             return Some(job);
         }
         if index + 1 >= budget() {
             return None;
         }
-        if round < SPIN_ROUNDS / 2 {
-            for _ in 0..SPIN_HINTS {
-                std::hint::spin_loop();
-            }
-        } else {
-            std::thread::yield_now();
+        for _ in 0..SPIN_HINTS {
+            std::hint::spin_loop();
         }
     }
     None
@@ -593,8 +592,14 @@ fn search(me: &'static Participant, index: usize) -> Option<*const JobHeader> {
 /// the publisher's increment of `queued` and load of `sleeping` in
 /// [`publish`] and [`wake_one`], guarantee that either this sleeper sees
 /// the job or the publisher sees the sleeper.
-fn enter_sleepers(me: &'static Participant) -> bool {
+fn enter_sleepers(me: &'static Participant, worker: Option<usize>) -> bool {
     let mut list = lock(&POOL.sleepers);
+    // A budget reduction can race the last search. Check under the same
+    // lock as the resize wakeup so a retiring worker cannot miss it.
+    // Joiners must still wait for their outstanding job at any budget.
+    if worker.is_some_and(|index| index + 1 >= budget()) {
+        return false;
+    }
     POOL.sleeping.fetch_add(1, SeqCst);
     if POOL.queued.load(SeqCst) > 0 {
         POOL.sleeping.fetch_sub(1, SeqCst);
@@ -790,7 +795,7 @@ fn wait_for(me: &'static Participant, job: &JobHeader) {
             }
         }
         let mut busy = false;
-        for _ in 0..SPIN_ROUNDS * SPIN_HINTS {
+        for _ in 0..JOIN_SPINS {
             if job.done() || help && POOL.queued.load(Relaxed) > 0 {
                 busy = true;
                 break;
@@ -800,7 +805,7 @@ fn wait_for(me: &'static Participant, job: &JobHeader) {
         if busy {
             continue;
         }
-        if help && !enter_sleepers(me) {
+        if help && !enter_sleepers(me, None) {
             continue;
         }
         // Completion signals this participant from now on (or already
