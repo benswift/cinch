@@ -52,3 +52,60 @@ The pinned library and runtime are independent inputs to the ladder.
 Use a matching local library artifact when measuring changes under
 `packages/stdlib` or `seed/runtime`. Do not attribute those changes to a
 build linked with the earlier pinned artifact.
+
+## What survives parsing
+
+`token-table-from-list` builds tag and flag columns alongside an array
+of boxed tokens. The parser still constructs a recursive `Program`.
+`ast-flatten-expr` takes an existing expression and maps unsupported
+constructors to `ast-tag-other`. Running it after parsing would add a
+traversal and lose syntax needed by later passes. Bulk reclamation
+requires a lossless representation and a lifetime for anything shared
+with interfaces or retained by a caller.
+
+With the same 445-file input from `c7a065394` (16,114,152 bytes), the
+bounded token scans and declaration reuse in `a184894ac` removed
+12,180,850 allocations at both worker counts. Both probes exited with
+zero leaked blocks.
+
+| Workers | Blocks before | Blocks after | Allocated bytes before | Allocated bytes after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 76,929,269 | 64,748,419 | 2,014,897,503 | 1,721,856,788 |
+| 4 | 76,930,990 | 64,750,140 | 2,433,941,856 | 2,140,901,141 |
+
+A separate Linux diagnostic sampled the runtime's live header count
+at the probe's clock calls. Both versions had 6 live blocks before
+parsing, 8,410,519 at return and 10 after releasing the result. These
+are process counts and include the input and reporting state. Peak
+live memory at one worker stayed near 588 MB. The savings came from
+temporary allocations, leaving the output tree and its release cost
+to address separately.
+
+The pinned lexer is a further source of temporary objects. Counting
+constructor allocations by caller during the new one-worker parse
+attributed 7.48 million to `text/lex/layout.note-tok`, 6.80 million to
+`text/lex.scan-loop` and 5.87 million to `text/lex.shift-ltokens`.
+`source-slice` currently rebuilds the token list to put spans in bundle
+coordinates. Emitting those coordinates during lexing would avoid that
+copy if layout, diagnostics and source indexing preserve their current
+file-relative behavior.
+
+## Timing the same two parsers
+
+The timing run used the newer 445-file snapshot (16,115,304 bytes) for
+both parsers, with allocation and leak reporting disabled. The table
+shows medians in seconds for five alternating pairs on a Linux host
+with a four-CPU quota. CPU covers the full process across all threads.
+
+| Workers | Parse before | Parse after | CPU before | CPU after | Teardown before | Teardown after |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 9.025 | 7.694 | 9.343 | 8.170 | 0.307 | 0.328 |
+| 2 | 6.013 | 5.289 | 11.207 | 9.900 | 0.322 | 0.339 |
+| 4 | 4.653 | 4.333 | 11.328 | 11.817 | 0.398 | 0.351 |
+
+Parse time fell in all 15 pairs. Four-worker speedup over one worker
+went from 1.94× to 1.78× because the one-worker run improved more.
+Four-worker CPU rose 4.3% and teardown varied in both directions. The
+single 12,000-definition input still took longer with four workers
+(409 ms) than with one (310 ms). The 128-module synthetic input took
+551 ms and 540 ms respectively.
