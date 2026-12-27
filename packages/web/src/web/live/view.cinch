@@ -121,7 +121,7 @@ verify-join-session secret sess payload =
           None -> json-obj-get "token" payload
       ) in
   case tok-opt of
-    None -> True
+    None -> False
     Some (JStr raw) -> (
       case verify-token secret (MkSignedToken raw) of
         None -> False
