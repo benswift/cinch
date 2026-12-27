@@ -1,9 +1,9 @@
 {
-  "commit": "6fcb83558c202835dafb6d1d7580ff5c7b894dd2",
-  "description": "ABI 10 packed provider with compact counted masks for reference-count traversal.",
-  "revision": "6fcb83558c202835dafb6d1d7580ff5c7b894dd2",
+  "commit": "7237ff5e06d7a302b7eae4e3134f988bcdb3df22",
+  "description": "ABI 10 library-provider with Wave 1 runtime soundness, demand-driven .cpk, region/rank-2 specialization, and frontend/LSP parity.",
+  "revision": "7237ff5e06d7a302b7eae4e3134f988bcdb3df22",
   "runtime_abi": 10,
   "schema": 1,
-  "source_hash": "70e5040b0ba054e711eab2735b77931d525dae2884c517956e7b68f7e9d4c142",
-  "source_sha256": "70e5040b0ba054e711eab2735b77931d525dae2884c517956e7b68f7e9d4c142"
+  "source_hash": "84e26048be38c34a2638e1863e10a85192913b43f9925eca722bcd6f495b03e2",
+  "source_sha256": "84e26048be38c34a2638e1863e10a85192913b43f9925eca722bcd6f495b03e2"
 }

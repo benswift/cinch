@@ -9,8 +9,8 @@ TMPDIR_ROOT="$(mktemp -d)"
 trap 'rm -rf "$TMPDIR_ROOT"' EXIT
 
 REPO="$TMPDIR_ROOT/repo"
-mkdir -p "$REPO/website/src" "$REPO/website/design" "$REPO/compiler" "$REPO/learn" \
-  "$REPO/reference" "$REPO/library" "$REPO/seed/prelude/Data" \
+mkdir -p "$REPO/website/src" "$REPO/website/design" "$REPO/compiler/evidence/other" "$REPO/learn" \
+  "$REPO/reference" "$REPO/library" "$REPO/packages/stdlib/data" "$REPO/library/data" \
   "$REPO/tooling/editors/vscode/syntaxes"
 
 git -C "$REPO" init -q -b main
@@ -21,12 +21,14 @@ touch "$REPO/website/src/index.astro" \
   "$REPO/website/design/notes.md" \
   "$REPO/website/README.md" \
   "$REPO/compiler/Bootstrap.Check.cinch" \
+  "$REPO/compiler/evidence/other/bootstrap-telemetry-baseline.json" \
+  "$REPO/compiler/evidence/other/bootstrap-telemetry-history.jsonl" \
   "$REPO/documentation.md" \
   "$REPO/learn/01-first-program.md" \
   "$REPO/reference/00-guide.md" \
-  "$REPO/library/Data.List.md" \
-  "$REPO/seed/prelude/Data/List.cinch" \
-  "$REPO/seed/prelude/.cinchpkg" \
+  "$REPO/library/data/list.md" \
+  "$REPO/packages/stdlib/data/list.cinch" \
+  "$REPO/packages/stdlib/package.toml" \
   "$REPO/tooling/editors/vscode/syntaxes/cinch.tmLanguage.json"
 
 git -C "$REPO" add .
@@ -77,8 +79,8 @@ run_case "production initial deploy builds" 1 "$REPO/website" "" "production"
 PREV="$(git -C "$REPO" rev-parse HEAD)"
 commit_edit "website/design/notes.md" "design note"
 commit_edit "website/README.md" "readme edit"
-commit_edit "seed/prelude/.cinchpkg" "manifest edit"
-run_case "non-build website docs and cinchpkg skip" 0 "$REPO/website" "$PREV" "production"
+commit_edit "packages/stdlib/package.toml" "manifest edit"
+run_case "non-build website docs and package manifest skip" 0 "$REPO/website" "$PREV" "production"
 
 # 6. Astro source change -> build (1)
 PREV="$(git -C "$REPO" rev-parse HEAD)"
@@ -94,8 +96,10 @@ for external in \
   "documentation.md" \
   "learn/01-first-program.md" \
   "reference/00-guide.md" \
-  "library/Data.List.md" \
-  "seed/prelude/Data/List.cinch" \
+  "library/data/list.md" \
+  "compiler/evidence/other/bootstrap-telemetry-baseline.json" \
+  "compiler/evidence/other/bootstrap-telemetry-history.jsonl" \
+  "packages/stdlib/data/list.cinch" \
   "tooling/editors/vscode/syntaxes/cinch.tmLanguage.json"; do
   PREV="$(git -C "$REPO" rev-parse HEAD)"
   commit_edit "$external" "edit $external"

@@ -9,9 +9,20 @@ impl Checker {
         Ok(())
     }
 
+    #[crate::grows_stack]
     fn erased_computation(
         &self, expression: &ECore, locals: &HashMap<LocalId, ECore>,
         visiting: &mut Vec<GlobalId>, span: ast::Span,
+    ) -> Result<()> {
+        self.erased_computation_in(expression, locals, visiting, span, &[], &mut Vec::new())
+    }
+
+    #[crate::grows_stack]
+    fn erased_computation_in<'a>(
+        &self, expression: &'a ECore, locals: &HashMap<LocalId, ECore>,
+        visiting: &mut Vec<GlobalId>, span: ast::Span,
+        joins: &[(crate::core::JoinId, &'a [(LocalId, Ty)], &'a ECore)],
+        jumping: &mut Vec<crate::core::JoinId>,
     ) -> Result<()> {
         let unsupported = || Error::at(span,
             "an erased proof let must terminate: this computation has no checked termination argument");
@@ -23,30 +34,54 @@ impl Checker {
             ECore::Global(id, _) => self.erased_call(id, &[], locals, visiting, span),
             ECore::Prim(operation) if total_primitive(*operation).is_some() => Ok(()),
             ECore::Let(local, value, body) => {
-                self.erased_computation(value, locals, visiting, span)?;
+                self.erased_computation_in(value, locals, visiting, span, joins, jumping)?;
                 let mut nested = locals.clone();
                 nested.insert(*local, *value.clone());
-                self.erased_computation(body, &nested, visiting, span)
+                self.erased_computation_in(body, &nested, visiting, span, joins, jumping)
+            }
+            ECore::Join { id, params, body, rest } => {
+                let mut nested = joins.to_vec();
+                nested.push((*id, params.as_slice(), body.as_ref()));
+                self.erased_computation_in(rest, locals, visiting, span, &nested, jumping)
+            }
+            ECore::Jump { id, args } => {
+                for arg in args {
+                    self.erased_computation_in(arg, locals, visiting, span, joins, jumping)?;
+                }
+                let target = joins.iter().rposition(|(target, ..)| target == id).ok_or_else(unsupported)?;
+                let (_, parameters, body) = joins[target];
+                // A Core join may be recursive. Sharing a terminating
+                // suffix is not a new termination argument for a cycle.
+                if parameters.len() != args.len() || jumping.contains(id) { return Err(unsupported()); }
+                let mut nested = locals.clone();
+                for ((parameter, _), arg) in parameters.iter().zip(args) {
+                    nested.insert(*parameter, arg.clone());
+                }
+                jumping.push(*id);
+                let result = self.erased_computation_in(body, &nested, visiting, span, &joins[..=target], jumping);
+                jumping.pop();
+                result
             }
             ECore::If(condition, yes, no) => {
-                self.erased_computation(condition, locals, visiting, span)?;
-                self.erased_computation(&yes.body, locals, visiting, span)?;
-                self.erased_computation(&no.body, locals, visiting, span)
+                self.erased_computation_in(condition, locals, visiting, span, joins, jumping)?;
+                self.erased_computation_in(&yes.body, locals, visiting, span, joins, jumping)?;
+                self.erased_computation_in(&no.body, locals, visiting, span, joins, jumping)
             }
             ECore::Case { scrut, alts } => {
-                self.erased_computation(scrut, locals, visiting, span)?;
-                for alt in alts { self.erased_computation(&alt.body, locals, visiting, span)?; }
+                self.erased_computation_in(scrut, locals, visiting, span, joins, jumping)?;
+                for alt in alts { self.erased_computation_in(&alt.body, locals, visiting, span, joins, jumping)?; }
                 Ok(())
             }
             ECore::Lam { .. } => Ok(()),
             ECore::MkClos { env, .. } => {
-                for value in env { self.erased_computation(value, locals, visiting, span)?; }
+                for value in env { self.erased_computation_in(value, locals, visiting, span, joins, jumping)?; }
                 Ok(())
             }
             ECore::Proj(value, ..) | ECore::BoxInit(_, value, _)
-            | ECore::LitFold { body: value, .. } => self.erased_computation(value, locals, visiting, span),
+            | ECore::LitFold { body: value, .. }
+            | ECore::WithRepr { body: value, .. } => self.erased_computation_in(value, locals, visiting, span, joins, jumping),
             ECore::InstDict(_, contexts, _, _) => {
-                for value in contexts { self.erased_computation(value, locals, visiting, span)?; }
+                for value in contexts { self.erased_computation_in(value, locals, visiting, span, joins, jumping)?; }
                 Ok(())
             }
             ECore::App(function, arguments) => {
@@ -57,7 +92,7 @@ impl Checker {
                     function = head;
                 }
                 let arguments: Vec<_> = groups.into_iter().rev().flatten().collect();
-                for argument in &arguments { self.erased_computation(argument, locals, visiting, span)?; }
+                for argument in &arguments { self.erased_computation_in(argument, locals, visiting, span, joins, jumping)?; }
                 let mut aliases = HashSet::new();
                 while let ECore::Var(local) = function {
                     if !aliases.insert(*local) { return Err(unsupported()); }
@@ -72,6 +107,44 @@ impl Checker {
                     }
                     ECore::Ctor(..) => Ok(()),
                     ECore::Prim(operation) if total_primitive(*operation).is_some() => Ok(()),
+                    ECore::Prim(PrimOp::Force)
+                        if arguments.len() == 1
+                            && matches!(self.ecore_result_ty(arguments[0]), Some(Ty::Later { .. })) =>
+                    {
+                        Ok(())
+                    }
+                    ECore::Proj(base, _, ty, _)
+                        if matches!(
+                            self.ecore_applied_ty(ty, arguments.len(), true),
+                            Some(Ty::Later { .. })
+                        ) =>
+                    {
+                        self.erased_computation(base, locals, visiting, span)
+                    }
+                    ECore::DictProj(dict, slot, _, _) => {
+                        let mut d = &**dict;
+                        let mut d_aliases = HashSet::new();
+                        while let ECore::Var(local) = d {
+                            if !d_aliases.insert(*local) { return Err(unsupported()); }
+                            d = locals.get(local).ok_or_else(unsupported)?;
+                        }
+                        if let ECore::InstDict(base_id, contexts, _, _) = d {
+                            for ctx in contexts {
+                                self.erased_computation(ctx, locals, visiting, span)?;
+                            }
+                            let Some(inst) = self.instance_defs.iter().find(|i| i.id == *base_id) else {
+                                return Err(unsupported());
+                            };
+                            let Some(method_id) = inst.methods.get(*slot) else {
+                                return Err(unsupported());
+                            };
+                            let mut applied: Vec<&ECore> = contexts.iter().collect();
+                            applied.extend(arguments);
+                            self.erased_call(method_id, &applied, locals, visiting, span)
+                        } else {
+                            Err(unsupported())
+                        }
+                    }
                     ECore::Lam { params, body } if arguments.len() == params.len() => {
                         let mut nested = locals.clone();
                         for (parameter, argument) in params.iter().zip(arguments) {
@@ -88,16 +161,59 @@ impl Checker {
         }
     }
 
+    fn ecore_applied_ty(&self, ty: &Ty, arity: usize, require_pure: bool) -> Option<Ty> {
+        let mut cur = self.uni.zonk(ty);
+        for _ in 0..arity {
+            match cur {
+                Ty::Fun(_, _, eff, cod) | Ty::Pi { eff, cod, .. } => {
+                    if require_pure && !eff.is_pure() {
+                        return None;
+                    }
+                    cur = self.uni.zonk(&cod);
+                }
+                _ => return None,
+            }
+        }
+        Some(cur)
+    }
+
+    #[crate::grows_stack]
+    fn ecore_result_ty(&self, expr: &ECore) -> Option<Ty> {
+        match expr {
+            ECore::Proj(_, _, ty, _) => Some(self.uni.zonk(ty)),
+            ECore::Var(local) => self.local_tys.get(local).map(|t| self.uni.zonk(t)),
+            ECore::App(f, args) => {
+                let mut groups = vec![args.len()];
+                let mut head = &**f;
+                while let ECore::App(inner, inner_args) = head {
+                    groups.push(inner_args.len());
+                    head = inner;
+                }
+                let total_arity: usize = groups.into_iter().sum();
+                let head_ty = self.ecore_result_ty(head)?;
+                self.ecore_applied_ty(&head_ty, total_arity, true)
+            }
+            _ => None,
+        }
+    }
+
+    #[crate::grows_stack]
     fn erased_call(
         &self, id: &GlobalId, arguments: &[&ECore], locals: &HashMap<LocalId, ECore>,
         visiting: &mut Vec<GlobalId>, span: ast::Span,
     ) -> Result<()> {
         let unsupported = || Error::at(span, format!(
-            "an erased proof let must terminate: {} has no checked termination argument", id.0));
+            "an erased proof let must terminate: {} has no checked termination argument", id.symbol()));
+        if let Some((module, name)) = id.parts() {
+            if self.corec.contains(&(module.to_string(), name.to_string())) {
+                // Productive `corec` definitions construct one codata layer in finite steps.
+                return Ok(());
+            }
+        }
         if let Some(unit) = self.fns.iter().find(|unit| unit.id == *id) {
             if unit.ctor.is_some()
                 || unit.prim.is_some_and(|op| total_primitive(op).is_some())
-                || (unit.meta.prim_body && self.prims.iter().any(|p| p.unit == unit.id.0 && p.pure))
+                || (unit.meta.prim_body && self.lookup_prim(&unit.id.symbol()).is_some_and(|p| p.pure))
             {
                 return Ok(());
             }
@@ -107,7 +223,7 @@ impl Checker {
         // mistake a verified first-order call for arbitrary overapplication.
         if arguments.len() < parameters.len() { return Ok(()) }
         if arguments.len() > parameters.len() { return Err(unsupported()); }
-        self.check_termination(id, parameters, body, span, &id.0)?;
+        self.check_termination(id, parameters, body, span, &id.symbol())?;
         if visiting.last() == Some(id) { return Ok(()) }
         if visiting.contains(id) { return Err(unsupported()); }
         visiting.push(id.clone());

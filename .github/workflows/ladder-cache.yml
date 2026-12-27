@@ -3,101 +3,110 @@ name: Compiler distributions
 on:
   push:
     branches: [main, "lane/**", "claude/**"]
-    paths:
-      - "compiler/Cinch.*.cinch"
+    paths: &inputs
+      - "BUCK"
+      - ".buckconfig"
+      - "ci/**"
+      - "compiler/cinch/**"
       - "compiler/programs/Run.Pipeline.cinch"
       - "compiler/pins/**"
-      - "compiler/seed/**"
-      - "seed/prelude/cinch-base.cinchpkg"
-      - "seed/prelude/Text/Args.cinch"
-      - "seed/prelude/Text/Lex.cinch"
-      - "seed/prelude/Text/Scan.cinch"
-      - "seed/prelude/Text/Parse.cinch"
-      - "seed/prelude/Text/Json.cinch"
-      - "seed/prelude/Text/Builder.cinch"
-      - "seed/prelude/Text/StringBuilder.cinch"
-      - "seed/prelude/Text/Fnv.cinch"
-      - "seed/prelude/Data/Array.cinch"
-      - "seed/prelude/Data/Bytes/Word.cinch"
-      - "seed/prelude/Effect/Benchmark.cinch"
-      - "tooling/bootstrap.py"
-      - "tooling/bootstrap_objects.py"
-      - "tooling/bootstrap_interfaces.py"
-      - "tooling/build_slots.py"
-      - "tooling/pack_interfaces.py"
-      - "tooling/pgo.py"
-      - "tooling/shard_ir.py"
-      - "tooling/stdlib_closure.py"
-      - "tooling/package-nightly.py"
+      - "**/*.rs"
+      - "**/Cargo.toml"
+      - "**/Cargo.lock"
+      - "packages/terminal-ui/**"
+      - "packages/stdlib/**"
+      - "packages/stdlib/text/args.cinch"
+      - "packages/stdlib/text/lex.cinch"
+      - "packages/stdlib/text/scan.cinch"
+      - "packages/stdlib/text/parse.cinch"
+      - "packages/stdlib/text/json.cinch"
+      - "packages/stdlib/text/builder.cinch"
+      - "packages/stdlib/text/string-builder.cinch"
+      - "packages/stdlib/text/fnv.cinch"
+      - "packages/stdlib/data/array.cinch"
+      - "packages/stdlib/data/bytes/word.cinch"
+      - "packages/stdlib/effect/benchmark.cinch"
+      - "tools/**"
+      - "seed/tests/cinch/builtin_*_runner_tests/**"
+      - "seed/tests/cinch/stage3_*/**"
+      - "tooling/tests/**"
+      - "tooling/*.sh"
+      - "tooling/stdlib-bench.cinch"
       - "tooling/nightly-release.md"
       - "tooling/nix/*.nix"
-      - "tooling/tests/test_bootstrap*.py"
       - "examples/compiler/fib.cinch"
       - "flake.nix"
       - "flake.lock"
       - ".github/workflows/ladder-cache.yml"
   pull_request:
-    paths:
-      - "compiler/Cinch.*.cinch"
-      - "compiler/programs/Run.Pipeline.cinch"
-      - "compiler/pins/**"
-      - "compiler/seed/**"
-      - "seed/prelude/cinch-base.cinchpkg"
-      - "seed/prelude/Text/Args.cinch"
-      - "seed/prelude/Text/Lex.cinch"
-      - "seed/prelude/Text/Scan.cinch"
-      - "seed/prelude/Text/Parse.cinch"
-      - "seed/prelude/Text/Json.cinch"
-      - "seed/prelude/Text/Builder.cinch"
-      - "seed/prelude/Text/StringBuilder.cinch"
-      - "seed/prelude/Text/Fnv.cinch"
-      - "seed/prelude/Data/Array.cinch"
-      - "seed/prelude/Data/Bytes/Word.cinch"
-      - "seed/prelude/Effect/Benchmark.cinch"
-      - "tooling/bootstrap.py"
-      - "tooling/bootstrap_objects.py"
-      - "tooling/bootstrap_interfaces.py"
-      - "tooling/build_slots.py"
-      - "tooling/pack_interfaces.py"
-      - "tooling/pgo.py"
-      - "tooling/shard_ir.py"
-      - "tooling/stdlib_closure.py"
-      - "tooling/package-nightly.py"
-      - "tooling/nightly-release.md"
-      - "tooling/nix/*.nix"
-      - "tooling/tests/test_bootstrap*.py"
-      - "examples/compiler/fib.cinch"
-      - "flake.nix"
-      - "flake.lock"
-      - ".github/workflows/ladder-cache.yml"
+    paths: *inputs
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: compiler-distributions-${{ github.workflow }}-${{ github.ref }}
+  # Main builds each supply a distinct release. Never replace a pending one.
+  group: compiler-distributions-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  ladder:
-    name: Compiler (${{ matrix.system }})
-    # Avoid duplicate runs when an in-repo lane/** or claude/** PR branch is
-    # already built (and pushed to Cachix) by the push trigger above.
+  # Fast 5s matrix selector so non-Darwin PR/lane pushes don't exhaust the
+  # 5-macOS-runner hosted concurrency limit needed by main and Darwin waves.
+  plan:
+    name: Select target platforms
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name != github.repository ||
       !(startsWith(github.head_ref, 'lane/') || startsWith(github.head_ref, 'claude/'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Determine platform matrix
+        id: select
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          BASE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before || '' }}
+        run: |
+          need_darwin="false"
+          if [[ "$REF_NAME" == "refs/heads/main" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            need_darwin="true"
+          else
+            base_ref="origin/main"
+            if [[ -n "$BASE_SHA" && "$BASE_SHA" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              base_ref="$BASE_SHA"
+            fi
+            while IFS= read -r path; do
+              [[ -z "$path" ]] && continue
+              case "$path" in
+                seed/runtime/*|packages/stdlib/prim/sys/*|packages/stdlib/foreign/*|tools/*|tooling/nix/*|flake.nix|flake.lock|ci/*|.github/workflows/*|*darwin*|*macos*)
+                  need_darwin="true"
+                  break
+                  ;;
+              esac
+            done < <(git diff --name-only "${base_ref}...HEAD" 2>/dev/null || echo "flake.nix")
+          fi
+
+          if [[ "$need_darwin" == "true" ]]; then
+            echo 'matrix={"include":[{"system":"x86_64-linux","runner":"ubuntu-24.04"},{"system":"aarch64-linux","runner":"ubuntu-24.04-arm"},{"system":"aarch64-darwin","runner":"macos-15"}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"system":"x86_64-linux","runner":"ubuntu-24.04"},{"system":"aarch64-linux","runner":"ubuntu-24.04-arm"}]}' >> "$GITHUB_OUTPUT"
+          fi
+
+  ladder:
+    name: Compiler (${{ matrix.system }})
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - system: x86_64-linux
-            runner: ubuntu-24.04
-          - system: aarch64-linux
-            runner: ubuntu-24.04-arm
-          - system: aarch64-darwin
-            runner: macos-15
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 240
     env:
@@ -106,8 +115,31 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Check bootstrap driver diagnostics
-        run: python3 -m unittest discover -s tooling/tests -p 'test_bootstrap*.py'
+          fetch-depth: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.system == 'x86_64-linux' && '0' || '1' }}
+      # Only the push event has the base SHA for the entire push. Signal
+      # eligibility to the publisher without granting this job write access.
+      - name: Detect Rust changes across the push
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.system == 'x86_64-linux'
+        env:
+          BEFORE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          if [[ "$BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+            BEFORE=$(git hash-object -t tree /dev/null)
+          fi
+          git diff --no-renames --name-only "$BEFORE" "$GITHUB_SHA" -- '*.rs' Cargo.toml Cargo.lock '*/Cargo.toml' '*/Cargo.lock' > "$RUNNER_TEMP/rust-changes"
+          if [[ -s "$RUNNER_TEMP/rust-changes" ]]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+          fi
+        id: changes
+      - name: Mark this build for publication
+        if: steps.changes.outputs.rust == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-changes
+          path: ${{ runner.temp }}/rust-changes
+          overwrite: true
+          retention-days: 14
       - name: Require cache publishing credentials on trusted builds
         if: github.event_name != 'pull_request'
         shell: bash
@@ -123,24 +155,11 @@ jobs:
           name: cinch
           authToken: ${{ env.CACHIX_AUTH_TOKEN }}
           skipPush: ${{ github.event_name == 'pull_request' }}
-      - name: Check the native platform
-        shell: bash
-        env:
-          EXPECTED_SYSTEM: ${{ matrix.system }}
-        run: test "$(nix eval --impure --raw --expr builtins.currentSystem)" = "$EXPECTED_SYSTEM"
-      # Preserve the expensive pin-keyed outputs even if the current
-      # compiler fails its fixed-point or smoke checks.
-      - name: Build the pinned compilers and runtime
-        run: nix build -L --accept-flake-config .#cinch-pins --out-link result-pins
-      - name: Build and check the self-hosted compiler
-        run: nix build -L --accept-flake-config .#cinch-ladder --out-link result-ladder
-      - name: Package and verify the native Stage 3 binary
+      - name: Verify and package checked Stage 3 with Buck2
         env:
           CINCH_DIST_SYSTEM: ${{ matrix.system }}
-        run: |
-          python3 tooling/package-nightly.py --ladder result-ladder \
-            --system "$CINCH_DIST_SYSTEM" --revision "$GITHUB_SHA" --out dist
-          cp tooling/nightly-release.md dist/README.md
+          CINCH_REVISION: ${{ github.sha }}
+        run: ci/buck package
       - name: Upload the compiler distribution
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

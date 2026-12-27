@@ -10,15 +10,18 @@
 //! 4. [`Checker`] — TCB-bearing evidence verifiers (`KernelLratChecker`,
 //!    `CompiledLratChecker`, `SmtAttestationChecker`), emitting explicit [`TrustReceipt`]s.
 //! 5. [`Policy`] & [`EvidenceStore`] — admission rules (e.g. `dev` vs `jpl`) and
-//!    content-addressed caching keyed by `(goal_hash, evidence_format)`.
+//!    content-addressed caching keyed by `(goal_hash, evidence_format, encoding_version)`.
 
 pub mod bitblast;
+pub mod constant_time;
 pub mod llvm_ir;
 pub mod mem_contract;
 pub mod prelude_bridge;
 pub mod sem;
 pub mod smt;
 pub mod translate_val;
+pub mod vector_memory;
+pub mod vector_memory_core;
 
 use bitblast::{CdclLratProver, CompiledLratChecker, ExternalSatProver, KernelLratChecker};
 use llvm_ir::LlvmSemantics;
@@ -145,7 +148,7 @@ pub trait IrSemantics: Send + Sync {
 }
 
 /// Serialized proof artifact crossing the untrusted-prover / trusted-checker seam.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(crate::StackClone, Debug, Serialize, Deserialize)]
 pub struct Evidence {
     /// Extensible format tag (e.g. `"lrat/v1"`, `"smt-attestation/v1"`, `"alethe/v1"`).
     pub format: String,
@@ -159,7 +162,9 @@ pub struct Evidence {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Counterexample {
     pub inputs: Vec<(String, String)>,
-    /// True iff the shared concrete evaluator independently confirmed `!goal`.
+    /// True iff the shared concrete evaluator independently confirmed `!goal`
+    /// and every reached primitive application agrees with the compile-time
+    /// evaluator. Otherwise the disproof is the model's alone.
     pub validated: bool,
     pub summary: String,
 }
@@ -218,7 +223,7 @@ pub trait Checker: Send + Sync {
 // Seam 4: Content-Addressed Evidence Store
 // =========================================================================
 
-/// Content-addressed cache of [`Evidence`] keyed by `(goal_hash, format)`.
+/// Content-addressed evidence cache; LRAT keys include the canonical bit-blaster version.
 /// Enables prove-once, check-deterministically workflows without keeping solvers installed.
 #[derive(Clone, Debug, Default)]
 pub struct EvidenceStore {
@@ -233,6 +238,18 @@ fn shared_evidence_cache(
         std::sync::Mutex<HashMap<(String, String), Evidence>>,
     > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn evidence_cache_format(format: &str) -> String {
+    if format == bitblast::LRAT_FORMAT_ID {
+        let mut identity = String::with_capacity(bitblast::BITBLAST_VERSION_ID.len() + 1 + format.len());
+        identity.push_str(bitblast::BITBLAST_VERSION_ID);
+        identity.push('.');
+        identity.push_str(format);
+        identity
+    } else {
+        format.to_owned()
+    }
 }
 
 /// Resolve persistent proof cache directory from `CINCH_PROOF_CACHE` if configured.
@@ -290,18 +307,21 @@ impl EvidenceStore {
     pub fn disk_path(&self, goal_hash: &str, format: &str) -> Option<PathBuf> {
         let dir = self.disk_dir.as_ref()?;
         let safe_hash = goal_hash.replace(':', "_");
-        let safe_fmt = format.replace('/', "_");
+        let mut safe_fmt = evidence_cache_format(format);
+        while let Some(offset) = safe_fmt.find('/') { safe_fmt.replace_range(offset..offset + 1, "_"); }
         Some(dir.join(format!("{safe_hash}.{safe_fmt}.json")))
     }
 
+    #[crate::grows_stack]
     pub fn get(&mut self, goal_hash: &str, format: &str) -> Option<Evidence> {
         self.get_checked(goal_hash, format).ok().flatten()
     }
 
     /// Look up cached evidence, distinguishing a cache miss (`Ok(None)`) from a
     /// corrupted/unparseable disk entry (`Err(reason)`).
+    #[crate::grows_stack]
     pub fn get_checked(&mut self, goal_hash: &str, format: &str) -> Result<Option<Evidence>, String> {
-        let key = (goal_hash.to_string(), format.to_string());
+        let key = (goal_hash.to_string(), evidence_cache_format(format));
         if let Some(ev) = self.memory.get(&key) {
             return Ok(Some(ev.clone()));
         }
@@ -344,7 +364,7 @@ impl EvidenceStore {
     }
 
     pub fn put(&mut self, goal_hash: &str, evidence: &Evidence) {
-        let key = (goal_hash.to_string(), evidence.format.clone());
+        let key = (goal_hash.to_string(), evidence_cache_format(&evidence.format));
         self.memory.insert(key.clone(), evidence.clone());
         if self.use_shared_memory {
             if let Ok(mut guard) = shared_evidence_cache().lock() {
@@ -660,6 +680,29 @@ impl VerifierEngine {
         }
     }
 
+    /// Package admission checks the supplied evidence against the actual
+    /// reconstructed goal. Neither the solver portfolio nor an unrelated
+    /// local cache entry may repair missing or tampered package evidence.
+    pub(crate) fn replay_packaged(
+        &self,
+        obligation: &Obligation,
+        evidence: &Evidence,
+    ) -> Result<TrustReceipt, String> {
+        // A local solver attestation is not a portable proof. Only the
+        // LRAT checker reconstructs the obligation independently of the
+        // package producer's solver and its claims about solver output.
+        if evidence.format != bitblast::LRAT_FORMAT_ID {
+            return Err(format!("{} is not an independently replayable package certificate", evidence.format));
+        }
+        let receipt = self.check_evidence(obligation, evidence)?;
+        self.policy.admits(&receipt)?;
+        if receipt.goal_hash != obligation.goal_hash || receipt.semantics_id != obligation.semantics_id
+            || receipt.tier == TrustTier::Assumed {
+            return Err("package receipt does not discharge this obligation".into());
+        }
+        Ok(receipt)
+    }
+
     fn check_evidence(
         &self,
         obligation: &Obligation,
@@ -716,521 +759,6 @@ pub struct AuditSummary {
     pub findings: Vec<ObligationReport>,
 }
 
-pub fn cli(args: &[String]) -> i32 {
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut policy_name = "dev".to_string();
-    let mut checker_mode = "kernel".to_string();
-    let mut smt_bin: Option<String> = None;
-    let mut cadical_bin: Option<String> = None;
-    let mut cache_dir: Option<PathBuf> = proof_cache_dir_from_env();
-    let mut replay_only = replay_only_from_env();
-    let mut emit_smt_dir: Option<PathBuf> = None;
-    let mut audit_unsafe = false;
-    let mut audit_cache_line_files: Vec<PathBuf> = Vec::new();
-    let mut word_bits: u16 = 64;
-    let mut json_out = false;
-    let mut verbose = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if let Some(p) = a.strip_prefix("--policy=") {
-            policy_name = p.to_string();
-        } else if let Some(c) = a.strip_prefix("--checker=") {
-            checker_mode = c.to_string();
-        } else if let Some(s) = a.strip_prefix("--smt=") {
-            smt_bin = Some(s.to_string());
-        } else if let Some(s) = a.strip_prefix("--cadical=") {
-            cadical_bin = Some(s.to_string());
-        } else if let Some(d) = a.strip_prefix("--cache-dir=").or_else(|| a.strip_prefix("--proof-cache=")) {
-            cache_dir = Some(PathBuf::from(d));
-        } else if let Some(ws) = a.strip_prefix("--word-size=") {
-            match ws {
-                "32" => word_bits = 32,
-                "64" => word_bits = 64,
-                other => {
-                    eprintln!("cinch verify-prims: unsupported --word-size=`{other}` (expected 32 or 64)");
-                    return 2;
-                }
-            }
-        } else if let Some(triple) = a.strip_prefix("--target=") {
-            let arch = triple.split('-').next().unwrap_or(triple);
-            if matches!(arch, "wasm32" | "i386" | "i686" | "arm" | "armv7" | "riscv32" | "mips") {
-                word_bits = 32;
-            } else if matches!(arch, "x86_64" | "aarch64" | "arm64" | "riscv64" | "wasm64" | "powerpc64le") {
-                word_bits = 64;
-            } else {
-                eprintln!("cinch verify-prims: unrecognized --target=`{triple}`");
-                return 2;
-            }
-        } else if a == "--replay-only" {
-            replay_only = true;
-        } else if a == "--audit-unsafe" {
-            audit_unsafe = true;
-        } else if let Some(p) = a.strip_prefix("--audit-cache-line=") {
-            audit_cache_line_files.push(PathBuf::from(p));
-        } else if let Some(d) = a.strip_prefix("--emit-smt=") {
-            emit_smt_dir = Some(PathBuf::from(d));
-        } else if a == "--json" {
-            json_out = true;
-        } else if a == "--verbose" || a == "-v" {
-            verbose = true;
-        } else if a == "--help" || a == "-h" {
-            eprintln!(
-                "usage: cinch verify-prims <file.cinch...> [options]\n\
-                 options:\n\
-                 \x20 --policy=dev|jpl|lax      admission policy (default: dev)\n\
-                 \x20 --checker=kernel|compiled LRAT checker TCB tier (default: kernel)\n\
-                 \x20 --word-size=32|64         target pointer/word width in bits (default: 64)\n\
-                 \x20 --target=<triple>         resolve pointer/word width from target triple\n\
-                 \x20 --smt=<binary>            plug in external SMT-LIB 2 solver (z3/bitwuzla/cvc5)\n\
-                 \x20 --cadical=<binary>        plug in external CaDiCaL LRAT solver\n\
-                 \x20 --proof-cache=<dir>       content-addressed evidence cache directory (--cache-dir)\n\
-                 \x20 --replay-only             replay cached proofs only (zero provers; fail closed)\n\
-                 \x20 --emit-smt=<dir>          write generated .smt2 files for unverified/all goals\n\
-                 \x20 --audit-unsafe            audit unsafe llvm memory/atomic/syscall contracts\n\
-                 \x20 --audit-cache-line=<file> audit #[repr(C, align(128))] ring struct cache-line isolation\n\
-                 \x20 --json                    emit machine-readable JSON report\n\
-                 \x20 --verbose                 print every verified obligation receipt"
-            );
-            return 0;
-        } else if a.starts_with('-') {
-            eprintln!("cinch verify-prims: unknown flag `{a}`");
-            return 2;
-        } else {
-            files.push(PathBuf::from(a));
-        }
-        i += 1;
-    }
-
-    if files.is_empty() && audit_cache_line_files.is_empty() {
-        eprintln!("cinch verify-prims: expected at least one `.cinch` file");
-        return 2;
-    }
-
-    let policy = match policy_name.as_str() {
-        "dev" => Policy::dev_default(),
-        "jpl" => Policy::jpl_strict(),
-        "lax" => Policy::lax(),
-        other => {
-            eprintln!("cinch verify-prims: unknown policy `{other}` (expected `dev`, `jpl`, or `lax`)");
-            return 2;
-        }
-    };
-
-    let mut engine = if policy.name == "lax" {
-        VerifierEngine::lax_engine()
-    } else {
-        VerifierEngine::default_engine(policy)
-    };
-    if checker_mode == "compiled" {
-        engine = engine.with_compiled_lrat_checker();
-    }
-    if let Some(dir) = cache_dir {
-        engine.store = EvidenceStore::with_disk_dir(dir);
-    }
-    if replay_only {
-        engine = engine.with_replay_only(true);
-    } else {
-        if let Some(bin) = cadical_bin {
-            engine.provers.insert(0, Box::new(ExternalSatProver::cadical(bin)));
-        }
-        if let Some(bin) = smt_bin {
-            if bin.contains("cvc5") {
-                engine.add_prover(Box::new(ExternalSmtProver::cvc5_alethe(bin.clone())));
-                engine.add_prover(Box::new(ExternalSmtProver::cvc5(bin)));
-            } else if bin.contains("bitwuzla") {
-                engine.add_prover(Box::new(ExternalSmtProver::bitwuzla(bin)));
-            } else {
-                engine.add_prover(Box::new(ExternalSmtProver::z3(bin)));
-            }
-        }
-    }
-
-    if let Some(dir) = &emit_smt_dir {
-        let _ = std::fs::create_dir_all(dir);
-    }
-
-    let mut summary = AuditSummary {
-        policy: engine.policy.name.clone(),
-        ..Default::default()
-    };
-
-    for file in &files {
-        let extracted: Vec<ExtractedPrimBody> = {
-            let sems = engine.semantics_refs();
-            match prelude_bridge::extract_file_obligations_for_word_bits(file, &sems, word_bits) {
-                Ok(e) => e,
-                Err(err) => {
-                    eprintln!("cinch verify-prims: {}: {err}", file.display());
-                    return 1;
-                }
-            }
-        };
-
-        for body in extracted {
-            summary.prim_bodies_seen += 1;
-            if body.is_unsafe {
-                summary.skipped_unsafe += 1;
-                continue;
-            }
-            if let Some(reason) = &body.skip_reason {
-                summary.skipped_unsupported += 1;
-                if verbose && !json_out {
-                    println!(
-                        "  [skip] {}.{} ({}) — {reason}",
-                        body.module, body.prim_name, body.when_desc
-                    );
-                }
-                continue;
-            }
-
-            for ob in &body.obligations {
-                summary.obligations_total += 1;
-                if let Some(dir) = &emit_smt_dir {
-                    let fname = format!("{}.smt2", ob.name.replace(['.', ':', '#'], "_"));
-                    let _ = std::fs::write(dir.join(fname), emit_smtlib2(ob));
-                }
-                let report = engine.verify(ob);
-                match &report.status {
-                    VerificationStatus::Verified { receipt, from_cache } => {
-                        summary.verified += 1;
-                        if *from_cache {
-                            summary.verified_from_cache += 1;
-                        }
-                        if verbose && !json_out {
-                            println!(
-                                "  [PASS] {} ({}, {}, cache={}): {}",
-                                report.name,
-                                receipt.tier,
-                                receipt.checker_id,
-                                from_cache,
-                                receipt.details
-                            );
-                        }
-                    }
-                    VerificationStatus::Disproved { prover_id, counterexample } => {
-                        summary.disproved += 1;
-                        if !json_out {
-                            println!(
-                                "  [FAIL] {} disproved by {}: {}",
-                                report.name, prover_id, counterexample.summary
-                            );
-                            for (k, v) in &counterexample.inputs {
-                                println!("         {k} = {v}");
-                            }
-                        }
-                        summary.findings.push(report);
-                    }
-                    VerificationStatus::RejectedByPolicy { reason, .. } => {
-                        summary.rejected_by_policy += 1;
-                        if !json_out {
-                            println!("  [POLICY] {}: {reason}", report.name);
-                        }
-                        summary.findings.push(report);
-                    }
-                    VerificationStatus::Unverified { reasons } => {
-                        summary.unverified += 1;
-                        if verbose && !json_out {
-                            println!(
-                                "  [OPEN] {} — {}",
-                                report.name,
-                                reasons.join("; ")
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if json_out {
-        println!("{}", serde_json::to_string_pretty(&summary).unwrap());
-    } else {
-        println!(
-            "\nprim-verify summary (policy={}): bodies={} (unsafe={}, unsupported={}) | \
-             obligations={} | verified={} (cached={}) | disproved={} | policy-rejected={} | open={}",
-            summary.policy,
-            summary.prim_bodies_seen,
-            summary.skipped_unsafe,
-            summary.skipped_unsupported,
-            summary.obligations_total,
-            summary.verified,
-            summary.verified_from_cache,
-            summary.disproved,
-            summary.rejected_by_policy,
-            summary.unverified
-        );
-    }
-
-    let mut boundary_violations = 0usize;
-    if audit_unsafe {
-        for file in &files {
-            match mem_contract::audit_file_contracts_for_word_bits(file, word_bits) {
-                Ok(rep) => {
-                    boundary_violations += rep.violations.len();
-                    if !json_out {
-                        println!(
-                            "boundary-audit {}: unsafe={} atomics={} mem={} asm={} syscalls={} violations={}",
-                            file.display(),
-                            rep.unsafe_bodies_audited,
-                            rep.atomic_ops_checked,
-                            rep.memory_ops_checked,
-                            rep.inline_asm_checked,
-                            rep.linux_syscalls_checked,
-                            rep.violations.len()
-                        );
-                        for v in &rep.violations {
-                            println!("  [CONTRACT] {}.{}#{} ({}): {}", v.module, v.prim_name, v.body_index, v.rule, v.message);
-                        }
-                    }
-                }
-                Err(err) => {
-                    eprintln!("cinch verify-prims: boundary audit {}: {err}", file.display());
-                    return 1;
-                }
-            }
-        }
-    }
-
-    for cl_file in &audit_cache_line_files {
-        match mem_contract::audit_cache_line_file(cl_file, mem_contract::MIN_CACHE_LINE_BYTES) {
-            Ok(rep) => {
-                boundary_violations += rep.violations.len();
-                if json_out {
-                    println!("{}", serde_json::to_string_pretty(&rep).unwrap());
-                } else {
-                    println!(
-                        "cache-line-audit {}: structs={} cursor_pairs={} violations={}",
-                        cl_file.display(),
-                        rep.structs_checked,
-                        rep.cursor_pairs_checked,
-                        rep.violations.len()
-                    );
-                    for v in &rep.violations {
-                        println!("  [CACHE-LINE] {} ({}): {}", v.struct_name, v.rule, v.message);
-                    }
-                }
-            }
-            Err(err) => {
-                eprintln!("cinch verify-prims: cache-line audit {}: {err}", cl_file.display());
-                return 1;
-            }
-        }
-    }
-
-    if summary.disproved > 0
-        || summary.rejected_by_policy > 0
-        || boundary_violations > 0
-        || (replay_only && summary.unverified > 0)
-    {
-        1
-    } else {
-        0
-    }
-}
-
-/// CLI entrypoint for `cinch verify-codegen [<file.cinch>] [--module=<Mod>] [--target=<triple>|--word-size=32|64]`:
-/// checks the program (resolving `cinch/stdlib` when `--module` is given), emits LLVM IR,
-/// and runs LRAT translation validation (`SemGraph(Core) ⊑ SemGraph(LLVM)`) across all
-/// pure scalar functions in the target module prefix.
-pub fn cli_verify_codegen(args: &[String]) -> i32 {
-    let mut path_str: Option<&str> = None;
-    let mut module_filter: Option<String> = None;
-    let mut target_triple: Option<&str> = None;
-    let mut word_bits_override: Option<u32> = None;
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = &args[i];
-        if let Some(m) = a.strip_prefix("--module=") {
-            module_filter = Some(m.to_string());
-        } else if a == "--module" {
-            if let Some(next) = args.get(i + 1) {
-                module_filter = Some(next.clone());
-                i += 1;
-            } else {
-                eprintln!("cinch verify-codegen: --module requires a value");
-                return 2;
-            }
-        } else if let Some(t) = a.strip_prefix("--target=") {
-            target_triple = Some(t);
-        } else if a == "--target" {
-            if let Some(next) = args.get(i + 1) {
-                target_triple = Some(next.as_str());
-                i += 1;
-            } else {
-                eprintln!("cinch verify-codegen: --target requires a value");
-                return 2;
-            }
-        } else if let Some(ws) = a.strip_prefix("--word-size=") {
-            match ws {
-                "32" => word_bits_override = Some(32),
-                "64" => word_bits_override = Some(64),
-                other => {
-                    eprintln!("cinch verify-codegen: unsupported --word-size=`{other}` (expected 32 or 64)");
-                    return 2;
-                }
-            }
-        } else if a == "--word-size" {
-            match args.get(i + 1).map(|s| s.as_str()) {
-                Some("32") => {
-                    word_bits_override = Some(32);
-                    i += 1;
-                }
-                Some("64") => {
-                    word_bits_override = Some(64);
-                    i += 1;
-                }
-                other => {
-                    eprintln!("cinch verify-codegen: unsupported --word-size=`{}` (expected 32 or 64)", other.unwrap_or(""));
-                    return 2;
-                }
-            }
-        } else if !a.starts_with('-') && path_str.is_none() {
-            path_str = Some(a.as_str());
-        }
-        i += 1;
-    }
-    if path_str.is_none() && module_filter.is_none() {
-        eprintln!("usage: cinch verify-codegen [<file.cinch>] [--module=<Module>] [--target=<triple>|--word-size=32|64]");
-        return 2;
-    }
-    let mut profile = match target_triple {
-        Some(triple) => {
-            let arch = triple.split('-').next().unwrap_or(triple);
-            if arch == "wasm32" {
-                crate::core::TargetProfile::wasm32(crate::core::ArtifactProfile::CoreWasm)
-            } else if matches!(arch, "i386" | "i686" | "arm" | "armv7" | "riscv32" | "mips") {
-                let mut p = crate::core::TargetProfile::native();
-                p.triple = triple.to_string();
-                p.arch = arch.to_string();
-                p.word_size = 32;
-                p
-            } else if matches!(arch, "x86_64" | "aarch64" | "arm64" | "riscv64" | "wasm64" | "powerpc64le") {
-                let mut p = crate::core::TargetProfile::native();
-                p.triple = triple.to_string();
-                p.arch = arch.to_string();
-                p.word_size = 64;
-                p
-            } else {
-                eprintln!("cinch verify-codegen: unrecognized --target=`{triple}`");
-                return 2;
-            }
-        }
-        None => crate::core::TargetProfile::native(),
-    };
-    if let Some(wb) = word_bits_override {
-        profile.word_size = wb;
-    }
-    let (program, prefix, emit_mod) = if let Some(mod_name) = module_filter {
-        let prefix = if mod_name.ends_with('.') {
-            mod_name.clone()
-        } else {
-            format!("{mod_name}.")
-        };
-        let checked = if let Some(p) = path_str {
-            crate::driver::check_project_for_codegen_verify(std::path::Path::new(p), &profile)
-        } else {
-            let tmp_dir = std::env::temp_dir().join(format!(
-                "cinch-verify-codegen-{}-{}",
-                std::process::id(),
-                mod_name.replace('.', "_")
-            ));
-            let _ = std::fs::create_dir_all(&tmp_dir);
-            let main_file = tmp_dir.join("Main.cinch");
-            let driver_src = format!(
-                "module Main where\n  import {mod_name}\n  main :: Int\n  main = 0\n"
-            );
-            let res = std::fs::write(&main_file, driver_src)
-                .map_err(|e| crate::Error::plain(e.to_string()))
-                .and_then(|_| crate::driver::check_project_for_codegen_verify(&main_file, &profile));
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            res
-        };
-        match checked {
-            Ok(p) => (p, prefix, Some(mod_name.trim_end_matches('.').to_string())),
-            Err(e) => {
-                eprintln!("cinch verify-codegen: check failed: {e}");
-                return 1;
-            }
-        }
-    } else {
-        let path_str = path_str.unwrap();
-        let path = std::path::Path::new(path_str);
-        let src = match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("cinch verify-codegen: cannot read `{}`: {e}", path.display());
-                return 2;
-            }
-        };
-        match crate::driver::check_sources_profile(&src, path_str, &profile) {
-            Ok(p) => (p, "Main.".to_string(), None),
-            Err(e) => {
-                eprintln!("cinch verify-codegen: check failed: {e}");
-                return 1;
-            }
-        }
-    };
-    let ir = match emit_mod {
-        Some(ref _m) => {
-            let mut all_mods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-            for f in &program.fns {
-                if let Some((mod_name, _)) = f.id.0.rsplit_once('.') {
-                    if !mod_name.is_empty() && mod_name != "Main" {
-                        all_mods.insert(mod_name.to_string());
-                    }
-                }
-            }
-            for p in &program.prims {
-                if let Some((mod_name, _)) = p.unit.rsplit_once('.') {
-                    if !mod_name.is_empty() && mod_name != "Main" {
-                        all_mods.insert(mod_name.to_string());
-                    }
-                }
-            }
-            let mod_list: Vec<String> = all_mods.into_iter().collect();
-            match crate::codegen::emit_for_modules(&profile, &program, &mod_list) {
-                Ok(ir) => ir,
-                Err(e) => {
-                    eprintln!("cinch verify-codegen: codegen failed: {e}");
-                    return 1;
-                }
-            }
-        }
-        None => match crate::codegen::emit_for(&profile, &program) {
-            Ok(ir) => ir,
-            Err(e) => {
-                eprintln!("cinch verify-codegen: codegen failed: {e}");
-                return 1;
-            }
-        },
-    };
-    let reports = translate_val::validate_program_codegen_for_word_bits(
-        &program,
-        &ir,
-        &prefix,
-        profile.word_size as u16,
-    );
-    let mut verified = 0usize;
-    let mut disproved = 0usize;
-    for r in &reports {
-        println!("  [{}] {} ({}) — {}", r.status.to_uppercase(), r.fn_name, r.stage, r.details);
-        if r.status == "verified" {
-            verified += 1;
-        } else if r.status == "disproved" {
-            disproved += 1;
-        }
-    }
-    println!(
-        "\nverify-codegen summary: functions={} verified={} disproved={}",
-        reports.len(),
-        verified,
-        disproved
-    );
-    if disproved > 0 { 1 } else { 0 }
-}
-
 // =========================================================================
 // Tests
 // =========================================================================
@@ -1258,23 +786,7 @@ mod tests {
 
     #[test]
     fn proves_poison_freedom_of_masked_shift_and_simd_splat_with_lrat() {
-        let src = r#"
-module Test where
-  prim wrapping-shl-i8 :: I8 -> U32 -> I8 where
-    llvm {
-      %m = and i32 %1, 7
-      %s = trunc i32 %m to i8
-      %r = shl i8 %0, %s
-      ret i8 %r
-    }
-  prim simd-u8x16-splat :: U8 -> U128 where
-    llvm {
-      %v0 = insertelement <16 x i8> poison, i8 %0, i64 0
-      %v = shufflevector <16 x i8> %v0, <16 x i8> poison, <16 x i32> zeroinitializer
-      %r = bitcast <16 x i8> %v to i128
-      ret i128 %r
-    }
-"#;
+        let src = crate::cinch_corpus::source("src_prim_verify_mod", "proves_poison_freedom_of_masked_shift_and_simd_splat_with_lrat");
         let reports = verify_snippet(src, Policy::jpl_strict());
         assert_eq!(reports.len(), 4); // 2 well-defined + 2 functional-equiv
         for r in &reports {
@@ -1290,19 +802,7 @@ module Test where
 
     #[test]
     fn disproves_unmasked_shift_poison_and_sdiv_ub_with_validated_counterexamples() {
-        let src = r#"
-module Bad where
-  prim unmasked-shl-i8 :: I8 -> I8 -> I8 where
-    llvm {
-      %r = shl i8 %0, %1
-      ret i8 %r
-    }
-  prim raw-sdiv-i8 :: I8 -> I8 -> I8 where
-    llvm {
-      %r = sdiv i8 %0, %1
-      ret i8 %r
-    }
-"#;
+        let src = crate::cinch_corpus::source("src_prim_verify_mod", "disproves_unmasked_shift_poison_and_sdiv_ub_with_validated_counterexamples");
         let reports = verify_snippet(src, Policy::dev_default());
         assert_eq!(reports.len(), 2);
         for r in &reports {
@@ -1321,19 +821,7 @@ module Bad where
 
     #[test]
     fn catches_u64_to_usize_32bit_refinement_violation_and_proves_i8_to_isize() {
-        let src = r#"
-module Narrow where
-  prim u64-to-usize :: (x :: U64) -> refined (r == x) Usize where
-    llvm {
-      %r = trunc i64 %0 to i32
-      ret i32 %r
-    } when word-size 32
-  prim i8-to-isize :: (x :: I8) -> refined (InRange (-128) 127 r && r == x) Isize where
-    llvm {
-      %r = sext i8 %0 to i32
-      ret i32 %r
-    } when word-size 32
-"#;
+        let src = crate::cinch_corpus::source("src_prim_verify_mod", "catches_u64_to_usize_32bit_refinement_violation_and_proves_i8_to_isize");
         let reports = verify_snippet(src, Policy::jpl_strict());
         let u64_ref = reports
             .iter()
@@ -1355,16 +843,7 @@ module Narrow where
 
     #[test]
     fn tampered_lrat_certificate_is_rejected_by_independent_checker() {
-        let src = r#"
-module Tamper where
-  prim wrapping-shl-i8 :: I8 -> U32 -> I8 where
-    llvm {
-      %m = and i32 %1, 7
-      %s = trunc i32 %m to i8
-      %r = shl i8 %0, %s
-      ret i8 %r
-    }
-"#;
+        let src = crate::cinch_corpus::source("src_prim_verify_mod", "tampered_lrat_certificate_is_rejected_by_independent_checker");
         let sems: Vec<&dyn IrSemantics> = vec![&LlvmSemantics];
         let bodies = extract_source_obligations(src, &sems).unwrap();
         let ob = &bodies[0].obligations[0];
@@ -1377,6 +856,13 @@ module Tamper where
         };
         let checker = KernelLratChecker::default();
         assert!(checker.check(ob, &bogus).is_err());
+        let engine = VerifierEngine::default_engine(Policy::dev_default());
+        assert!(engine.replay_packaged(ob, &bogus).is_err());
+        for format in [smt::SMT_ATTESTATION_FORMAT_ID, smt::ALETHE_FORMAT_ID] {
+            let attestation = Evidence { format: format.into(), ..bogus.clone() };
+            let err = engine.replay_packaged(ob, &attestation).unwrap_err();
+            assert!(err.contains("not an independently replayable package certificate"), "{err}");
+        }
     }
 
     #[test]
@@ -1412,22 +898,7 @@ module Tamper where
             }
         }
 
-        let src = r#"
-module FloatTest where
-  prim saturating-f64-to-i8 :: F64 -> I8 where
-    llvm {
-      %lo = fcmp ogt double %0, 0xC060200000000000
-      %hi = fcmp olt double %0, 0x4060000000000000
-      %ok = and i1 %lo, %hi
-      %safe = select i1 %ok, double %0, double 0.0
-      %v = fptosi double %safe to i8
-      %above = fcmp oge double %0, 0x4060000000000000
-      %below = fcmp ole double %0, 0xC060200000000000
-      %a = select i1 %above, i8 127, i8 %v
-      %r = select i1 %below, i8 -128, i8 %a
-      ret i8 %r
-    }
-"#;
+        let src = crate::cinch_corpus::source("src_prim_verify_mod", "prove");
         let sems: Vec<&dyn IrSemantics> = vec![&LlvmSemantics];
         let bodies = extract_source_obligations(src, &sems).unwrap();
         let ob = &bodies[0].obligations[0];
@@ -1453,17 +924,7 @@ module FloatTest where
 
     #[test]
     fn evidence_cache_replays_verified_lrat_without_any_prover_registered() {
-        let src = r#"
-module CacheTest where
-  prim simd-bitselect :: U128 -> U128 -> U128 -> U128 where
-    llvm {
-      %notm = xor i128 %0, -1
-      %a = and i128 %0, %1
-      %c = and i128 %notm, %2
-      %r = or i128 %a, %c
-      ret i128 %r
-    }
-"#;
+        let src = crate::cinch_corpus::source("src_prim_verify_mod", "evidence_cache_replays_verified_lrat_without_any_prover_registered");
         let dir = tempfile::tempdir().unwrap();
         let sems: Vec<&dyn IrSemantics> = vec![&LlvmSemantics];
         let bodies = extract_source_obligations(src, &sems).unwrap();
@@ -1494,18 +955,32 @@ module CacheTest where
     }
 
     #[test]
-    fn source_spec_clause_proves_equivalent_llvm_body_and_rejects_wrong_body() {
-        let good = r#"
-module SpecTest where
-  spec twice-spec :: U32 -> U32
-  twice-spec x = wrapping-add-u32 x x
-
-  prim twice :: U32 -> U32 spec twice-spec where
-    llvm {
-      %r = shl i32 %0, 1
-      ret i32 %r
+    fn lrat_cache_isolates_legacy_encoding_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = EvidenceStore::with_disk_dir(dir.path().to_path_buf());
+        let goal = "sha256:encoding-version";
+        let evidence = Evidence { format: bitblast::LRAT_FORMAT_ID.into(),
+            prover_id: "legacy-encoding".into(), payload: "not a current certificate".into() };
+        store.memory.insert((goal.into(), evidence.format.clone()), evidence.clone());
+        store.use_shared_memory = true;
+        shared_evidence_cache().lock().unwrap()
+            .insert((goal.into(), evidence.format.clone()), evidence.clone());
+        let legacy = dir.path().join("sha256_encoding-version.lrat_v1.json");
+        std::fs::write(&legacy, serde_json::to_string(&evidence).unwrap()).unwrap();
+        assert!(store.get_checked(goal, &evidence.format).unwrap().is_none());
+        store.put(goal, &evidence);
+        let path = store.disk_path(goal, &evidence.format).unwrap();
+        assert_ne!(path, legacy);
+        assert!(path.file_name().unwrap().to_string_lossy().contains(bitblast::BITBLAST_VERSION_ID));
+        assert!(store.memory.contains_key(&(goal.into(), evidence_cache_format(&evidence.format))));
+        assert_eq!(store.get_checked(goal, &evidence.format).unwrap().unwrap().payload, evidence.payload);
+        assert_eq!(store.disk_path(goal, "alethe/v1").unwrap(),
+            dir.path().join("sha256_encoding-version.alethe_v1.json"));
     }
-"#;
+
+    #[test]
+    fn source_spec_clause_proves_equivalent_llvm_body_and_rejects_wrong_body() {
+        let good = crate::cinch_corpus::source("src_prim_verify_mod", "source_spec_clause_proves_equivalent_llvm_body_and_rejects_wrong_body");
         let reports = verify_snippet(good, Policy::jpl_strict());
         let spec_rep = reports
             .iter()
@@ -1540,10 +1015,10 @@ module SpecTest where
     fn audits_real_prelude_with_zero_disproved_obligations() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let files = [
-            manifest_dir.join("prelude/Prim/Machine.cinch"),
-            manifest_dir.join("prelude/Prim/Wide.cinch"),
-            manifest_dir.join("prelude/Data/Machine.cinch"),
-            manifest_dir.join("prelude/Data/Wide.cinch"),
+            manifest_dir.join("../packages/stdlib/prim/machine.cinch"),
+            manifest_dir.join("../packages/stdlib/prim/wide.cinch"),
+            manifest_dir.join("../packages/stdlib/data/machine.cinch"),
+            manifest_dir.join("../packages/stdlib/data/wide.cinch"),
         ];
 
         let mut engine = VerifierEngine::default_engine(Policy::jpl_strict());
@@ -1583,22 +1058,7 @@ module SpecTest where
     fn acyclic_cfg_br_phi_guards_ub_and_rejects_cycles() {
         // Guarded udiv via acyclic `br i1` + `phi`: well-defined for ALL U8 inputs
         // because the `udiv` in `nonzero:` is guarded by `reach[nonzero] = (%1 != 0)`!
-        let src = r#"
-module Test where
-  prim safe-div-u8 :: U8 -> U8 -> U8 where
-    llvm {
-      %z = icmp eq i8 %1, 0
-      br i1 %z, label %zero, label %nonzero
-    zero:
-      br label %done
-    nonzero:
-      %q = udiv i8 %0, %1
-      br label %done
-    done:
-      %r = phi i8 [ 0, %zero ], [ %q, %nonzero ]
-      ret i8 %r
-    }
-"#;
+        let src = crate::cinch_corpus::source("src_prim_verify_mod", "acyclic_cfg_br_phi_guards_ub_and_rejects_cycles");
         let reports = verify_snippet(src, Policy::jpl_strict());
         assert_eq!(reports.len(), 1);
         assert!(
@@ -1614,14 +1074,7 @@ module Test where
         );
 
         // Backward branch (cycle) MUST be rejected!
-        let cyclic = r#"
-module Test where
-  prim loop-u8 :: U8 -> U8 where
-    llvm {
-    head:
-      br label %head
-    }
-"#;
+        let cyclic = crate::cinch_corpus::source("src_prim_verify_mod", "acyclic_cfg_br_phi_guards_ub_and_rejects_cycles_2");
         let engine = VerifierEngine::default_engine(Policy::jpl_strict());
         let sems = engine.semantics_refs();
         let bodies = extract_source_obligations(cyclic, &sems).expect("parse");
@@ -1634,22 +1087,7 @@ module Test where
 
     #[test]
     fn cross_target_equivalence_proves_agreeing_bodies_and_catches_mismatch() {
-        let good = r#"
-module Test where
-  prim fast-double :: U32 -> U32 where
-    llvm {
-      %r = shl i32 %0, 1
-      ret i32 %r
-    } when arch x86_64
-    llvm {
-      %r = add i32 %0, %0
-      ret i32 %r
-    } when arch aarch64
-    llvm {
-      %r = mul i32 %0, 2
-      ret i32 %r
-    }
-"#;
+        let good = crate::cinch_corpus::source("src_prim_verify_mod", "cross_target_equivalence_proves_agreeing_bodies_and_catches_mismatch");
         let reports = verify_snippet(good, Policy::jpl_strict());
         let ct: Vec<_> = reports
             .iter()

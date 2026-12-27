@@ -20,69 +20,70 @@ def wide_module(count):
     # Reversed exports exercise insertion order. Use positions from both
     # ends of the environment, with sparse safety annotations.
     names = [f"f{i:06}" for i in range(count)]
-    lines = ["module Main where"]
+    lines = ["module Main"]
     lines.extend(f"  export {name}" for name in reversed(names))
     for i, name in enumerate(names):
         if i % 8 == 0:
             lines.append("  #[no-alloc]")
-        lines.append(f"  {name} :: Int -> Int")
+        lines.append(f"  {name}: Int -> Int")
         body = "x" if i % 2 == 0 else f"{names[0]} ({names[i - 1]} x)"
         lines.append(f"  {name} x = {body}")
-    lines.extend(["  main :: Int", f"  main = {names[-1]} 0"])
+    lines.extend(["  main: Int", f"  main = {names[-1]} 0"])
     return "\n".join(lines) + "\n"
 
 
 def array_module(count):
-    return f"""module Main where
+    return f"""module Main
   export Block
   #[repr(C, value)]
-  record Block where
-    payload :: FixedArray {count} U8
-    stamp :: U64
-    flag :: U8
-  main :: Int
+  data Block = {{
+    payload: FixedArray {count} U8,
+    stamp: U64,
+    flag: U8,
+  }}
+  main: Int
   main = 0
 """
 
 
 def backend_module(count):
     # Force reachable workers with distinct nominal argument types.
-    lines = ["module Main where"]
+    lines = ["module Main"]
     for i in range(count):
-        lines.extend([f"  data Tag{i} where", f"    Tag{i} :: Int -> Tag{i}"])
+        lines.extend([f"  data Tag{i}", f"    | Tag{i}: Int -> Tag{i}"])
     for i in range(count):
         body = "x" if i == 0 else f"f{i-1} (Tag{i-1} x)"
-        lines.extend(["  #[inline(never)]", f"  f{i} :: Tag{i} -> Int",
+        lines.extend(["  #[inline(never)]", f"  f{i}: Tag{i} -> Int",
                       f"  f{i} t = case t of", f"    Tag{i} x -> {body}"])
-    lines.extend(["  main :: Int", f"  main = f{count-1} (Tag{count-1} 1)"])
+    lines.extend(["  main: Int", f"  main = f{count-1} (Tag{count-1} 1)"])
     return "\n".join(lines) + "\n"
 
 
 def layout_module(count, values):
     # Hold the field types and call graph fixed while varying how many
     # declarations contribute a by-value layout.
-    lines = ["module Main where"]
+    lines = ["module Main"]
     for i in range(count):
         if i < values:
             lines.append("  #[repr(value)]")
-        lines.extend([f"  record Pair{i} where", "    left :: U64", "    right :: U64"])
+        lines.extend([f"  data Pair{i} = {{", "    left: U64,", "    right: U64,", "  }"])
     # Keep the aggregate ABI visible across worker specialization.
     for i in range(count):
         body = "x" if i == 0 else f"f{i-1} (make{i-1} y x)"
-        lines.extend(["  #[inline(never)]", f"  make{i} :: U64 -> U64 -> Pair{i}",
+        lines.extend(["  #[inline(never)]", f"  make{i}: U64 -> U64 -> Pair{i}",
                       f"  make{i} x y = Pair{i} x y",
-                      "  #[inline(never)]", f"  f{i} :: Pair{i} -> U64",
+                      "  #[inline(never)]", f"  f{i}: Pair{i} -> U64",
                       f"  f{i} t = case t of", f"    Pair{i} x y -> {body}"])
-    lines.extend(["  main :: Int", f"  main = if f{count-1} (make{count-1} 1 2) == 1 then 1 else 2"])
+    lines.extend(["  main: Int", f"  main = if f{count-1} (make{count-1} 1 2) == 1 then 1 else 2"])
     return "\n".join(lines) + "\n"
 
 
 def representation_module(families):
     # Hold the worker graph and reduced argument types constant. Only P0
     # applies, so increasing the rule count measures unrelated lookups too.
-    lines = ["module Main where", "  data Boxed a where", "    Wrap :: a -> Boxed a"]
+    lines = ["module Main", "  data Boxed a", "    | Wrap: a -> Boxed a"]
     for i in range(families):
-        lines.extend([f"  type family P{i} a where", f"    P{i} Int = Int", f"    P{i} _ = Bool"])
+        lines.extend([f"  type family P{i} a {{", f"    P{i} Int = Int;", f"    P{i} _ = Bool;", "  }"])
     ty = "P0 Int" if families else "Int"
     value, pattern = "42", "x"
     for _ in range(8):
@@ -90,25 +91,25 @@ def representation_module(families):
         value, pattern = f"Wrap ({value})", f"Wrap ({pattern})"
     for i in range(64):
         body = "x" if i == 0 else f"f{i-1} x"
-        lines.extend(["  #[inline(never)]", f"  f{i} :: {ty} -> {ty}", f"  f{i} x = {body}"])
-    lines.extend(["  main :: Int", f"  main = case f63 ({value}) of", f"    {pattern} -> x"])
+        lines.extend(["  #[inline(never)]", f"  f{i}: {ty} -> {ty}", f"  f{i} x = {body}"])
+    lines.extend(["  main: Int", f"  main = case f63 ({value}) of", f"    {pattern} -> x"])
     return "\n".join(lines) + "\n"
 
 
 def forwarding_module(branches, eligible):
     # Four calls exhaust the backend's forwarding budget. Vary the arguments
     # to keep the branches distinct without specializing away the workers.
-    lines = ["module Main where", "  data Choice where",
-             "    Yes :: Int -> Choice", "    No :: Int -> Choice"]
+    lines = ["module Main", "  data Choice",
+             "    | Yes: Int -> Choice", "    | No: Int -> Choice"]
     for i in range(5):
         if i == 0:
             body = "if x < 0 then Yes x else " + ("No x" if eligible else "Yes (x + 1)")
         else:
             body = "".join(f"if x < {j} then f{i-1} (x + {j+1}) else "
                            for j in range(branches - 1)) + f"f{i-1} (x - 1)"
-        lines.extend(["  #[inline(never)]", f"  f{i} :: Int -> Choice", f"  f{i} x = {body}"])
-    lines.extend(["  #[inline(never)]", "  input :: Int -> Int", "  input x = x + 1",
-                  "  main :: Int", "  main = case f4 (input 14) of",
+        lines.extend(["  #[inline(never)]", f"  f{i}: Int -> Choice", f"  f{i} x = {body}"])
+    lines.extend(["  #[inline(never)]", "  input: Int -> Int", "  input x = x + 1",
+                  "  main: Int", "  main = case f4 (input 14) of",
                   "    Yes x -> x", "    No y -> y"])
     return "\n".join(lines) + "\n"
 
@@ -119,23 +120,23 @@ def seed_inputs(root):
     root.mkdir()
     workers.mkdir()
     folds.mkdir()
-    lines = ["module Main where", "  data Pair where", "    Pair :: Int -> Int -> Pair"]
+    lines = ["module Main", "  data Pair", "    | Pair: Int -> Int -> Pair"]
     for i in range(1024):
         body = "x" if i == 0 else f"f{i-1} (Pair y x)"
-        lines.extend(["  #[inline(never)]", f"  f{i} :: Pair -> Int",
+        lines.extend(["  #[inline(never)]", f"  f{i}: Pair -> Int",
                       f"  f{i} p = case p of", f"    Pair x y -> {body}"])
-    lines.extend(["  main :: Int", "  main = f1023 (Pair 1 2)"])
+    lines.extend(["  main: Int", "  main = f1023 (Pair 1 2)"])
     (workers / "Main.cinch").write_text("\n".join(lines) + "\n")
 
-    lines = ["module Main where"]
+    lines = ["module Main", "  import data/list (List)"]
     for i in range(32):
         lines.append(f"  import M{i}")
         (folds / f"M{i}.cinch").write_text(
-            f"module M{i} where\n  export c{i}\n  c{i} :: Int\n  c{i} = {i}\n"
+            f"module M{i}\n  export c{i}\n  c{i}: Int\n  c{i} = {i}\n"
         )
     for i in range(256):
-        lines.extend([f"  f{i} :: List Int", f"  f{i} = [1, 2, 3]"])
-    lines.extend(["  main :: Int", "  main = 0"])
+        lines.extend([f"  f{i}: List Int", f"  f{i} = [1, 2, 3]"])
+    lines.extend(["  main: Int", "  main = 0"])
     (folds / "Main.cinch").write_text("\n".join(lines) + "\n")
 
 

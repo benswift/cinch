@@ -10,6 +10,82 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt;
 
+/// Exact linear normalization in Z/(2^64), shared by actual memory folds and
+/// vector proof goals. This adds no bounds, alias or no-wrap assumptions.
+/// A relative-address basis is used only when it is the actual subtraction DAG.
+pub(crate) fn normalize_modular64(g: &mut SemGraph, node: NodeId,
+    basis: Option<(NodeId, NodeId, NodeId)>) -> NodeId {
+    if g.ty(node) != SemTy::Bv(64) { return node; }
+    let basis = basis.filter(|&(absolute, base, watch)|
+        [absolute, base, watch].iter().all(|&value| g.ty(value) == SemTy::Bv(64))
+            && g.bv_sub(absolute, base) == watch);
+    if basis.is_none() && !matches!(g.op(node),
+        SemOp::BvAdd(..) | SemOp::BvSub(..) | SemOp::BvShl(..)) {
+        return node;
+    }
+    #[crate::grows_stack]
+    fn collect(g: &SemGraph, node: NodeId, coefficient: u64,
+        terms: &mut std::collections::BTreeMap<NodeId, u64>, constant: &mut u64,
+        basis: Option<(NodeId, NodeId, NodeId)>) {
+        if coefficient == 0 { return; }
+        if let Some((absolute, base, watch)) = basis {
+            if node == watch {
+                let entry = terms.entry(watch).or_default();
+                *entry = entry.wrapping_add(coefficient); return;
+            }
+            if node == absolute {
+                collect(g, base, coefficient, terms, constant, basis);
+                let entry = terms.entry(watch).or_default();
+                *entry = entry.wrapping_add(coefficient); return;
+            }
+        }
+        match g.op(node) {
+            SemOp::BvConst { width: 64, bits } =>
+                *constant = constant.wrapping_add(coefficient.wrapping_mul(*bits as u64)),
+            SemOp::BvAdd(a, b) => {
+                collect(g, *a, coefficient, terms, constant, basis);
+                collect(g, *b, coefficient, terms, constant, basis);
+            }
+            SemOp::BvSub(a, b) => {
+                collect(g, *a, coefficient, terms, constant, basis);
+                collect(g, *b, coefficient.wrapping_neg(), terms, constant, basis);
+            }
+            SemOp::BvShl(a, b) if matches!(g.op(*b), SemOp::BvConst { bits, .. } if *bits < 64) => {
+                if let SemOp::BvConst { bits, .. } = g.op(*b) {
+                    collect(g, *a, coefficient.wrapping_shl(*bits as u32), terms, constant, basis);
+                }
+            }
+            _ => {
+                let entry = terms.entry(node).or_default();
+                *entry = entry.wrapping_add(coefficient);
+            }
+        }
+    }
+    let mut terms = std::collections::BTreeMap::new(); let mut constant = 0;
+    collect(g, node, 1, &mut terms, &mut constant, basis);
+    let mut positive = g.bv_const(64, constant as u128);
+    let mut negative = g.bv_const(64, 0);
+    for (atom, coefficient) in terms {
+        if coefficient == 0 { continue; }
+        let subtract = coefficient > i64::MAX as u64;
+        let mut magnitude = if subtract { coefficient.wrapping_neg() } else { coefficient };
+        let mut product: Option<NodeId> = None;
+        while magnitude != 0 {
+            let shift_bits = magnitude.trailing_zeros();
+            let term = if shift_bits == 0 { atom } else {
+                let shift = g.bv_const(64, shift_bits as u128);
+                g.bv_shl(atom, shift)
+            };
+            product = Some(match product { Some(previous) => g.bv_add(previous, term), None => term });
+            magnitude &= magnitude - 1;
+        }
+        let term = product.expect("nonzero exact ring coefficient");
+        if subtract { negative = g.bv_add(negative, term); }
+        else { positive = g.bv_add(positive, term); }
+    }
+    g.bv_sub(positive, negative)
+}
+
 /// Floating-point formats supported by the shared semantic IR.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FpFmt {
@@ -239,22 +315,61 @@ impl TheorySet {
 }
 
 /// Hash-consed semantic DAG.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct SemGraph {
+    #[serde(skip)]
+    arena: SemArenaIdentity,
     nodes: Vec<(SemOp, SemTy)>,
     #[serde(skip)]
     intern: HashMap<SemOp, NodeId>,
+    #[serde(default)]
+    natural_witness_required: bool,
+    #[serde(default)]
+    natural_witness_missing: bool,
+    #[serde(skip)]
+    natural_witness_values: Vec<NaturalWitnessValue>,
+    #[serde(skip)]
+    natural_witness_events: Vec<NaturalWitnessEvent>,
+    #[serde(skip)]
+    primitive_witnesses: Vec<PrimitiveWitness>,
+}
+
+#[derive(Debug)]
+struct SemArenaIdentity(u64);
+impl Default for SemArenaIdentity {
+    #[crate::grows_stack]
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_update(std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed, |value| value.checked_add(1))
+            .expect("semantic graph identity space exhausted"))
+    }
+}
+impl Clone for SemGraph {
+    #[crate::grows_stack]
+    fn clone(&self) -> Self {
+        Self { arena: SemArenaIdentity::default(), nodes: self.nodes.clone(), intern: self.intern.clone(),
+            natural_witness_required: self.natural_witness_required,
+            natural_witness_missing: self.natural_witness_missing,
+            natural_witness_values: self.natural_witness_values.clone(),
+            natural_witness_events: self.natural_witness_events.clone(),
+            primitive_witnesses: self.primitive_witnesses.clone() }
+    }
 }
 
 impl SemGraph {
+    pub(crate) fn arena_identity(&self) -> u64 { self.arena.0 }
+    #[crate::grows_stack]
     pub fn new() -> Self {
         Self::default()
     }
 
+    #[crate::grows_stack]
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
+    #[crate::grows_stack]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
@@ -295,6 +410,7 @@ impl SemGraph {
         }
     }
 
+    #[crate::grows_stack]
     fn push(&mut self, op: SemOp, ty: SemTy) -> NodeId {
         if let Some(&id) = self.intern.get(&op) {
             return id;
@@ -305,6 +421,7 @@ impl SemGraph {
         id
     }
 
+    #[crate::grows_stack]
     pub fn bool_const(&mut self, b: bool) -> NodeId {
         self.push(SemOp::BoolConst(b), SemTy::Bool)
     }
@@ -324,6 +441,12 @@ impl SemGraph {
     /// Import all nodes from `other` into `self`, remapping `SemOp::Param { index, .. }`
     /// to `param_map[index]` so two independently lowered `SemProgram`s share parameters.
     pub fn import_graph(&mut self, other: &SemGraph, param_map: &[NodeId]) -> Vec<NodeId> {
+        if other.natural_witness_required {
+            self.natural_witness_required = true;
+            // An imported projection without its actual operation provenance
+            // cannot mint a mathematical countermodel.
+            self.natural_witness_missing = true;
+        }
         let mut map: Vec<NodeId> = Vec::with_capacity(other.nodes.len());
         for (op, ty) in &other.nodes {
             let new_id = match op {
@@ -335,6 +458,7 @@ impl SemGraph {
             };
             map.push(new_id);
         }
+        self.import_primitive_witnesses(other, &map);
         map
     }
 
@@ -360,6 +484,7 @@ impl SemGraph {
         self.push(SemOp::And(a, b), SemTy::Bool)
     }
 
+    #[crate::grows_stack]
     pub fn or(&mut self, a: NodeId, b: NodeId) -> NodeId {
         if a == b {
             return a;
@@ -458,6 +583,7 @@ impl SemGraph {
         self.push(SemOp::BvNeg(a), SemTy::Bv(w))
     }
 
+    #[crate::grows_stack]
     pub fn bv_extract(&mut self, x: NodeId, hi: u16, lo: u16) -> NodeId {
         let w = self.bv_width(x);
         debug_assert!(lo <= hi && hi < w);
@@ -492,6 +618,7 @@ impl SemGraph {
 
     /// Memoized O(N) cone-of-influence single-bit extraction pushing through
     /// bitwise and concat/extract/ite operations without DAG blowup.
+    #[crate::grows_stack]
     pub fn bv_extract_bit_sliced(
         &mut self,
         x: NodeId,
@@ -1063,6 +1190,7 @@ impl SemGraph {
 }
 
 impl SemOp {
+    #[crate::grows_stack]
     pub fn children(&self) -> Vec<NodeId> {
         match *self {
             SemOp::BoolConst(_) | SemOp::BvConst { .. } | SemOp::FpConst { .. } | SemOp::Param { .. } => vec![],
@@ -1131,7 +1259,7 @@ impl SemOp {
 
 /// Three-valued LLVM denotation inside `SemGraph`:
 /// every scalar/lane pairs its value expression with a `Bool` poison flag.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub enum SemVal {
     Scalar { val: NodeId, poison: NodeId },
     Vector { elem_ty: SemTy, lanes: Vec<(NodeId, NodeId)> },
@@ -1140,6 +1268,7 @@ pub enum SemVal {
 
 impl SemVal {
     /// Returns a `Bool` node that is true iff *any* scalar or lane is poison.
+    #[crate::grows_stack]
     pub fn any_poison(&self, g: &mut SemGraph) -> NodeId {
         match self {
             SemVal::Scalar { poison, .. } => *poison,
@@ -1244,6 +1373,7 @@ pub struct Obligation {
 }
 
 impl Obligation {
+    #[crate::grows_stack]
     pub fn new(
         name: impl Into<String>,
         semantics_id: impl Into<String>,
@@ -1292,6 +1422,7 @@ fn is_fp_arith_op(op: &SemOp) -> bool {
     ) || matches!(op, SemOp::FpUnary(u, _) if !matches!(u, FpUnaryOp::Abs))
 }
 
+#[crate::grows_stack]
 fn compute_goal_hash(
     semantics_id: &str,
     params: &[SemParam],
@@ -1301,6 +1432,7 @@ fn compute_goal_hash(
     // Canonical serialization over reachable subgraph from `goal`.
     let mut visited = HashMap::new();
     let mut order = Vec::new();
+    #[crate::grows_stack]
     fn dfs(
         id: NodeId,
         graph: &SemGraph,
@@ -1413,6 +1545,7 @@ fn remap_op_slice(op: &SemOp, map: &[NodeId]) -> SemOp {
     }
 }
 
+#[crate::grows_stack]
 fn remap_op(op: &SemOp, map: &HashMap<NodeId, u32>) -> SemOp {
     let r = |id: NodeId| NodeId(map[&id]);
     match op.clone() {
@@ -1548,11 +1681,20 @@ pub fn sign_extend_128(bits: u128, width: u16) -> i128 {
     let shift = 128 - width;
     ((bits << shift) as i128) >> shift
 }
+include!("natural_witness.rs");
+include!("primitive_witness.rs");
+
 
 /// Evaluate `target` in `graph` under concrete parameter assignments.
 /// Used to independently validate every counterexample returned by any prover.
 pub fn eval_node(graph: &SemGraph, target: NodeId, args: &[ConcreteVal]) -> ConcreteVal {
     let mut memo: Vec<Option<ConcreteVal>> = vec![None; graph.len()];
+    eval_node_cached(graph, target, args, &mut memo)
+}
+
+fn eval_node_cached(graph: &SemGraph, target: NodeId, args: &[ConcreteVal],
+    memo: &mut [Option<ConcreteVal>]) -> ConcreteVal {
+    #[crate::grows_stack]
     fn go(
         g: &SemGraph,
         id: NodeId,
@@ -1955,7 +2097,7 @@ pub fn eval_node(graph: &SemGraph, target: NodeId, args: &[ConcreteVal]) -> Conc
         memo[id.0 as usize] = Some(val);
         val
     }
-    go(graph, target, args, &mut memo)
+    go(graph, target, args, memo)
 }
 
 fn eval_fp_bin(

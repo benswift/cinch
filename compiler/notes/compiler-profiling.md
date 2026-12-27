@@ -1,5 +1,8 @@
 # Profiling the self-hosted compiler
 
+> Historical measurements and commands for the pre-merge compiler. See
+> [the merge notes](compiler-performance-merge.md) for current paths and probes.
+
 The [scaling measurements](compiler-scaling.md) compare normal Stage 3
 and baseline executables. To attribute costs to callers, use the same
 workload in two additional builds with preserved function names and frame

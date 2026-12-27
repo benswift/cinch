@@ -9,14 +9,14 @@ mod common;
 use common::source_frontend::check_sources;
 
 fn checks(body: &str) {
-    let src = format!("module Main where\n{body}\n  main :: Int\n  main = 0\n");
+    let src = common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "checks"), &[("_n_body", &(body).to_string())]);
     if let Err(e) = check_sources(&src, "<tactic-grind-test>") {
         panic!("expected acceptance: {e}");
     }
 }
 
 fn refuses(body: &str, needle: &str) {
-    let src = format!("module Main where\n{body}\n  main :: Int\n  main = 0\n");
+    let src = common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "refuses"), &[("_n_body", &(body).to_string())]);
     let err = match check_sources(&src, "<tactic-grind-test>") {
         Ok(_) => panic!("expected rejection containing {needle:?}"),
         Err(e) => e.to_string(),
@@ -26,293 +26,165 @@ fn refuses(body: &str, needle: &str) {
 
 /// Shared recursive pure helpers so symbolic calls `f a`, `g a`, `h a b` stay
 /// opaque during normalization and genuinely exercise congruence closure.
-const HELPERS: &str = r#"
-  f :: Nat -> Nat
-  f x = case x of
-    0 -> 1
-    n -> f (n - 1) + 2
-
-  g :: Nat -> Nat
-  g x = case x of
-    0 -> 3
-    n -> g (n - 1) + 1
-
-  h :: Nat -> Nat -> Nat
-  h x y = case x of
-    0 -> y
-    n -> h (n - 1) (y + 1)
-"#;
+fn helpers_src() -> &'static str { common::cinch_corpus::source("tactic_grind", "helpers") }
 
 #[test]
 fn congruence_closure_symmetry_transitivity_nested_and_multi_arg() {
-    checks(&format!(
-        r#"{HELPERS}
-  proof eq-chain :: (a :: Nat) -> (b :: Nat) -> (c :: Nat) -> (hab :: a == b) -> (hbc :: b == c) -> c == a
-  proof eq-chain a b c hab hbc = by grind
-
-  proof eq-prop-chain :: (a :: Nat) -> (b :: Nat) -> (c :: Nat) -> (h :: Eq a b && Eq b c) -> Eq c a
-  proof eq-prop-chain a b c h = by grind
-
-  proof unary-congr :: (a :: Nat) -> (b :: Nat) -> (hab :: a == b) -> f a == f b
-  proof unary-congr a b hab = by grind
-
-  proof nested-congr :: (a :: Nat) -> (b :: Nat) -> (hab :: a == b) -> f (g a) == f (g b)
-  proof nested-congr a b hab = by grind
-
-  proof nested-congr-chain :: (a :: Nat) -> (b :: Nat) -> (c :: Nat) -> (h :: a == b && g b == c) -> f (g a) == f c
-  proof nested-congr-chain a b c h = by grind
-
-  proof multi-arg-congr :: (a :: Nat) -> (b :: Nat) -> (c :: Nat) -> (d :: Nat) -> (hac :: a == c) -> (hbd :: b == d) -> h a b == h c d
-  proof multi-arg-congr a b c d hac hbd = by grind
-
-  proof const-arith-congr :: (a :: Nat) -> (b :: Nat) -> (ha :: a == 2) -> (hb :: b == 3) -> f (a + b) == f 5
-  proof const-arith-congr a b ha hb = by grind
-
-  proof zero-id-congr :: (a :: Nat) -> (b :: Nat) -> (hab :: a == b) -> f (a + 0) == f b
-  proof zero-id-congr a b hab = by grind
-
-  proof same-const-congr :: (a :: Nat) -> (b :: Nat) -> (ha :: a == 3) -> (hb :: b == 3) -> f a == f b
-  proof same-const-congr a b ha hb = Proof.search "grind"
-
-  proof str-len-congr :: (s1 :: String) -> (s2 :: String) -> (heq :: Eq s1 s2) -> string-length s1 == string-length s2
-  proof str-len-congr s1 s2 heq = by grind
-"#
-    ));
+    checks(&common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "congruence_closure_symmetry_transitivity_nested_and_multi_arg"), &[("_n_HELPERS", &(helpers_src()).to_string())]));
 }
 
 #[test]
 fn cc_and_linear_arithmetic_theory_combination() {
-    checks(&format!(
-        r#"{HELPERS}
-  -- CC -> Linear: rewrite through congruence before linear arithmetic.
-  proof cc-to-la-lt :: (a :: Nat) -> (b :: Nat) -> (n :: Nat) -> (h :: a == b && f b + 1 <= n) -> f a < n
-  proof cc-to-la-lt a b n h = by grind
-
-  proof cc-to-la-squeeze :: (a :: Nat) -> (b :: Nat) -> (h1 :: a == b) -> (h2 :: g (f a) <= 5) -> (h3 :: 5 <= g (f b) + 0) -> g (f a) == 5
-  proof cc-to-la-squeeze a b h1 h2 h3 = by grind
-
-  -- Linear -> CC: inequalities and affine equalities imply equality, triggering congruence.
-  proof la-to-cc-antisym :: (x :: Nat) -> (y :: Nat) -> (h1 :: x <= y) -> (h2 :: y <= x) -> f x == f y
-  proof la-to-cc-antisym x y h1 h2 = by grind
-
-  proof la-to-cc-shift :: (x :: Nat) -> (y :: Nat) -> (h :: x + 1 == y + 1) -> f x == f y
-  proof la-to-cc-shift x y h = by grind
-
-  proof la-to-cc-scaled :: (x :: Nat) -> (y :: Nat) -> (h :: 2 * x == 2 * y) -> f x == f y
-  proof la-to-cc-scaled x y h = by grind
-
-  proof la-to-cc-int-diff :: (x :: Int) -> (y :: Int) -> (h :: x - y == 0) -> x + 3 == y + 3
-  proof la-to-cc-int-diff x y h = by grind
-
-  -- Multi-round Nelson-Oppen: CC -> LA -> CC.
-  proof nelson-oppen-two-rounds :: (a :: Nat) -> (b :: Nat) -> (x :: Nat) -> (h1 :: a == b) -> (h2 :: f b <= x) -> (h3 :: x <= f a) -> g x == g (f a)
-  proof nelson-oppen-two-rounds a b x h1 h2 h3 = by grind
-
-  -- Deep 7-hop alternating LA <-> CC ping-pong chain (exceeds the old 4-round cap).
-  proof nelson-oppen-deep-ping-pong
-    :: (x0 :: Nat) -> (y0 :: Nat)
-    -> (x1 :: Nat) -> (y1 :: Nat)
-    -> (x2 :: Nat) -> (y2 :: Nat)
-    -> (x3 :: Nat) -> (y3 :: Nat)
-    -> (x4 :: Nat) -> (y4 :: Nat)
-    -> (x5 :: Nat) -> (y5 :: Nat)
-    -> (x6 :: Nat) -> (y6 :: Nat)
-    -> (h0 :: x0 <= y0 && y0 <= x0)
-    -> (h1 :: x1 <= f x0 && f y0 <= x1 && y1 <= f y0 && f x0 <= y1)
-    -> (h2 :: x2 <= f x1 && f y1 <= x2 && y2 <= f y1 && f x1 <= y2)
-    -> (h3 :: x3 <= f x2 && f y2 <= x3 && y3 <= f y2 && f x2 <= y3)
-    -> (h4 :: x4 <= f x3 && f y3 <= x4 && y4 <= f y3 && f x3 <= y4)
-    -> (h5 :: x5 <= f x4 && f y4 <= x5 && y5 <= f y4 && f x4 <= y5)
-    -> (h6 :: x6 <= f x5 && f y5 <= x6 && y6 <= f y5 && f x5 <= y6)
-    -> f x6 == f y6
-  proof nelson-oppen-deep-ping-pong x0 y0 x1 y1 x2 y2 x3 y3 x4 y4 x5 y5 x6 y6 h0 h1 h2 h3 h4 h5 h6 = by grind
-
-  -- Wide context with many unrelated linear variables plus a 3-variable general
-  -- linear equality at the end: difference-constraint SCCs alone cannot find it
-  -- and blind pairwise probing would exceed the old 48-probe cap, so MBTC
-  -- (Simplex model bucketing) must prune the unrelated variables and find it.
-  proof nelson-oppen-wide-mbtc
-    :: (u0 :: Nat) -> (u1 :: Nat) -> (u2 :: Nat) -> (u3 :: Nat)
-    -> (u4 :: Nat) -> (u5 :: Nat) -> (u6 :: Nat) -> (u7 :: Nat)
-    -> (u8 :: Nat) -> (u9 :: Nat) -> (u10 :: Nat) -> (u11 :: Nat)
-    -> (u12 :: Nat) -> (u13 :: Nat) -> (u14 :: Nat) -> (u15 :: Nat)
-    -> (a :: Nat) -> (b :: Nat) -> (c :: Nat)
-    -> (hu0 :: f u0 <= u0 + 100 && f u1 <= u1 + 101 && f u2 <= u2 + 102 && f u3 <= u3 + 103)
-    -> (hu1 :: f u4 <= u4 + 104 && f u5 <= u5 + 105 && f u6 <= u6 + 106 && f u7 <= u7 + 107)
-    -> (hu2 :: f u8 <= u8 + 108 && f u9 <= u9 + 109 && f u10 <= u10 + 110 && f u11 <= u11 + 111)
-    -> (hu3 :: f u12 <= u12 + 112 && f u13 <= u13 + 113 && f u14 <= u14 + 114 && f u15 <= u15 + 115)
-    -> (hsum :: a + b <= 2 * c)
-    -> (ha :: c <= a)
-    -> (hb :: c <= b)
-    -> f a == f b && g a == g c
-  proof nelson-oppen-wide-mbtc u0 u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 a b c hu0 hu1 hu2 hu3 hsum ha hb = by grind
-
-  -- Integer-tight equality from scaled inequality (fractional rational Simplex model).
-  proof mbtc-fractional-integer-tight :: (x :: Nat) -> (h :: 2 * x <= 1) -> f x == f 0
-  proof mbtc-fractional-integer-tight x h = by grind
-
-  -- Runtime Fin witness using CC + LA (independently re-checked by Core typing!).
-  safe-fin :: (a :: String) -> (b :: String) -> (i :: Nat) -> (heq :: Eq a b) -> Option (Fin (string-length a))
-  safe-fin a b i heq = if i + 1 <= string-length b then Some (Fin i (by grind)) else None
-"#
-    ));
+    checks(&common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "cc_and_linear_arithmetic_theory_combination"), &[("_n_HELPERS", &(helpers_src()).to_string())]));
 }
 
 #[test]
 fn distinctness_contradictions_and_ex_falso() {
-    checks(&format!(
-        r#"{HELPERS}
-  proof distinct-numerals :: (a :: Nat) -> (b :: Nat) -> (x :: Nat) -> (y :: Nat) -> (h1 :: a == 0) -> (h2 :: b == 1) -> (h3 :: a == b) -> x < y
-  proof distinct-numerals a b x y h1 h2 h3 = by grind
-
-  proof diseq-congr-contra :: (a :: Nat) -> (b :: Nat) -> (x :: Nat) -> (y :: Nat) -> (h1 :: a == b) -> (h2 :: f a /= f b) -> x < y
-  proof diseq-congr-contra a b x y h1 h2 = by grind
-
-  proof congr-contrapositive :: (a :: Nat) -> (b :: Nat) -> (h :: f a /= f b) -> a /= b
-  proof congr-contrapositive a b h = by grind
-
-  proof bool-distinct-direct :: (x :: Nat) -> (y :: Nat) -> (h :: Eq True False) -> x < y
-  proof bool-distinct-direct x y h = by grind
-
-  proof bool-distinct :: (b :: Bool) -> (x :: Nat) -> (y :: Nat) -> (h1 :: Eq b True) -> (h2 :: Eq b False) -> x < y
-  proof bool-distinct b x y h1 h2 = by grind
-
-  proof false-ex-falso :: forall (q :: Prop). (hf :: False) -> q
-  proof false-ex-falso hf = by grind
-
-  proof prop-contradict :: forall (p :: Prop) (q :: Prop). (hp :: p) -> (hnp :: Not p) -> q
-  proof prop-contradict hp hnp = by grind
-"#
-    ));
+    checks(&common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "distinctness_contradictions_and_ex_falso"), &[("_n_HELPERS", &(helpers_src()).to_string())]));
 }
 
 #[test]
 fn propositional_decomposition_and_bounded_case_splitting() {
-    checks(&format!(
-        r#"{HELPERS}
-  proof conj-hyp-and-goal :: (a :: Nat) -> (b :: Nat) -> (c :: Nat) -> (h :: (a == b && b == c) && c < 10) -> f a == f c && a < 10
-  proof conj-hyp-and-goal a b c h = by grind
-
-  proof disj-goal :: (a :: Nat) -> (b :: Nat) -> (h :: a == b) -> f a == f b || a == 999
-  proof disj-goal a b h = by grind
-
-  proof disj-hyp-split :: (a :: Nat) -> (b :: Nat) -> (c :: Nat) -> (h :: a == b || a == c) -> (h1 :: f b == 10) -> (h2 :: f c == 10) -> f a == 10
-  proof disj-hyp-split a b c h h1 h2 = by grind
-
-  proof demorgan-split :: (a :: Nat) -> (h1 :: f a == 0) -> (h2 :: Not (a == 1 && f a == 0)) -> a /= 1
-  proof demorgan-split a h1 h2 = by grind
-
-  proof diseq-lt-split :: (a :: Nat) -> (b :: Nat) -> (h1 :: a /= b) -> (h2 :: a <= b) -> a < b
-  proof diseq-lt-split a b h1 h2 = by grind
-
-  proof prop-disj-elim :: forall (p :: Prop) (q :: Prop). (h :: p || q) -> (hnp :: Not p) -> q
-  proof prop-disj-elim h hnp = by grind
-
-  proof disj-preserves-or-goal :: (a :: Nat) -> (h :: a == 0 || a == 1) -> f a == f 0 || f a == f 1
-  proof disj-preserves-or-goal a h = by grind
-"#
-    ));
+    checks(&common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "propositional_decomposition_and_bounded_case_splitting"), &[("_n_HELPERS", &(helpers_src()).to_string())]));
 }
 
 #[test]
 fn soundness_negative_cases_and_stale_mutable_evidence() {
     // 1. Non-congruent functions: a == b must NOT prove f a == g b.
     refuses(
-        &format!(
-            r#"{HELPERS}
-  proof bad-non-congr :: (a :: Nat) -> (b :: Nat) -> (h :: a == b) -> f a == g b
-  proof bad-non-congr a b h = by grind
-"#
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "soundness_negative_cases_and_stale_mutable_evidence"), &[("_n_HELPERS", &(helpers_src()).to_string())]),
         "could not prove",
     );
 
     // 2. Partial congruence: a == c alone must NOT prove h a b == h c d.
     refuses(
-        &format!(
-            r#"{HELPERS}
-  proof bad-partial-congr :: (a :: Nat) -> (b :: Nat) -> (c :: Nat) -> (d :: Nat) -> (hac :: a == c) -> h a b == h c d
-  proof bad-partial-congr a b c d hac = by grind
-"#
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "soundness_negative_cases_and_stale_mutable_evidence_2"), &[("_n_HELPERS", &(helpers_src()).to_string())]),
         "could not prove",
     );
 
     // 3. Case split where one branch fails must be rejected.
     refuses(
-        &format!(
-            r#"{HELPERS}
-  proof bad-split-one-branch :: (a :: Nat) -> (b :: Nat) -> (c :: Nat) -> (h :: a == b || a == c) -> (h1 :: f b == 10) -> f a == 10
-  proof bad-split-one-branch a b c h h1 = by grind
-"#
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "soundness_negative_cases_and_stale_mutable_evidence_3"), &[("_n_HELPERS", &(helpers_src()).to_string())]),
         "could not prove",
     );
 
     // 4. One-sided inequality must NOT imply equality for congruence.
     refuses(
-        &format!(
-            r#"{HELPERS}
-  proof bad-one-sided :: (a :: Nat) -> (b :: Nat) -> (h :: a <= b) -> f a == f b
-  proof bad-one-sided a b h = by grind
-"#
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "soundness_negative_cases_and_stale_mutable_evidence_4"), &[("_n_HELPERS", &(helpers_src()).to_string())]),
         "could not prove",
     );
 
     // 4b. Wide context with slack of 1 must NOT spuriously equate variables.
     refuses(
-        &format!(
-            r#"{HELPERS}
-  proof bad-wide-slack
-    :: (u0 :: Nat) -> (u1 :: Nat) -> (u2 :: Nat) -> (u3 :: Nat)
-    -> (a :: Nat) -> (b :: Nat) -> (c :: Nat)
-    -> (hu :: f u0 <= u0 + 10 && f u1 <= u1 + 11 && f u2 <= u2 + 12 && f u3 <= u3 + 13)
-    -> (hsum :: a + b <= 2 * c + 1)
-    -> (ha :: c <= a)
-    -> (hb :: c <= b)
-    -> f a == f b
-  proof bad-wide-slack u0 u1 u2 u3 a b c hu hsum ha hb = by grind
-"#
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "soundness_negative_cases_and_stale_mutable_evidence_5"), &[("_n_HELPERS", &(helpers_src()).to_string())]),
         "could not prove",
     );
 
     // 5. Stale mutable evidence: direct stale bound invalidated by refSet.
     refuses(
-        r#"
-  unsafe-direct :: forall region. Mut region Nat -> Option (Fin 5)
-  unsafe-direct m = case decide (copyOut m < 5) of
-    Yes bound -> let u = refSet m 9 in Some (Fin (copyOut m) (by grind))
-    No _ -> None
-"#,
+        common::cinch_corpus::source("tactic_grind", "soundness_negative_cases_and_stale_mutable_evidence_6"),
         "stale evidence",
     );
 
     // 6. Stale mutable evidence: stale equality used through transitivity + LA.
     refuses(
-        r#"
-  bump :: Nat -> Nat
-  bump x = x + 1
-
-  unsafe-congr :: forall region. Mut region Nat -> (a :: Nat) -> Option (Fin 5)
-  unsafe-congr m a = case decide (copyOut m == a) of
-    Yes eq -> case decide (bump a < 5) of
-      Yes lt -> let u = refSet m 9 in Some (Fin (bump (copyOut m)) (by grind))
-      No _ -> None
-    No _ -> None
-"#,
+        common::cinch_corpus::source("tactic_grind", "soundness_negative_cases_and_stale_mutable_evidence_7"),
         "stale evidence",
     );
 
     // 7. Stale mutable evidence: stale equality used in equality/arith combination.
     refuses(
-        r#"
-  unsafe-eq-arith :: forall region. Mut region Nat -> Option (Fin 5)
-  unsafe-eq-arith m = case decide (copyOut m == 3) of
-    Yes eq -> let u = refSet m 9 in Some (Fin (copyOut m) (by grind))
-    No _ -> None
-"#,
+        common::cinch_corpus::source("tactic_grind", "soundness_negative_cases_and_stale_mutable_evidence_8"),
+        "stale evidence",
+    );
+}
+
+#[test]
+fn algebraic_constructor_injectivity_noconfusion_and_acyclicity() {
+    checks(
+        common::cinch_corpus::source("tactic_grind", "algebraic_constructor_injectivity_noconfusion_and_acyclicity"),
+    );
+}
+
+#[test]
+fn constructor_soundness_negative_and_stale_cases() {
+    refuses(
+        common::cinch_corpus::source("tactic_grind", "constructor_soundness_negative_and_stale_cases"),
+        "could not prove",
+    );
+
+    refuses(
+        common::cinch_corpus::source("tactic_grind", "constructor_soundness_negative_and_stale_cases_2"),
+        "could not prove",
+    );
+
+    refuses(
+        common::cinch_corpus::source("tactic_grind", "constructor_soundness_negative_and_stale_cases_3"),
+        "stale evidence",
+    );
+}
+
+#[test]
+fn polynomial_ring_congruence_and_stale_evidence() {
+    checks(&common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "polynomial_ring_congruence_and_stale_evidence"), &[("_n_HELPERS", &(helpers_src()).to_string())]));
+
+    refuses(
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "polynomial_ring_congruence_and_stale_evidence_2"), &[("_n_HELPERS", &(helpers_src()).to_string())]),
+        "could not prove",
+    );
+
+    refuses(
+        common::cinch_corpus::source("tactic_grind", "polynomial_ring_congruence_and_stale_evidence_3"),
+        "stale evidence",
+    );
+}
+
+#[test]
+fn gcd_deglex_monotonicity_and_int_promoted_parity() {
+    checks(&common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "gcd_deglex_monotonicity_and_int_promoted_parity"), &[("_n_HELPERS", &(helpers_src()).to_string())]));
+
+    refuses(
+        common::cinch_corpus::source("tactic_grind", "gcd_deglex_monotonicity_and_int_promoted_parity_2"),
+        "could not prove",
+    );
+
+    refuses(
+        common::cinch_corpus::source("tactic_grind", "gcd_deglex_monotonicity_and_int_promoted_parity_3"),
+        "stale evidence",
+    );
+}
+
+#[test]
+fn groebner_spoly_cancellation_and_signed_nonlinear_parity() {
+    checks(&common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "groebner_spoly_cancellation_and_signed_nonlinear_parity"), &[("_n_HELPERS", &(helpers_src()).to_string())]));
+
+    refuses(
+        common::cinch_corpus::source("tactic_grind", "groebner_spoly_cancellation_and_signed_nonlinear_parity_2"),
+        "could not prove",
+    );
+
+    refuses(
+        common::cinch_corpus::source("tactic_grind", "groebner_spoly_cancellation_and_signed_nonlinear_parity_3"),
+        "stale evidence",
+    );
+}
+
+#[test]
+fn nonmonic_spoly_scaled_amgm_and_multibinding_stale_parity() {
+    checks(&common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "nonmonic_spoly_scaled_amgm_and_multibinding_stale_parity"), &[("_n_HELPERS", &(helpers_src()).to_string())]));
+
+    refuses(
+        common::cinch_corpus::source("tactic_grind", "nonmonic_spoly_scaled_amgm_and_multibinding_stale_parity_2"),
+        "stale evidence",
+    );
+}
+
+#[test]
+fn symbolic_promoted_unfolding_in_grind_parity() {
+    checks(&common::cinch_corpus::fill(&common::cinch_corpus::source("tactic_grind", "symbolic_promoted_unfolding_in_grind_parity"), &[("_n_HELPERS", &(helpers_src()).to_string())]));
+
+    refuses(
+        common::cinch_corpus::source("tactic_grind", "symbolic_promoted_unfolding_in_grind_parity_2"),
         "stale evidence",
     );
 }

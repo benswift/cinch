@@ -7,8 +7,8 @@ fn index_substitution_preserves_scope_and_binding_identity() {
         "indices",
         &[
             (
-                "Cinch.Index.cinch",
-                include_str!("../../compiler/Cinch.Index.cinch"),
+                "cinch/index.cinch",
+                include_str!("../../compiler/cinch/index.cinch"),
             ),
             (
                 "Main.cinch",
@@ -164,4 +164,49 @@ fn index_substitution_preserves_scope_and_binding_identity() {
         run(name, input, expected);
     }
     common::cleanup(&dir);
+}
+
+#[test]
+fn checked_structural_products_replay_and_refuse_forged_graphs() {
+    let dir = common::project(
+        "structural_products",
+        &[("Main.cinch", include_str!("../../compiler/programs/Run.StructuralAlpha.cinch"))],
+    );
+    let exe = common::build_executable(&dir, "Main.cinch", "structural-products")
+        .expect("build the actual Cinch structural checker and evaluator");
+    let output = std::process::Command::new(exe).current_dir(&dir).output().unwrap();
+    assert_eq!(
+        output.status.code(), Some(0),
+        "structural alpha/product replay case failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr),
+    );
+    common::cleanup(&dir);
+}
+
+#[test]
+fn checked_source_tuple_join_preserves_unbounded_reassembly() {
+    use common::source_frontend::check_sources;
+
+    let source = common::cinch_corpus::source("bootstrap_indices", "checked_source_tuple_join_preserves_unbounded_reassembly");
+    if let Err(error) = check_sources(source, "<tuple-reassembly>") {
+        panic!("actual unbounded tuple reassembly must check: {error}");
+    }
+    for (name, original, replacement) in [
+        ("join-order", "join chunks = case chunks of (xs, ys) -> append xs ys",
+            "join chunks = case chunks of (xs, ys) -> append ys xs"),
+        ("pair-order", "pair xs ys = (xs, ys)", "pair xs ys = (ys, xs)"),
+        ("projection", "tuple-left chunks = case chunks of (xs, ys) -> xs",
+            "tuple-left chunks = case chunks of (xs, ys) -> ys"),
+    ] {
+        let changed = source.replace(original, replacement);
+        let error = match check_sources(&changed, name) {
+            Ok(_) => panic!("changed actual {name} implementation was accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            error.contains("proof") || error.contains("mismatch")
+                || error.contains("could not") || error.contains("equality"),
+            "expected a failed equality proof for {name}, got {error}",
+        );
+    }
 }

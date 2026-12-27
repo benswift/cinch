@@ -23,20 +23,10 @@
 use crate::error::{Error, Result};
 use std::fmt;
 
-/// An owned, mutable byte buffer (or a read-only constant one behind
-/// the same word model).
-#[repr(C)]
-pub struct Bytes {
-    len: i64,
-    data: *mut u8,
-}
-
-/// Shares the byte payload layout so read-only operations work on a span.
-#[repr(C)]
-pub(crate) struct ByteView {
-    bytes: Bytes,
-    owner: i64,
-}
+// These are the actual shared ABI types, not layout replicas. Both runtime
+// access and compiler observations use block_kinds.rs's single definitions.
+pub use crate::block::BytesPayload as Bytes;
+pub(crate) use crate::block::BytesViewPayload as ByteView;
 
 impl ByteView {
     /// Construct a span into a stable buffer with a counted owner.
@@ -135,16 +125,27 @@ impl Bytes {
         self.data
     }
 
+    /// Construct a `Bytes` header pointing at an inline or external buffer.
+    ///
+    /// # Safety
+    ///
+    /// `data` must be valid for `len` bytes for the lifetime of the `Bytes`
+    /// block (or dangling when `len == 0`).
+    #[inline(always)]
+    pub(crate) const unsafe fn from_raw_parts(len: i64, data: *mut u8) -> Self {
+        Bytes { len, data }
+    }
+
     /// Free an owned region (a heap buffer's data, never a read-only
-    /// constant one). [`From<Vec<u8>>`] is the only constructor of an owned
-    /// region, so a non-empty one is exactly a boxed slice of `len` bytes.
+    /// constant one or an inline single-allocation `KIND_BYTES` buffer).
     ///
     /// # Safety
     ///
     /// `self` owns its region (its block kind is `KIND_BYTES`) and is not
     /// used again.
     pub(crate) unsafe fn release(&mut self) {
-        if self.len > 0 {
+        let inline_ptr = unsafe { (self as *mut Bytes as *mut u8).add(std::mem::size_of::<Bytes>()) };
+        if self.len > 0 && self.data != inline_ptr {
             let region = std::ptr::slice_from_raw_parts_mut(self.data, self.len as usize);
             drop(unsafe { Box::from_raw(region) });
         }

@@ -14,29 +14,46 @@ import csv
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
 import tempfile
 import time
 
-import bootstrap
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def bundle(files):
+    # Same framing and ordering as cinch_bootstrap::bootstrap::bundle.
+    return b"\n\n".join(b"-- source: " + name.encode() + b"\n" + files[name]
+                        for name in sorted(files)) + b"\n"
+
+
+def probe_sources(files):
+    # Only follow imports in the frozen source snapshot. The remaining
+    # standard library modules come from the stage's base interfaces.
+    sources = {"Main.cinch": Path(__file__).with_name("data").joinpath("parser-benchmark.cinch").read_bytes()}
+    pending = list(sources.values())
+    while pending:
+        for module in re.findall(rb"^import ([a-zA-Z0-9_/-]+)", pending.pop(), re.MULTILINE):
+            name = module.decode() + ".cinch"
+            if name in files and name not in sources:
+                sources[name] = files[name]
+                pending.append(files[name])
+    return sources
 
 
 def build_probe(stage, directory, files):
-    modules = {"Cinch." + name for name in
-               ("Parallel", "Ast", "Parse", "Document", "PackedBody", "Report")}
-    modules.update(bootstrap.COMPILER_PRELUDE)
-    sources = {name: data for name, data in files.items()
-               if name.startswith("Text.") or Path(name).stem in modules}
-    sources["Main.cinch"] = Path(__file__).with_name("data").joinpath("parser-benchmark.cinch").read_bytes()
-    source = directory / "probe.cinch"
+    sources = probe_sources(files)
+    source = directory / "Main.cinch"
     ir = directory / "probe.ll"
     exe = directory / "probe"
-    source.write_bytes(bootstrap.bundle(sources))
+    source.write_bytes(bundle(sources))
     objects = stage / "base-objects.json"
-    library = Path(json.loads(objects.read_text())["object"])
-    runtime = library.with_name("libcinchruntime.a")
+    manifest = json.loads(objects.read_text())
+    library = Path(manifest["object"])
+    runtime = Path(manifest["runtime_archive"])
     try:
         subprocess.run([stage / "cinch", "--emit-ir-only", "--interfaces", stage / "base.cpk",
                         "--objects", objects, source, ir], check=True)
@@ -53,10 +70,12 @@ def build_probe(stage, directory, files):
 
 def generated(count, size):
     prefix = "worker" if count == 1 else "f"
-    body = "".join(f"  {prefix}{i} :: Int -> Int\n  {prefix}{i} x = if x == 0 then x else x + 1\n"
+    body = "".join(f"  {prefix}{i}: Int -> Int\n  {prefix}{i} x = if x == 0 then x else x + 1\n"
                    for i in range(size))
-    names = ["Single"] if count == 1 else [f"Bench{i}" for i in range(count)]
-    return "".join(f"module {name} where\n{body}" for name in names).encode()
+    if count == 1:
+        return "".join(line[2:] for line in body.splitlines(keepends=True)).encode()
+    names = [f"Bench{i}" for i in range(count)]
+    return "".join(f"module {name}\n{body}" for name in names).encode()
 
 
 def child_cpu_seconds():
@@ -117,7 +136,7 @@ def positive(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage", type=Path, default=bootstrap.BUILD / "stage3")
+    parser.add_argument("--stage", type=Path, default=ROOT / "build/bootstrap/stage3")
     parser.add_argument("--workers", type=positive, nargs="+", default=[1, 2, 4])
     parser.add_argument("--samples", type=positive, default=3)
     parser.add_argument("--baseline", type=Path, help="previously built parser probe")
@@ -130,7 +149,11 @@ def main():
     if soft != resource.RLIM_INFINITY and soft < stack:
         limit = stack if hard == resource.RLIM_INFINITY else min(hard, stack)
         resource.setrlimit(resource.RLIMIT_STACK, (limit, hard))
-    files = bootstrap.collect_compiler_sources()
+    frozen = args.stage / "sources"
+    files = {path.relative_to(frozen).as_posix(): path.read_bytes()
+             for path in frozen.rglob("*.cinch")}
+    if "cinch/parse.cinch" not in files:
+        parser.error(f"missing compiler snapshot in {frozen}. Build the selected stage first")
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         probe = build_probe(args.stage, directory, files)
@@ -151,7 +174,7 @@ def main():
         else:
             measure(directory, args, probes, "balanced", generated(128, 120), writer)
             measure(directory, args, probes, "single", generated(1, 12000), writer)
-            measure(directory, args, probes, "compiler", bootstrap.bundle(files), writer)
+            measure(directory, args, probes, "compiler", bundle(files), writer)
 
 
 if __name__ == "__main__":

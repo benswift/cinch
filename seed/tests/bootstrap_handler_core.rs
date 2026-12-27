@@ -4,15 +4,15 @@ mod common;
 #[test]
 fn handlers_recheck_actual_slots_rows_and_one_shot_resumptions() {
     let dir = common::project("handler_core", &[
-        ("Cinch.Type.cinch", include_str!("../../compiler/Cinch.Type.cinch")),
-        ("Cinch.Core.cinch", include_str!("../../compiler/Cinch.Core.cinch")),
-        ("Cinch.Instance.cinch", include_str!("../../compiler/Cinch.Instance.cinch")),
-        ("Cinch.Global.cinch", include_str!("../../compiler/Cinch.Global.cinch")),
-        ("Cinch.Kinds.cinch", include_str!("../../compiler/Cinch.Kinds.cinch")),
-        ("Cinch.Typing.cinch", include_str!("../../compiler/Cinch.Typing.cinch")),
+        ("cinch/type.cinch", include_str!("../../compiler/cinch/type.cinch")),
+        ("cinch/core.cinch", include_str!("../../compiler/cinch/core.cinch")),
+        ("cinch/instance.cinch", include_str!("../../compiler/cinch/instance.cinch")),
+        ("cinch/global.cinch", include_str!("../../compiler/cinch/global.cinch")),
+        ("cinch/kinds.cinch", include_str!("../../compiler/cinch/kinds.cinch")),
+        ("cinch/typing.cinch", include_str!("../../compiler/cinch/typing.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.HandlerCore.cinch")),
     ]);
-    let exe = common::build(&dir, "Main.cinch", "handler-core")
+    let exe = common::build_executable(&dir, "Main.cinch", "handler-core")
         .expect("build independent handler Core checker");
     for size in [0, 1, 17, 129, 4096] {
         std::fs::write(dir.join("nonce.txt"), vec![b'x'; size]).unwrap();

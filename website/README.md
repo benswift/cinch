@@ -1,6 +1,6 @@
 # Cinch documentation site (`website/`)
 
-Astro + Starlight documentation site for Cinch, published at [cinch.systems](https://cinch.systems). `/documentation/` is the reader entry point: `learn/` is the 22-chapter language tutorial, `reference/` is the 29-chapter compiler user's guide, and `library/` is generated from checked `.cinchif` interfaces and published under `/packages/stdlib/` with Hoogle-style API search. Design notes and normative specifications (`design/`, `specifications/`, `examples/`) remain in the repository and are not published as website routes.
+Astro + Starlight documentation site for Cinch, published at [cinch.systems](https://cinch.systems). `/documentation/` is the reader entry point: `learn/` is the 22-chapter language tutorial, `reference/` is the 29-chapter compiler user's guide, and `library/` is generated from checked compiler interfaces and published under `/packages/stdlib/` with Hoogle-style API search. Design notes and normative specifications (`design/`, `specifications/`, `examples/`) remain in the repository and are not published as website routes.
 
 ## Commands
 
@@ -36,16 +36,20 @@ Before making visual changes, read [`AGENTS.md`](AGENTS.md), [`design/design-han
 
 - extracts the first `# Heading` as the Starlight page title and demotes remaining headings by one level;
 - lifts `Source:`, `Exported:`, and `Added:` headers into metadata chrome;
-- rewrites sibling `.md` links to site routes and `library/*.md` links to `/packages/stdlib/<Module>/`;
+- rewrites sibling `.md` links to site routes and `library/**/*.md` links to `/packages/stdlib/<module path>/`;
 - aliases `ebnf` code fences to plain text while leaving fenced code untouched;
 - includes Astro config, syntax themes, and the Cinch TextMate grammar in the render cache digest.
 
-Regenerate standard library reference pages after changing `seed/prelude/` exports:
+Regenerate standard library reference pages after changing `packages/stdlib/` exports:
 
 ```sh
-python3 scripts/generate-library-reference.py --compiler /absolute/path/to/cinch
-python3 scripts/generate-library-reference.py --check
+node scripts/generate-library-reference.mjs --compiler /absolute/path/to/seed/target/release/cinch
+node scripts/generate-library-reference.mjs --check
 ```
+
+Website tooling uses Node's standard library, not Python. `--compiler` is the Rust compiler. The generator checks one program that imports every module in `packages/stdlib/package.toml`, which takes a few minutes and about 4 GB of memory. `tooling/bootstrap.sh inspect-package` then unpacks the checked `.cpk`, so Cargo is required unless `CINCH_BOOTSTRAP_BIN` selects a prebuilt bootstrap helper. `scripts/library-docs.mjs` reads documentation comments and source lines. `--save-interfaces DIR` keeps the unpacked interfaces and `--interfaces DIR` reuses them; interfaces from other sources are rejected. `--validate-docs` reports misplaced documentation comments without a compiler.
+
+Pages are named by module path: `data/list` is `library/data/list.md` and `/packages/stdlib/data/list/`. `src/data/stdlib-redirects.json` lists the dotted names published earlier (`Data.List`); their pages and source views forward to the current module.
 
 ## Live Life demo
 
@@ -60,9 +64,21 @@ cd website && npm run verify:life
 
 Requires Clang 20+, `wasm-ld`, and Rust's `wasm32-wasip1` and `wasm32-unknown-unknown` targets (`CINCH_CLANG` and `CINCH_WASM_LD` can override tool paths).
 
+## Graphics & Sound Wasm Playground (`/playground/`)
+
+`/playground/` runs five compiled Cinch modules (`src/data/playground/*.cinch` → `public/playground/*.wasm`): four audiovisual WebGL2 + Web Audio sketches plus a playable 4-voice polyphonic subtractive synthesizer (`SubtractiveSynth.cinch`, PolyBLEP oscillators + 4-pole resonant ladder filter + ADSR + LFO + WebGL2 filter-response analyzer) built on `cinch/webgl` and `cinch/webaudio`.
+
+Rebuild and verify the checked-in `.wasm` sketches after changing any sketch or the `packages/webgl` / `packages/webaudio` libraries:
+
+```sh
+cd website
+npm run playground:build
+npm run verify:playground
+```
+
 ## Packages catalogue and nightly downloads
 
-- **`/packages/`:** statically generated at build time from `CINCH_CATALOGUE_REGISTRY` (default `http://127.0.0.1:8787`; pass `CINCH_CATALOGUE_OFFLINE=1` for an explicit offline build). Falls back to `src/data/catalogue-snapshot.json` when the registry is unreachable (refresh with `npm run catalogue:snapshot` after a live build; test end-to-end with `node scripts/verify-catalogue.mjs`). `.github/workflows/catalogue-refresh.yml` triggers the Vercel deploy hook daily.
+- **`/packages/`:** statically generated at build time from `CINCH_CATALOGUE_REGISTRY` (default `http://127.0.0.1:8787`; pass `CINCH_CATALOGUE_OFFLINE=1` for an explicit offline build). Falls back to `src/data/catalogue-snapshot.json` when the registry is unreachable (refresh with `npm run catalogue:snapshot` after a live build; test end-to-end with `node scripts/verify-catalogue.mjs`). `.github/workflows/website.yml` triggers the Vercel deploy hook daily.
 - **`/downloads/`:** reads complete GitHub nightly prereleases (Linux x86-64, Linux ARM64, macOS Apple Silicon Stage 3 standalone binaries with SHA-256 sidecars) at build time and refreshes from GitHub in the browser on page load.
 
 ## Deployment

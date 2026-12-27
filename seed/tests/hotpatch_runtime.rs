@@ -1,0 +1,255 @@
+//! End-to-end live hotpatching & migration integration tests.
+//!
+//! Exercises the working-tree `cinch hotpatch` CLI (`inspect`, `verify`,
+//! `bundle`, `rollback`) together with `Effect.Evolution` and the runtime's
+//! `dlopen`/`dlsym` live bundle loader, linear state migration callback,
+//! frame-guarded dispatch, and authorized rollback.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn cinch_bin() -> PathBuf {
+    common::stage3_cli::stage3_compiler()
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("seed has repo root parent")
+        .to_path_buf()
+}
+
+fn make_temp_dir(label: &str) -> PathBuf {
+    let mut dir = std::env::temp_dir();
+    dir.push(format!(
+        "cinch_hotpatch_test_{}_{}_{}",
+        label,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn run_cinch(args: &[&str], cwd: &Path) -> std::process::Output {
+    let mut cmd = Command::new(cinch_bin());
+    cmd.args(args).current_dir(cwd);
+    if std::env::var_os("CINCH_CLANG").is_none() && Path::new("/usr/bin/clang-20").exists() {
+        cmd.env("CINCH_CLANG", "clang-20");
+    }
+    let root = repo_root();
+    let base_cpk = root.join("build/bootstrap/stage3/base.cpk");
+    let base_objs = root.join("build/bootstrap/stage3/serve-base-objects.json");
+    if std::env::var_os("CINCH_INTERFACES").is_none() && base_cpk.is_file() {
+        cmd.env("CINCH_INTERFACES", &base_cpk);
+    }
+    if std::env::var_os("CINCH_OBJECTS").is_none() && base_objs.is_file() {
+        cmd.env("CINCH_OBJECTS", &base_objs);
+    }
+    if std::env::var_os("CINCH_BASE").is_none() {
+        cmd.env("CINCH_BASE", root.join("packages/stdlib"));
+    }
+    let rt_archive = root.join("seed/runtime/target/release/libcinchruntime.a");
+    if std::env::var_os("CINCH_RUNTIME_ARCHIVE").is_none() && rt_archive.is_file() {
+        cmd.env("CINCH_RUNTIME_ARCHIVE", &rt_archive);
+    }
+    cmd.output().expect("spawn cinch")
+}
+
+#[test]
+fn cli_hotpatch_inspect_verify_bundle_and_live_swap_with_migration_and_rollback() {
+    let dir = make_temp_dir("live_swap");
+
+    // Revision 1: StateV1 encoded as an I64 counter payload; step adds delta.
+    let v1_src = common::cinch_corpus::source("hotpatch_runtime", "cli_hotpatch_inspect_verify_bundle_and_live_swap_with_migration_and_rollback");
+
+    // Revision 2: StateV2 splits value into base + bonus (packed as base*1000 + bonus),
+    // proves checked linear migration + authorized rollback, and exports C entry points
+    // for the live runtime evolution engine.
+    let v2_src = common::cinch_corpus::source("hotpatch_runtime", "cli_hotpatch_inspect_verify_bundle_and_live_swap_with_migration_and_rollback_2");
+
+    let v1_dir = dir.join("rev1");
+    let v2_dir = dir.join("rev2");
+    fs::create_dir_all(&v1_dir).unwrap();
+    fs::create_dir_all(&v2_dir).unwrap();
+    let v1_path = v1_dir.join("counter.cinch");
+    let v2_path = v2_dir.join("counter.cinch");
+    fs::write(&v1_path, v1_src).unwrap();
+    fs::write(&v2_path, v2_src).unwrap();
+
+    // 1. `cinch hotpatch inspect --json`
+    let inspect_out = run_cinch(
+        &["hotpatch", "inspect", v2_path.to_str().unwrap(), "--json"],
+        &dir,
+    );
+    assert!(
+        inspect_out.status.success(),
+        "inspect failed: {}",
+        String::from_utf8_lossy(&inspect_out.stderr)
+    );
+    let inspect_json: serde_json::Value =
+        serde_json::from_slice(&inspect_out.stdout).expect("valid inspect json");
+    assert_eq!(inspect_json["module"], "counter");
+    assert_eq!(inspect_json["hotpatch_registered"], true);
+    assert_eq!(inspect_json["upgrades"][0]["old"], "StateV1");
+    assert_eq!(inspect_json["upgrades"][0]["new"], "StateV2");
+    assert_eq!(inspect_json["upgrades"][0]["rollback"], true);
+    assert_eq!(inspect_json["upgrades"][0]["strategy"], "drain");
+
+    // 2. `cinch hotpatch verify`
+    let verify_out = run_cinch(
+        &[
+            "hotpatch",
+            "verify",
+            v1_path.to_str().unwrap(),
+            v2_path.to_str().unwrap(),
+            "--json",
+        ],
+        &dir,
+    );
+    assert!(
+        verify_out.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&verify_out.stderr)
+    );
+
+    // 3. `cinch hotpatch bundle` for V1 -> creates real .so and atomic counter.hotpatch.json
+    let out_v1_dir = dir.join("bundles_v1");
+    let bundle_v1 = run_cinch(
+        &[
+            "hotpatch",
+            "bundle",
+            v1_path.to_str().unwrap(),
+            "--out-dir",
+            out_v1_dir.to_str().unwrap(),
+            "--state-repr",
+            "1",
+            "--strategy",
+            "drain",
+        ],
+        &dir,
+    );
+    assert!(
+        bundle_v1.status.success(),
+        "bundle v1 failed: {}\n{}",
+        String::from_utf8_lossy(&bundle_v1.stdout),
+        String::from_utf8_lossy(&bundle_v1.stderr)
+    );
+    let manifest_v1_path = out_v1_dir.join("counter.hotpatch.json");
+    assert!(manifest_v1_path.exists(), "manifest written for V1");
+
+    // 4. `cinch hotpatch bundle` for V2 -> updates manifest with migrate + rollback symbols
+    let out_v2_dir = dir.join("bundles_v2");
+    let bundle_v2 = run_cinch(
+        &[
+            "hotpatch",
+            "bundle",
+            v2_path.to_str().unwrap(),
+            "--out-dir",
+            out_v2_dir.to_str().unwrap(),
+            "--from",
+            v1_path.to_str().unwrap(),
+            "--from-repr",
+            "1",
+            "--state-repr",
+            "2",
+            "--strategy",
+            "drain",
+            "--migrate-symbol",
+            "counter_migrate",
+            "--rollback-symbol",
+            "counter_rollback",
+        ],
+        &dir,
+    );
+    assert!(
+        bundle_v2.status.success(),
+        "bundle v2 failed: {}\n{}",
+        String::from_utf8_lossy(&bundle_v2.stdout),
+        String::from_utf8_lossy(&bundle_v2.stderr)
+    );
+    let manifest_v2_path = out_v2_dir.join("counter.hotpatch.json");
+    assert!(manifest_v2_path.exists(), "manifest written for V2");
+
+    // Also verify `cinch hotpatch rollback` restores V1 when applied to the same out-dir
+    let hist_dir = dir.join("bundles_history");
+    let b1 = run_cinch(
+        &[
+            "hotpatch",
+            "bundle",
+            v1_path.to_str().unwrap(),
+            "--out-dir",
+            hist_dir.to_str().unwrap(),
+            "--state-repr",
+            "1",
+        ],
+        &dir,
+    );
+    assert!(b1.status.success(), "hist bundle v1 failed");
+    let b2 = run_cinch(
+        &[
+            "hotpatch",
+            "bundle",
+            v2_path.to_str().unwrap(),
+            "--out-dir",
+            hist_dir.to_str().unwrap(),
+            "--from-repr",
+            "1",
+            "--state-repr",
+            "2",
+            "--migrate-symbol",
+            "counter_migrate",
+            "--rollback-symbol",
+            "counter_rollback",
+        ],
+        &dir,
+    );
+    assert!(b2.status.success(), "hist bundle v2 failed");
+    let history_manifest = hist_dir.join("counter.hotpatch.json");
+    let rb_out = run_cinch(
+        &[
+            "hotpatch",
+            "rollback",
+            history_manifest.to_str().unwrap(),
+        ],
+        &dir,
+    );
+    assert!(
+        rb_out.status.success(),
+        "cli rollback failed: {}",
+        String::from_utf8_lossy(&rb_out.stderr)
+    );
+    let rb_manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&history_manifest).unwrap()).unwrap();
+    assert_eq!(rb_manifest["state_repr"], 1);
+
+    // 5. Build and run a Cinch host program using `Effect.Evolution` that:
+    //    - loads V1 via `evo-watch-poll`
+    //    - runs `counter_step(42, 10)` -> 52
+    //    - polls V2 manifest -> runs `counter_migrate(52)` -> 52005
+    //    - runs V2 `counter_step(52005, 10)` -> 52105
+    //    - calls `evo-rollback` -> runs `counter_rollback(52105)` -> 52 + 105 = 157
+    //    - runs V1 `counter_step(157, 10)` -> 167 -> returns 0 if exact match!
+    let host_src = common::cinch_corpus::fill(&common::cinch_corpus::source("hotpatch_runtime", "cli_hotpatch_inspect_verify_bundle_and_live_swap_with_migration_and_rollback_3"), &[("v1", &(manifest_v1_path.display()).to_string()), ("v2", &(manifest_v2_path.display()).to_string())]);
+    let host_path = dir.join("Host.cinch");
+    fs::write(&host_path, host_src).unwrap();
+
+    let mut run_cmd = Command::new(env!("CARGO_BIN_EXE_cinch"));
+    run_cmd.args(["run", host_path.to_str().unwrap()]).current_dir(&repo_root());
+    let run_out = run_cmd.output().expect("spawn cinch run");
+    assert!(
+        run_out.status.success(),
+        "live hotpatch host failed (status={:?}):\nstdout: {}\nstderr: {}",
+        run_out.status.code(),
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

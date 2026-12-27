@@ -1,0 +1,96 @@
+//! Irrefutable leading rows must not wait for later rows' column decisions.
+mod common;
+use common::source_frontend::{check_sources, run_source};
+use cinch::core::Core;
+
+fn zero_results(body: &Core) -> usize {
+    match body {
+        Core::Int(value) => usize::from(*value == 0),
+        Core::ConstBig { nat: false, digits } => usize::from(digits == "0"),
+        Core::Let(_, _, value, rest) => zero_results(value) + zero_results(rest),
+        Core::App(head, args) => zero_results(head) + args.iter().map(zero_results).sum::<usize>(),
+        Core::If(test, yes, no) => zero_results(test) + zero_results(&yes.body) + zero_results(&no.body),
+        Core::Case { scrut, alts } => zero_results(scrut) + alts.iter().map(|alt| zero_results(&alt.body)).sum::<usize>(),
+        Core::Join { body, rest, .. } => zero_results(body) + zero_results(rest),
+        Core::Jump { args, .. } => args.iter().map(zero_results).sum(),
+        Core::Var(_) | Core::Global(..) | Core::Ctor(..) | Core::Prim(_) | Core::Bool(_) | Core::Unit => 0,
+        other => panic!("unexpected Core in the Boolean matrix: {other:?}"),
+    }
+}
+
+fn boolean_matrix(arity: usize) -> String {
+    let names: Vec<_> = (0..arity).map(|i| format!("x{i}")).collect();
+    let row = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "boolean_matrix_row");
+    let mut rows = String::new();
+    for first in 0..arity {
+        let pats: Vec<_> = (0..arity).map(|i| if i == first { "True" } else { "_" }).collect();
+        rows.push_str(&common::cinch_corpus::fill(row, &[
+            ("patterns", &pats.join(", ")), ("result", &first.to_string()),
+        ]));
+    }
+    let template = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "boolean_matrix");
+    common::cinch_corpus::fill(template, &[
+        ("types", &"Bool -> ".repeat(arity + 1)), ("params", &names.join(" ")),
+        ("tuple", &names.join(", ")), ("rows", &rows), ("arity", &arity.to_string()),
+    ])
+}
+
+#[test]
+fn a_ready_guard_body_is_not_copied_into_later_column_combinations() {
+    for arity in 2..=5 {
+        let program = cinch::driver::check_sources(&boolean_matrix(arity), "Main.cinch")
+            .expect("the real source checker accepts a covered matrix");
+        let choose = program.fns.iter().find(|f| f.id.symbol() == "Main.choose")
+            .expect("the checked function is present");
+        // Inspect actual Core, including mathematical integer literals rather
+        // than mistaking them for the raw machine-word Int representation.
+        // A nonzero count also makes the size regression non-vacuous.
+        assert_eq!(zero_results(&choose.body), 1, "arity {arity}: first-row Core was duplicated");
+    }
+}
+
+#[test]
+fn first_row_guards_keep_priority_and_where_scope_before_fallthrough() {
+    let source = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "first_row_guards_keep_priority_and_where_scope_before_fallthrough");
+    assert_eq!(run_source(source).expect("compile and run real guarded equations"), 0);
+}
+
+#[test]
+fn guard_only_coverage_and_first_row_alias_escape_are_rejected() {
+    let uncovered = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "guard_only_coverage_and_first_row_alias_escape_are_rejected");
+    let error = check_sources(uncovered, "<guard-coverage>").expect_err("guards do not cover the residual matrix");
+    assert!(error.contains("non-exhaustive"), "{error}");
+    let escaping = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "guard_only_coverage_and_first_row_alias_escape_are_rejected_2");
+    let error = check_sources(escaping, "<guard-alias>").expect_err("a failed row does not export its pattern aliases");
+    assert!(error.contains("secret"), "{error}");
+}
+
+#[test]
+fn guard_refinement_is_available_only_on_its_success_path() {
+    let valid = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "guard_refinement_is_available_only_on_its_success_path");
+    check_sources(valid, "<guard-refinement>").expect("the true guard establishes its row's precondition");
+    let invalid = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "guard_refinement_leak");
+    let error = check_sources(invalid, "<guard-refinement-leak>").expect_err("failed guards do not establish positive preconditions");
+    assert!(error.contains("n > 0") && error.contains("evidence"), "{error}");
+}
+
+#[test]
+fn guard_fallthrough_preserves_linear_parameter_usage() {
+    let valid = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "guard_fallthrough_preserves_linear_parameter_usage");
+    check_sources(valid, "<guard-owned>").expect("exclusive guard paths may each return the linear parameter once");
+    let invalid = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "guard_fallthrough_preserves_linear_parameter_usage_2");
+    let error = check_sources(invalid, "<guard-owned-duplication>").expect_err("the successful guard path cannot use a linear parameter twice");
+    assert!(error.contains("multiplicity %1") && error.contains("1 to 2 time"), "{error}");
+}
+
+#[test]
+fn effectful_guards_keep_scrutinees_strict_once_and_run_only_after_a_match() {
+    let source = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "effectful_guards_keep_scrutinees_strict_once_and_run_only_after_a_match");
+    assert_eq!(run_source(source).expect("compile and run an actual mutable guard"), 0);
+}
+
+#[test]
+fn guarded_inner_case_survives_case_of_case_push() {
+    let source = common::cinch_corpus::source("pattern_matrix_guard_fallthrough", "guarded_inner_case_survives_case_of_case_push");
+    assert_eq!(run_source(source).expect("compile and run guarded case-of-case"), 0);
+}

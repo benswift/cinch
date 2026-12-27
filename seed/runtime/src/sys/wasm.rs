@@ -57,11 +57,38 @@ pub(super) fn close(_fd: i64) -> (i64, i64) {
     unsupported()
 }
 
-pub(super) fn open(_path: &[u8], _flags: i32) -> (i64, i64) {
+pub(super) const EWOULDBLOCK: i64 = 11;
+pub(super) const EINPROGRESS: i64 = 115;
+
+pub(super) fn tcp_socket(_ipv6: bool) -> (i64, i64) {
     unsupported()
 }
 
-pub(super) fn open_read(_name: &[u8]) -> (i64, i64) {
+pub(super) fn tcp_connect(_fd: i64, _addr: &[u8]) -> (i64, i64) {
+    unsupported()
+}
+
+pub(super) fn tcp_recv(_fd: i64, _buf: &mut [u8]) -> (i64, i64) {
+    unsupported()
+}
+
+pub(super) fn tcp_prepare_write(_fd: i64) -> (i64, i64) {
+    unsupported()
+}
+
+pub(super) fn tcp_send(_fd: i64, _buf: &[u8]) -> (i64, i64) {
+    unsupported()
+}
+
+pub(super) fn tcp_wait(_fd: i64, _write: bool, _timeout_ns: i64) -> (i64, i64) {
+    unsupported()
+}
+
+pub(super) fn tcp_error(_fd: i64) -> (i64, i64) {
+    unsupported()
+}
+
+pub(super) fn open(_path: &[u8], _flags: i32) -> (i64, i64) {
     unsupported()
 }
 
@@ -73,7 +100,9 @@ pub(super) fn getenv(_name: &[u8]) -> *const u8 {
 /// There is no process to leave. The generated `main` returns its status
 /// to the host, so no correct program reaches this; one that does has a
 /// runtime invariant broken, and a trap is the only honest answer.
-pub(super) fn exit(_code: i32) -> ! {
+/// Generated fault paths call the C symbol directly on freestanding wasm.
+#[no_mangle]
+pub(super) extern "C" fn exit(_code: i32) -> ! {
     core::arch::wasm32::unreachable()
 }
 
@@ -198,8 +227,16 @@ pub(super) fn dlopen(_path_nul: &[u8]) -> *mut c_void {
     std::ptr::null_mut()
 }
 
+pub(super) fn dlopen_local(_path_nul: &[u8]) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
 pub(super) fn dlsym(_handle: *mut c_void, _sym_nul: &[u8]) -> *mut c_void {
     std::ptr::null_mut()
+}
+
+pub(super) fn dlclose(_handle: *mut c_void) -> i32 {
+    0
 }
 
 /// WebAssembly host imports for the `cinch_webgpu` WebGPU bridge

@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::hint::black_box;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -24,9 +24,7 @@ use cinchruntime::abi::{
     cinch_scope_open, cinch_task_join_all_or_cancel, cinch_task_spawn,
 };
 use cinchruntime::arrays::{cinch_array_from_list, cinch_array_len};
-use cinchruntime::block::{
-    read_header, shape_field, static_header, KIND_CLOSURE,
-};
+use cinchruntime::block::{read_header, shape_field, static_header, KIND_CLOSURE};
 use cinchruntime::coop::{cinch_coop_par_both, cinch_coop_par_map_array, cinch_coop_par_tabulate};
 use cinchruntime::par::{cinch_par_both, cinch_par_map_array, cinch_par_set_workers, cinch_par_tabulate, stats};
 use cinchruntime::rc::{cinch_drop, cinch_dup, cinch_exit_check, cinch_reclaim_enable};
@@ -37,18 +35,23 @@ const SCENARIO: &str = "CINCH_PAR_SCENARIO";
 // Layouts and blocks
 // ---------------------------------------------------------------------------
 
-// Shape masks describe saved fields only. The closure prefix is raw.
-const CLO_LIST: u32 = shape_field(0, 0b1);
-const CLO_NODE: u32 = shape_field(0, 0b10); // packed depth and path, shared list
-const CLO_NONE: u32 = shape_field(0, 0);
-const NIL: u32 = shape_field(0, 0);
-const CONS: u32 = shape_field(1, 0b11);
-const LEAF: u32 = shape_field(0, 0b11);
-const BOXED: u32 = shape_field(1, 1);
-const OK: u32 = shape_field(1, 1);
+/// Closure shapes: `{ code; arity; filled; saved... }` (mask over saved words).
+const CLO_LIST: u64 = shape_field(0, 0b1) as u64; // saved: the shared list
+const CLO_NODE: u64 = shape_field(0, 0b10) as u64; // saved: depth and path (raw), the shared list
+const CLO_NONE: u64 = shape_field(0, 0) as u64; // nothing saved
+/// Constructors: tag + counted-field mask.
+const NIL: u64 = shape_field(0, 0) as u64;
+const CONS: u64 = shape_field(1, 0b11) as u64; // { TObj head; Obj tail }
+const LEAF: u64 = shape_field(0, 0b11) as u64; // { TObj value; Obj shared cell }
+const BOXED: u64 = shape_field(1, 0b1) as u64; // { TObj value }
+const OK: u64 = shape_field(1, 0b1) as u64; // the prelude `Ok` tag, { TObj payload }
 
+/// Enable reference counting, as a reclaiming program's global constructor does.
 fn setup() {
-    cinch_reclaim_enable();
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        cinch_reclaim_enable();
+    });
 }
 
 type Stub = unsafe extern "C" fn(i64, i64, *mut i64) -> i64;
@@ -65,7 +68,7 @@ fn field(block: i64, k: usize) -> i64 {
     unsafe { (block as usize as *const i64).add(k).read() }
 }
 
-fn ctor(desc: u32, fields: &[i64]) -> i64 {
+fn ctor(desc: u64, fields: &[i64]) -> i64 {
     let p = unsafe { cinch_alloc_ctor((fields.len() * 8) as i64, desc as i64) }.cast::<i64>();
     for (i, f) in fields.iter().enumerate() {
         unsafe { p.add(i).write(*f) };
@@ -74,7 +77,7 @@ fn ctor(desc: u32, fields: &[i64]) -> i64 {
 }
 
 /// A heap closure of `shape` owning `saved`.
-fn closure(shape: u32, code: Stub, saved: &[i64]) -> i64 {
+fn closure(shape: u64, code: Stub, saved: &[i64]) -> i64 {
     let size = ((3 + saved.len()) * 8) as i64;
     let p = unsafe { cinch_alloc_shaped(size, i64::from(KIND_CLOSURE), shape as i64) }.cast::<i64>();
     unsafe {
@@ -91,7 +94,7 @@ fn closure(shape: u32, code: Stub, saved: &[i64]) -> i64 {
 /// An immortal closure with nothing saved, like a global function's
 /// static `.clo` block: counting it is a no-op.
 fn static_closure(code: Stub) -> i64 {
-    let b = Box::new([static_header(KIND_CLOSURE, CLO_NONE) as i64, code as usize as i64, 1, 0]);
+    let b = Box::new([static_header(KIND_CLOSURE, CLO_NONE as u32) as i64, code as usize as i64, 1, 0]);
     Box::into_raw(b) as usize as i64 + 8
 }
 
@@ -326,6 +329,7 @@ fn note_started() {
 }
 
 #[inline(never)]
+#[allow(unconditional_recursion)]
 fn deep(n: u64) -> u64 {
     let frame = [n; 32];
     black_box(&frame);

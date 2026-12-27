@@ -71,18 +71,39 @@
 
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
+pub(crate) mod profile;
 #[cfg(target_os = "macos")]
 pub(crate) mod darwin;
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "illumos",
+    target_os = "solaris",
+    target_os = "aix"
+))]
+pub(crate) mod unix_libc;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows;
 #[cfg(target_os = "unknown")]
 pub(crate) mod wasm;
 
 #[cfg(not(any(
     target_os = "linux",
     target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "illumos",
+    target_os = "solaris",
+    target_os = "aix",
+    target_os = "windows",
     target_os = "unknown"
 )))]
 compile_error!(
-    "the syscall layer has backends for linux, darwin and freestanding wasm; \
+    "the syscall layer has backends for linux, darwin, BSDs, illumos, solaris, aix, windows, and wasm; \
      another target needs its own module here (design/base-as-a-package.md section 5)"
 );
 
@@ -90,6 +111,18 @@ compile_error!(
 use linux as back;
 #[cfg(target_os = "macos")]
 use darwin as back;
+#[cfg(any(
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "illumos",
+    target_os = "solaris",
+    target_os = "aix"
+))]
+use unix_libc as back;
+#[cfg(target_os = "windows")]
+use windows as back;
 #[cfg(target_os = "unknown")]
 use wasm as back;
 
@@ -142,8 +175,113 @@ pub(crate) fn getrandom(buf: &mut [u8]) -> (i64, i64) {
 }
 
 /// Close `fd`: 0, or `-1` and the error number.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn close(fd: i64) -> (i64, i64) {
     back::close(fd)
+}
+
+// ---------------------------------------------------------------------------
+// Nonblocking TCP. The caller fixes descriptor mode before publication.
+// ---------------------------------------------------------------------------
+
+pub(crate) const EWOULDBLOCK: i64 = back::EWOULDBLOCK;
+pub(crate) const EINPROGRESS: i64 = back::EINPROGRESS;
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub(crate) struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+/// One nonblocking, close-on-exec TCP socket, owned by the caller.
+pub(crate) fn tcp_socket(ipv6: bool) -> (i64, i64) {
+    back::tcp_socket(ipv6)
+}
+
+/// Start one connection to numeric IP octets, without name resolution.
+pub(crate) fn tcp_connect(fd: i64, ip: &[u8], port: u16) -> (i64, i64) {
+    let len = match ip.len() {
+        4 => 16,
+        16 => 28,
+        _ => return (-1, EINVAL),
+    };
+    let mut addr = [0u8; 28];
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "aix"
+    ))]
+    {
+        addr[0] = len as u8;
+        let af6: u8 = if cfg!(target_os = "macos") {
+            30
+        } else if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
+            28
+        } else {
+            24
+        };
+        addr[1] = if ip.len() == 4 { 2 } else { af6 };
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "aix"
+    )))]
+    {
+        let af6: u16 = if cfg!(any(target_os = "illumos", target_os = "solaris")) {
+            26
+        } else if cfg!(target_os = "windows") {
+            23
+        } else {
+            10
+        };
+        addr[..2].copy_from_slice(&(if ip.len() == 4 { 2u16 } else { af6 }).to_ne_bytes());
+    }
+    addr[2..4].copy_from_slice(&port.to_be_bytes());
+    let offset = if ip.len() == 4 { 4 } else { 8 };
+    addr[offset..offset + ip.len()].copy_from_slice(ip);
+    back::tcp_connect(fd, &addr[..len])
+}
+
+/// One receive on a nonblocking descriptor; 0 means EOF/local shutdown.
+pub(crate) fn tcp_recv(fd: i64, buf: &mut [u8]) -> (i64, i64) {
+    back::tcp_recv(fd, buf)
+}
+
+/// Set the socket's signal discipline before bounded sends.
+pub(crate) fn tcp_prepare_write(fd: i64) -> (i64, i64) {
+    back::tcp_prepare_write(fd)
+}
+
+/// One send on a nonblocking descriptor, with SIGPIPE suppressed.
+pub(crate) fn tcp_send(fd: i64, buf: &[u8]) -> (i64, i64) {
+    back::tcp_send(fd, buf)
+}
+
+/// Kernel readiness wait: positive `timeout_ns` bounds the wait; -1 is
+/// the explicit unbounded legacy wait. HUP/ERR are readiness too: the
+/// following receive/send/SO_ERROR observes the cause.
+pub(crate) fn tcp_wait(fd: i64, write: bool, timeout_ns: i64) -> (i64, i64) {
+    back::tcp_wait(fd, write, timeout_ns)
+}
+
+/// Pending connection's SO_ERROR (0 means connected), or -1 and errno.
+pub(crate) fn tcp_error(fd: i64) -> (i64, i64) {
+    back::tcp_error(fd)
+}
+
+/// Bound kernel buffering for deterministic loopback backpressure tests.
+#[cfg(all(test, not(target_os = "unknown")))]
+pub(crate) fn tcp_buffer(fd: i64, send: bool, size: i32) -> (i64, i64) {
+    back::tcp_buffer(fd, send, size)
 }
 
 /// Open `path` with `flags` (the platform's own flag bits, which the
@@ -152,13 +290,6 @@ pub(crate) fn close(fd: i64) -> (i64, i64) {
 /// NUL of its own is `EINVAL`.
 pub(crate) fn open(path: &[u8], flags: i32) -> (i64, i64) {
     with_name(path, |name| back::open(name, flags)).unwrap_or_else(|e| (-1, e))
-}
-
-/// Open `path` read only, close on exec: a descriptor, or `-1` and the
-/// error number. The one open every file read starts with, so the flags
-/// stay on this side of the seam.
-pub(crate) fn open_read(path: &[u8]) -> (i64, i64) {
-    with_name(path, back::open_read).unwrap_or_else(|e| (-1, e))
 }
 
 /// The environment entry `name` names (bytes without a NUL), or `None`
@@ -427,8 +558,16 @@ pub(crate) fn dlopen(path: &[u8]) -> *mut std::ffi::c_void {
     with_name(path, back::dlopen).unwrap_or(std::ptr::null_mut())
 }
 
+pub(crate) fn dlopen_local(path: &[u8]) -> *mut std::ffi::c_void {
+    with_name(path, back::dlopen_local).unwrap_or(std::ptr::null_mut())
+}
+
 pub(crate) fn dlsym(handle: *mut std::ffi::c_void, sym: &[u8]) -> *mut std::ffi::c_void {
     with_name(sym, |s| back::dlsym(handle, s)).unwrap_or(std::ptr::null_mut())
+}
+
+pub(crate) fn dlclose(handle: *mut std::ffi::c_void) -> i32 {
+    back::dlclose(handle)
 }
 
 /// Query a boolean Darwin `sysctlbyname` flag by NUL-terminated name.
@@ -441,6 +580,43 @@ pub(crate) fn sysctl_flag_nul(name_nul: &[u8]) -> bool {
 #[cfg(target_os = "linux")]
 pub(crate) fn getauxval(kind: usize) -> usize {
     back::getauxval(kind)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn inotify_init_nonblock() -> (i64, i64) {
+    back::inotify_init_nonblock()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn inotify_add_watch(fd: i64, path: &[u8], mask: u32) -> (i64, i64) {
+    match with_name(path, |p| back::inotify_add_watch(fd, p, mask)) {
+        Ok(res) => res,
+        Err(e) => (-1, e),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn inotify_rm_watch(fd: i64, wd: i32) -> (i64, i64) {
+    back::inotify_rm_watch(fd, wd)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn ppoll_fds(fds: &mut [PollFd], timeout_ms: Option<u64>) -> (i64, i64) {
+    back::ppoll_fds(fds, timeout_ms)
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly",
+    target_os = "illumos",
+    target_os = "solaris",
+    target_os = "aix"
+))]
+pub(crate) fn pipe_nonblock() -> Result<(i64, i64), i64> {
+    back::pipe_nonblock()
 }
 
 // ---------------------------------------------------------------------------

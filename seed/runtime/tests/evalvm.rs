@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use cinchruntime::abi::{cinch_int_to_i64, cinch_nat_to_i64};
-use cinchruntime::block::{inline_description, interned_descriptor, shape_field, static_header, KIND_CTOR};
+use cinchruntime::block::{inline_description, shape_field, static_header, KIND_CTOR};
 use cinchruntime::eval::{run, KIND_CODE, MAX_NESTING};
 use cinchruntime::Error;
 
@@ -170,7 +170,8 @@ unsafe extern "C" fn stub_env_add(self_word: i64, argc: i64, argv: *mut i64) -> 
 fn lam_builds_a_closure_record_over_its_saved_words() {
     // (lam with env [10, 20]) applied to [1, 2]: the stub reads the
     // saved words from the record and folds in the arguments.
-    let prog = [APP, LAM, stub_env_add as usize as i64, 0, 2, 2, INT, 10, INT, 20, 2, INT, 1, INT, 2];
+    let shape = inline_description(shape_field(0, 0)) as i64;
+    let prog = [APP, LAM, stub_env_add as *const () as usize as i64, shape, 2, 2, INT, 10, INT, 20, 2, INT, 1, INT, 2];
     assert_eq!(run(quote_block(&prog, &[])), Ok(12012));
 }
 
@@ -236,19 +237,20 @@ fn case_with_defaults_only_never_reads_an_immediate_scrutinee() {
 
 #[test]
 fn ctor_allocates_a_block_case_can_consume() {
-    // constructor with tag 2 and raw fields [5, 6], then case on it
-    // reading the field words back.
+    // ctor of tag 2, raw fields [5, 6], then case on it reading the field words back.
     let id = inline_description(shape_field(2, 0)) as i64;
     let prog = [
         LET, 1, CTOR, id, 2, INT, 5, INT, 6,
         CASE, LOCAL, 1, 1, 2, 2, 10, 11, LOCAL, 11, 0,
     ];
     assert_eq!(run(quote_block(&prog, &[])), Ok(6));
-    // A tag outside the inline field is read from the static descriptor.
-    let esc = interned_descriptor(270, 1, 0) as i64;
+    // An escaped descriptor keeps its tag (70, beyond a group) in its static
+    // descriptor `[tag, words, mask]`, and `case` reads it from there.
+    static ESC_DESC: [u64; 3] = [70, 1, 0];
+    let esc = ESC_DESC.as_ptr() as usize as i64;
     let prog = [
         LET, 1, CTOR, esc, 1, INT, 9,
-        CASE, LOCAL, 1, 2, 6, 0, INT, 1, 270, 1, 10, LOCAL, 10, 0,
+        CASE, LOCAL, 1, 2, 6, 0, INT, 1, 70, 1, 10, LOCAL, 10, 0,
     ];
     assert_eq!(run(quote_block(&prog, &[])), Ok(9));
 }

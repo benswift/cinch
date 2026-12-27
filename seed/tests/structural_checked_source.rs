@@ -1,0 +1,137 @@
+//! Real source admission and certificate tampering, not a handcrafted Core graph.
+mod common;
+use cinch::core::{GlobalId, TargetProfile};
+use cinch::source_carriers::CheckedSourceProgram;
+use cinch::structural::{check_checked_structural, derive_checked_structural};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+fn checked(source: &str) -> CheckedSourceProgram {
+    let prelude = cinch::driver::parse_prelude(&[]).unwrap();
+    let parsed = cinch::driver::parse_source(source, "Main.cinch", &prelude.base,
+        &prelude.exported_fixities).unwrap();
+    cinch::check::check_program_multi_full_with_source(&prelude.modules, &parsed.modules,
+        &HashMap::new(), &cinch::check::StagingCx::default(), &[], &TargetProfile::native())
+        .unwrap().0
+}
+fn source_src() -> &'static str { common::cinch_corpus::source("structural_checked_source", "source") }
+fn has_tag(document: &Value, tag: &str) -> bool {
+    match document {
+        Value::Array(values) => values.first().and_then(Value::as_str) == Some(tag)
+            || values.iter().any(|value| has_tag(value, tag)),
+        _ => false,
+    }
+}
+fn change_first(document: &mut Value, tag: &str, change: &mut impl FnMut(&mut Vec<Value>)) -> bool {
+    if let Value::Array(values) = document {
+        if values.first().and_then(Value::as_str) == Some(tag) { change(values); return true; }
+        return values.iter_mut().any(|value| change_first(value, tag, change));
+    }
+    false
+}
+
+#[test]
+fn actual_tuples_join_and_reassembly_retain_checked_source_authority() {
+    let program = checked(source_src());
+    let context = program.context();
+    for name in ["pair", "project", "join", "reassemble", "rebuild", "triple", "bytes-reassembly"] {
+        let identity = GlobalId::new(format!("Main.{name}"));
+        let certificate = derive_checked_structural(&context, &identity)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(std::ptr::eq(certificate.context().program(), program.program()));
+        assert!(std::ptr::eq(certificate.definition(), context.definition(&identity).unwrap()));
+        assert!(std::ptr::eq(certificate.scheme(), context.scheme(&identity).unwrap()));
+        check_checked_structural(&context, &identity, certificate.document()).unwrap();
+        let transported: Value = serde_json::from_str(&certificate.document().to_string()).unwrap();
+        check_checked_structural(&context, &identity, &transported).unwrap();
+        if matches!(name, "pair" | "triple" | "rebuild") { assert!(has_tag(certificate.document(), "tuple")); }
+        // Source tuple projection is a real tuple case selection in native
+        // checked Core, not a manufactured Core::Proj replacement body.
+        if matches!(name, "project" | "reassemble" | "rebuild") { assert!(has_tag(certificate.document(), "case")); }
+        if matches!(name, "join" | "reassemble" | "rebuild" | "bytes-reassembly") {
+            assert!(has_tag(certificate.document(), "case-list"));
+            assert!(certificate.recursive_calls() > 0, "{name} must carry an inductive descent argument");
+        }
+        if name == "rebuild" { assert!(has_tag(certificate.document(), "let")); }
+        if name == "reassemble" {
+            assert_eq!(certificate.document()[6].as_array().unwrap().len(), 1);
+            assert_eq!(certificate.document()[6][0][1], "Main.join");
+        }
+    }
+}
+
+#[test]
+fn malformed_and_tampered_tuple_and_inductive_documents_are_rejected() {
+    let program = checked(source_src());
+    let context = program.context();
+    let identity = GlobalId::new("Main.rebuild");
+    let certificate = derive_checked_structural(&context, &identity).unwrap();
+    let document = certificate.document();
+    let mut mutants = vec![Value::Null, json!(["structural-function-v1"]), json!({"body": document})];
+    let mut identity_mutant = document.clone(); identity_mutant[1] = json!("Main.other"); mutants.push(identity_mutant);
+    let mut parameters = document.clone(); parameters[3] = json!([]); mutants.push(parameters);
+    let mut type_ids = document.clone(); type_ids[2] = json!([0, 0]); mutants.push(type_ids);
+    let mut arity = document.clone();
+    assert!(change_first(&mut arity, "tuple", &mut |fields| { fields.pop(); })); mutants.push(arity);
+    let mut carrier = document.clone(); carrier[4] = json!(["con", "Bytes", "Type"]); mutants.push(carrier);
+    let mut binder = document.clone();
+    assert!(change_first(&mut binder, "bind", &mut |fields| { fields[1] = json!(999999); })); mutants.push(binder);
+    let mut call = document.clone();
+    assert!(change_first(&mut call, "call", &mut |fields| { fields[1] = json!("Main.join"); })); mutants.push(call);
+    let mut pattern = document.clone();
+    assert!(change_first(&mut pattern, "case-list", &mut |fields| { fields[3] = fields[4].clone(); })); mutants.push(pattern);
+    let mut projection = document.clone();
+    assert!(change_first(&mut projection, "local", &mut |fields| { *fields = vec![json!("project"), json!(-1), json!(["local", 0])]; })); mutants.push(projection);
+    let mut dependency = derive_checked_structural(&context, &GlobalId::new("Main.reassemble")).unwrap().document().clone();
+    dependency[6] = json!([]);
+    assert!(check_checked_structural(&context, &GlobalId::new("Main.reassemble"), &dependency).is_err());
+    for (number, mutant) in mutants.iter().enumerate() {
+        assert!(check_checked_structural(&context, &identity, mutant).is_err(), "accepted mutant {number}");
+    }
+}
+
+#[test]
+fn changed_actual_body_dependency_carrier_and_tuple_arity_cannot_reuse_a_certificate() {
+    let original = checked(source_src());
+    let context = original.context();
+    let identity = GlobalId::new("Main.reassemble");
+    let document = derive_checked_structural(&context, &identity).unwrap().document().clone();
+    for source in [source_src().replace("-> join left right", "-> join right left"),
+        source_src().replace("[] -> right; first", "[] -> []; first")] {
+        let changed = checked(&source);
+        assert!(check_checked_structural(&changed.context(), &identity, &document).is_err());
+    }
+    let triple_id = GlobalId::new("Main.triple");
+    let triple = derive_checked_structural(&context, &triple_id).unwrap().document().clone();
+    for source in [source_src().replace("Nat -> Int -> Bytes -> (Nat, Int, Bytes)", "Int -> Int -> Bytes -> (Int, Int, Bytes)"),
+        source_src().replace("Nat -> Int -> Bytes -> (Nat, Int, Bytes)", "Nat -> Int -> Bytes -> (Nat, Int)")
+            .replace("(first, second, third)", "(first, second)")] {
+        let changed = checked(&source);
+        assert!(check_checked_structural(&changed.context(), &triple_id, &triple).is_err());
+    }
+}
+
+#[test]
+fn actual_non_descending_and_cross_component_recursive_calls_are_rejected() {
+    for body in ["loop parts", "loop (right, rest)"] {
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("structural_checked_source", "actual_non_descending_and_cross_component_recursive_calls_are_rejected"), &[("_n_body", &(body).to_string())]);
+        let program = checked(&source);
+        assert!(derive_checked_structural(&program.context(), &GlobalId::new("Main.loop")).is_err());
+    }
+}
+
+#[test]
+fn mathematical_numbers_in_actual_tuple_bodies_keep_all_digits() {
+    let digits = "12345678901234567890123456789012345678901234567890";
+    let source = common::cinch_corpus::fill(&common::cinch_corpus::source("structural_checked_source", "mathematical_numbers_in_actual_tuple_bodies_keep_all_digits"), &[("_n_digits", &(digits).to_string())]);
+    let program = checked(&source);
+    let context = program.context();
+    let identity = GlobalId::new("Main.huge");
+    let certificate = derive_checked_structural(&context, &identity).unwrap();
+    let mut document = certificate.document().clone();
+    assert!(change_first(&mut document, "number", &mut |fields| {
+        assert_eq!(fields[2].to_string(), digits);
+        fields[2] = json!(0);
+    }));
+    assert!(check_checked_structural(&context, &identity, &document).is_err());
+}

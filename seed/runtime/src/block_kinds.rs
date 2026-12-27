@@ -56,6 +56,31 @@
 //
 // The kind namespace is separate from constructor tags.
 
+/// Bytes the header adds before every actual payload.
+pub const HEADER_BYTES: usize = core::mem::size_of::<u64>();
+
+/// The actual byte-buffer payload, shared with the compiler's ABI model.
+/// Offsets below are derived from this definition, never a shadow layout.
+#[repr(C)]
+pub struct BytesPayload {
+    pub(crate) len: i64,
+    pub(crate) data: *mut u8,
+}
+
+/// A read-only view retains its real managed owner after the byte payload.
+#[repr(C)]
+pub(crate) struct BytesViewPayload {
+    pub(crate) bytes: BytesPayload,
+    pub(crate) owner: i64,
+}
+
+pub const BYTES_LEN_OFFSET: usize = core::mem::offset_of!(BytesPayload, len);
+pub const BYTES_DATA_OFFSET: usize = core::mem::offset_of!(BytesPayload, data);
+pub const BYTES_PAYLOAD_SIZE: usize = core::mem::size_of::<BytesPayload>();
+pub const BYTES_PAYLOAD_ALIGN: usize = core::mem::align_of::<BytesPayload>();
+pub const BYTES_VIEW_OWNER_OFFSET: usize = core::mem::offset_of!(BytesViewPayload, owner);
+pub const BYTES_VIEW_PAYLOAD_SIZE: usize = core::mem::size_of::<BytesViewPayload>();
+
 /// No kind: a zero header never belongs to a live block.
 pub const KIND_NONE: u8 = 0;
 /// A constructor block `{ fields... }` (the tag is in the header's layout
@@ -78,7 +103,7 @@ pub const KIND_INT: u8 = 7;
 pub const KIND_BYTES: u8 = 8;
 /// A read-only `Bytes` block whose data lives in the data section.
 pub const KIND_BYTES_STATIC: u8 = 9;
-/// An interned `Sym` cell.
+/// An interned `Symbol` cell.
 pub const KIND_SYM: u8 = 10;
 /// A quote code block `{ KIND_CODE; code; len; holes... }`.
 pub const KIND_CODE: u8 = 11;
@@ -111,8 +136,15 @@ pub const BYTES_VIEW_OWNER_WORD: u64 = 2;
 pub const KIND_ATOMIC: u8 = 21;
 /// Native reader-writer lock box: Rust-owned RwLock guarding a single Cinch word.
 pub const KIND_RWLOCK: u8 = 22;
+/// Native bounded channel box: strict FIFO FairMutex, ring buffer, and select-aware wait queues.
+pub const KIND_CHANNEL: u8 = 23;
+/// Native multi-channel select builder box holding armed channel operations and uncommitted payloads.
+pub const KIND_SELECT: u8 = 24;
+/// A finalized block `{ reclaimer; payload }` carrying an external resource
+/// whose reclaimer closure runs once when the last reference drops.
+pub const KIND_FINALIZED: u8 = 25;
 /// Last live kind; keep range validation in step with new runtime kinds.
-pub const KIND_LAST: u8 = KIND_RWLOCK;
+pub const KIND_LAST: u8 = KIND_FINALIZED;
 /// A freed block (debug poisoning): the largest value the field holds.
 pub const KIND_FREED: u8 = 31;
 
@@ -149,6 +181,12 @@ pub const RC_FRESH: i64 = 1;
 pub const RC_MAX: i64 = (1i64 << (RC_BITS - 1)) - 1;
 /// The most negative count (the atomic range's far end).
 pub const RC_MIN: i64 = -(1i64 << (RC_BITS - 1));
+/// Half-range atomic reference-count overflow threshold (`-2^33`).
+/// An atomic `dup` observing `old_rc <= RC_ATOMIC_OVERFLOW` terminates
+/// cleanly with `2^33` (~8.59 billion) decrements of headroom before `RC_MIN`
+/// (`-2^34`) could ever wrap into `RC_FRAME` (`+2^34 - 1`).
+pub const RC_ATOMIC_OVERFLOW: i64 = -(1i64 << (RC_BITS - 2));
+const _: () = assert!(RC_ATOMIC_OVERFLOW < 0 && RC_ATOMIC_OVERFLOW > RC_MIN);
 
 /// The largest heap cap a count of [`RC_BITS`] stays clear of its frame
 /// markers under: 64 GiB of live heap is 2^33 words, a reference is a
@@ -274,9 +312,12 @@ pub const fn shape_prefix_words(kind: u8) -> u64 {
 
 // Scan codes. Each payload word a release visits has a `SCAN_BITS` code:
 // `SCAN_RAW` is never touched, `SCAN_OBJ` is a counted pointer (or 0, or
-// an immortal block, both skipped), and `SCAN_TOBJ` is an immediate when
-// its low bit is 1 and a counted pointer otherwise. Code 3 is invalid. A
-// shaped block's counted fields read as `SCAN_TOBJ`: the release tests
+// an immortal block, both skipped), `SCAN_TOBJ` is an immediate when its
+// low bit is 1 and a counted pointer otherwise, and `SCAN_UNIQUE` is a
+// counted (`TObj`-compatible) value whose entire reachable subgraph is
+// `DeepUnique` (`%1`/`%aff` with zero `%many` heap descendants) so cross-task
+// transfer skips `cinch_mark_mt` while buffer teardown still drops unread items.
+// A shaped block's counted fields read as `SCAN_TOBJ`: the release tests
 // every counted word for an immediate, which is all the distinction ever
 // bought there. The fixed kinds' codes are `fixed_scan_code`'s; an array's
 // is its element format; a transactional cell's is its format word.
@@ -286,11 +327,12 @@ pub const SCAN_BITS: u32 = 2;
 pub const SCAN_RAW: u64 = 0;
 pub const SCAN_OBJ: u64 = 1;
 pub const SCAN_TOBJ: u64 = 2;
+pub const SCAN_UNIQUE: u64 = 3;
 /// The mask of one code.
 pub const SCAN_CODE_MASK: u64 = field_mask(SCAN_BITS);
 
 const _: () = assert!(SCAN_RAW == 0, "a zero map scans nothing");
-const _: () = assert!(SCAN_TOBJ <= SCAN_CODE_MASK && SCAN_OBJ <= SCAN_CODE_MASK);
+const _: () = assert!(SCAN_UNIQUE <= SCAN_CODE_MASK && SCAN_TOBJ <= SCAN_CODE_MASK && SCAN_OBJ <= SCAN_CODE_MASK);
 const _: () = assert!(64 % SCAN_BITS == 0);
 
 /// `code` placed at `slot` of a map word.
@@ -306,7 +348,7 @@ pub const fn scan_code_at(map: u64, slot: u64) -> u64 {
 /// Whether blocks of `kind` describe their fields in their header's layout
 /// field (a tag and a counted mask) rather than record their size.
 pub const fn kind_has_shape(kind: u8) -> bool {
-    kind == KIND_CTOR || kind == KIND_CLOSURE || kind == KIND_DICT
+    kind == KIND_CTOR || kind == KIND_CLOSURE || kind == KIND_DICT || kind == KIND_FINALIZED
 }
 
 /// A closure's fixed words before its saved arguments: code, arity and

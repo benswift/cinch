@@ -28,6 +28,7 @@ impl Checker {
         MethodDefault::from_value(DefaultJson::Arr(clauses)).ok()
     }
 
+    #[crate::grows_stack]
     fn portable_law_syntax(&self, source: &ast::Type, checked: &Ty, binders: &[&str]) -> Option<DefaultJson> {
         match (source, checked) {
             (ast::Type::Forall(parameters, body, _), _) => {
@@ -39,19 +40,41 @@ impl Checker {
                         None => DefaultJson::Null,
                     };
                     Some(DefaultJson::Arr(vec![
-                        parameter.name.text.as_str().into(), DefaultJson::Bool(parameter.implicit), kind,
+                        parameter.name.text.as_str().into(), DefaultJson::Bool(parameter.is_inferred()), kind,
                     ]))
                 }).collect::<Option<Vec<_>>>()?;
                 Some(default_node("LawForall", [DefaultJson::Arr(parameters), self.portable_law_syntax(body, checked, &scope)?]))
             }
-            (ast::Type::DepFun(name, carrier, None, None, body, _), Ty::Pi { var, cod, .. }) if var == &name.text => {
+            (ast::Type::Constraint(requirements, body, _), _) => {
+                let mut scope = binders.to_vec();
+                let bounds = requirements.iter().map(|requirement| {
+                    let ast::Oblig::Class(constraint) = requirement else { return None };
+                    let class = self.lookup_sig(&constraint.class).ok()?;
+                    let mut target = default_node("TName", [
+                        interface_global(&self.signature_key(&class.module, &class.name)).into(),
+                    ]);
+                    for argument in &constraint.args {
+                        target = default_node("TApp", [
+                            target,
+                            default_node("TArg", [self.default_type(argument)?, default_node("TArgsEnd", [])]),
+                        ]);
+                    }
+                    let cname = constraint.name.as_ref().map(|n| n.text.as_str()).unwrap_or("");
+                    if !cname.is_empty() { scope.push(cname); }
+                    Some(DefaultJson::Arr(vec![cname.into(), target]))
+                }).collect::<Option<Vec<_>>>()?;
+                Some(default_node("LawUsing", [
+                    DefaultJson::Arr(bounds), self.portable_law_syntax(body, checked, &scope)?,
+                ]))
+            }
+            (ast::Type::DepFun(name, carrier, None, body, _), Ty::Pi { var, cod, .. }) if var == &name.text && !matches!(body.as_ref(), ast::Type::Comp(..)) => {
                 let mut scope = binders.to_vec();
                 scope.push(var);
                 Some(default_node("LawArrow", [
                     var.as_str().into(), self.default_type(carrier)?, self.portable_law_syntax(body, cod, &scope)?,
                 ]))
             }
-            (ast::Type::Fun { arg, mult: None, eff: None, res, .. }, Ty::Fun(_, _, _, cod)) => {
+            (ast::Type::Fun { arg, mult: None, res, .. }, Ty::Fun(_, _, _, cod)) if !matches!(res.as_ref(), ast::Type::Comp(..)) => {
                 Some(default_node("LawArrow", [
                     DefaultJson::Null, self.default_type(arg)?, self.portable_law_syntax(res, cod, binders)?,
                 ]))
@@ -66,6 +89,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn portable_law_operand(&self, operand: &ITerm, binders: &[&str]) -> Option<DefaultJson> {
         match operand {
             ITerm::Var(name) if binders.contains(&name.as_str()) =>
@@ -95,7 +119,7 @@ impl Checker {
 
     fn portable_law_global(&self, identity: &str) -> Option<DefaultJson> {
         let (owner, name) = identity.rsplit_once('.')?;
-        let value = self.qualified.get(&(owner.to_string(), name.to_string()))?.clone();
+        let value = self.qualified.get(&(owner.to_string(), name.to_string()))?;
         let constructor = matches!(value.kind, ValueKind::Ctor { .. } | ValueKind::BoolLit(_));
         let name = self.default_value(value)?;
         if constructor {
@@ -105,10 +129,10 @@ impl Checker {
         }
     }
 
-    fn default_value(&self, value: ValueInfo) -> Option<String> {
+    fn default_value(&self, value: &ValueInfo) -> Option<String> {
         match value.kind {
             ValueKind::BoolLit(truth) => Some(if truth { "True" } else { "False" }.into()),
-            ValueKind::Method { idx } => {
+            ValueKind::Method { idx } if value.module != "<builtin>" => {
                 let (_, class) = value.scheme.ctx.first()?;
                 let signature = self.qualified_sigs.values().find(|signature| {
                     signature.module == value.module
@@ -124,6 +148,7 @@ impl Checker {
                 )))
             }
             ValueKind::TopFn
+            | ValueKind::StageFn
             | ValueKind::Ctor { .. }
             | ValueKind::Foreign { .. }
             | ValueKind::Prim(_)
@@ -136,6 +161,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn default_pattern<'a>(
         &self,
         pattern: &'a ast::Pat,
@@ -159,7 +185,7 @@ impl Checker {
                     "PArg",
                     [h, default_node("PArg", [t, default_node("PArgsEnd", [])])],
                 );
-                Some(default_node("PCon", ["Data.Core.Cons".into(), spine]))
+                Some(default_node("PCon", ["data/core.Cons".into(), spine]))
             }
             ast::Pat::As(name, inner, _)
                 if name.local_binding().is_none() && !name.text.contains('.') =>
@@ -171,7 +197,7 @@ impl Checker {
                 ))
             }
             ast::Pat::Con(path, fields, span) => {
-                let name = self.default_value(self.resolve_con(path, *span).ok()?)?;
+                let name = self.default_value(&self.resolve_con(path, *span).ok()?)?;
                 let mut tail = default_node("PArgsEnd", []);
                 for field in fields.iter().rev() {
                     tail = default_node("PArg", [self.default_pattern(field, locals)?, tail]);
@@ -182,6 +208,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn default_term(&self, term: &ast::Term, locals: &[&str]) -> Option<DefaultJson> {
         match term {
             ast::Term::Var(path) => {
@@ -196,12 +223,12 @@ impl Checker {
                 let name = if unqualified_local {
                     path.name.text.clone()
                 } else {
-                    self.default_value(self.resolve_var(path, path.span()).ok()?)?
+                    self.default_value(&self.resolve_var(path, path.span()).ok()?)?
                 };
                 Some(default_node("EVar", [name.into()]))
             }
             ast::Term::Con(path) => {
-                let name = self.default_value(self.resolve_con(path, path.span()).ok()?)?;
+                let name = self.default_value(&self.resolve_con(path, path.span()).ok()?)?;
                 Some(default_node(
                     "ECon",
                     [name.into(), default_node("EArgsEnd", [])],
@@ -238,19 +265,22 @@ impl Checker {
                 Some(result)
             }
             ast::Term::Case(subject, alternatives, _) => {
-                let mut tail = default_node("EAltsEnd", []);
-                for alternative in alternatives.iter().rev() {
+                let mut rows = Vec::with_capacity(alternatives.len());
+                for alternative in alternatives {
+                    let ast::Alt::Arm(alternative) = alternative else {
+                        return None;
+                    };
                     if !alternative.attrs.is_empty() || alternative.guard.is_some() {
                         return None;
                     }
                     let mut scope = locals.to_vec();
                     let pattern = self.default_pattern(&alternative.pat, &mut scope)?;
                     let body = self.default_term(&alternative.body, &scope)?;
-                    tail = default_node("EAlt", [pattern, body, tail]);
+                    rows.push(default_node("EAlt", [pattern, body]));
                 }
                 Some(default_node(
                     "ECase",
-                    [self.default_term(subject, locals)?, tail],
+                    [self.default_term(subject, locals)?, DefaultJson::Arr(rows)],
                 ))
             }
             ast::Term::If {
@@ -275,6 +305,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn default_type(&self, annotation: &ast::Type) -> Option<DefaultJson> {
         match annotation {
             ast::Type::Var(name, _) => Some(default_node("TName", [(&name.text).into()])),
@@ -302,9 +333,8 @@ impl Checker {
                 arg,
                 res,
                 mult: None,
-                eff: None,
                 ..
-            } => Some(default_node(
+            } if !matches!(res.as_ref(), ast::Type::Comp(..)) => Some(default_node(
                 "TFun",
                 [self.default_type(arg)?, self.default_type(res)?],
             )),

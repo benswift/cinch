@@ -1,0 +1,446 @@
+-- | Flat Structure-of-Arrays (SoA) `PhysSlab` data contracts for the Stage 4
+-- native AArch64 / x86_64 / Mach-O / ELF64 backend (`design/compiler-soa-architecture.md` §3.4.4).
+--
+-- Layer: L4b data contract (zero engine or pipeline dependencies).
+--
+-- Two-phase column mutability (`ColBuilder %1` -> `FrozenCol`):
+--   * `IrSlabBuilder` owns 7 linear `ColBuilder` columns (`blocks`, `op`, `rep`,
+--     `dst`, `src-a`, `src-b`, `live-after`) for zero-copy, single-owner append.
+--   * `freeze-ir-slab : IrSlabBuilder %1 -> IrSlab` seals all 7 columns in O(1)
+--     into immutable `Share`-safe `FrozenCol` views with zero copying.
+--   * Explicit basic-block directory (`BlockId`, 16-byte `BlockRow`), calling
+--     convention tags (`FastCC`, `LentCC`, `CAbiCC`, `ClosureCC`), and Perceus
+--     reference-counting / in-place cell-reuse opcodes.
+
+import cinch/soa/storable (
+  ArenaIndex, ColBuilder, FrozenCol, PackedCol, Proxy, Storable, cbuild-length-keep, cbuild-push,
+  cbuild-with-capacity, fcol-empty, fcol-from-packed, fcol-get, fcol-get-or, fcol-length,
+  fcol-to-packed, freeze-col, idx-to-u64, pcol-get-or, pcol-length, pcol-push, pcol-raw-bytes,
+  pcol-set, pcol-with-capacity, storable-align, storable-peek, storable-poke, storable-size,
+  u64-to-idx
+)
+import data/machine (eq-u64, ne-u64, wrapping-add-i64, wrapping-sub-u64)
+import data/option (None, Option, Some)
+import data/string (from-u64)
+import relation/eq (Eq)
+import text/show (Show, show)
+
+export IrInstId (..), ir-inst-id-raw, BlockId (..), block-id-raw
+export CodeWordId (..), code-word-id-raw, FnId (..), fn-id-raw
+export ir-cc-fast, ir-cc-lent, ir-cc-c-abi, ir-cc-closure
+export ir-op-nop, ir-op-const-i64, ir-op-param, ir-op-mov, ir-op-add, ir-op-sub
+export ir-op-mul, ir-op-sdiv, ir-op-mod, ir-op-neg, ir-op-cmp-eq, ir-op-cmp-lt
+export ir-op-call-direct, ir-op-alloc-ctor, ir-op-load-field, ir-op-store-field
+export ir-op-br, ir-op-br-if-zero, ir-op-label, ir-op-ret, ir-op-alloc-closure
+export ir-op-rc-dup, ir-op-rc-drop, ir-op-rc-unique, ir-op-rc-reset
+export ir-op-rc-reuse-alloc, ir-op-frame-release
+export BlockRow (..)
+export IrSlabBuilder (..), ir-builder-with-capacity, ir-builder-inst-count, ir-builder-block-count
+export ir-builder-emit, ir-builder-emit-live, ir-builder-push-block, freeze-ir-slab
+export IrSlab (..), ir-slab-empty, ir-slab-len, ir-slab-block-count, ir-slab-block, ir-slab-emit
+export ir-slab-op, ir-slab-rep, ir-slab-dst, ir-slab-src-a, ir-slab-src-b, ir-slab-live-after
+export CodeSlab (..), code-slab-empty, code-slab-word-count, code-slab-push-word
+export code-slab-word-at, code-slab-set-word, code-slab-bytes
+
+-- ------------------------------------------------------------------
+-- Typed zero-cost arena handles (`#[repr(unboxed)]` -> raw U64 word)
+-- ------------------------------------------------------------------
+
+#[repr(unboxed)]
+data IrInstId
+  | IrInstId: U64 -> IrInstId
+
+ir-inst-id-raw: IrInstId -> U64
+ir-inst-id-raw (IrInstId w) = w
+
+instance Eq_IrInstId: Eq IrInstId
+  (==) (IrInstId a) (IrInstId b) = eq-u64 a b
+  (/=) (IrInstId a) (IrInstId b) = ne-u64 a b
+
+instance Show_IrInstId: Show IrInstId
+  show (IrInstId w) = from-u64 w
+
+instance ArenaIndex_IrInstId: ArenaIndex IrInstId
+  idx-to-u64 (IrInstId w) = w
+  u64-to-idx w = IrInstId w
+
+#[repr(unboxed)]
+data BlockId
+  | BlockId: U64 -> BlockId
+
+block-id-raw: BlockId -> U64
+block-id-raw (BlockId w) = w
+
+instance Eq_BlockId: Eq BlockId
+  (==) (BlockId a) (BlockId b) = eq-u64 a b
+  (/=) (BlockId a) (BlockId b) = ne-u64 a b
+
+instance Show_BlockId: Show BlockId
+  show (BlockId w) = from-u64 w
+
+instance ArenaIndex_BlockId: ArenaIndex BlockId
+  idx-to-u64 (BlockId w) = w
+  u64-to-idx w = BlockId w
+
+#[repr(unboxed)]
+data CodeWordId
+  | CodeWordId: U64 -> CodeWordId
+
+code-word-id-raw: CodeWordId -> U64
+code-word-id-raw (CodeWordId w) = w
+
+instance Eq_CodeWordId: Eq CodeWordId
+  (==) (CodeWordId a) (CodeWordId b) = eq-u64 a b
+  (/=) (CodeWordId a) (CodeWordId b) = ne-u64 a b
+
+instance Show_CodeWordId: Show CodeWordId
+  show (CodeWordId w) = from-u64 w
+
+instance ArenaIndex_CodeWordId: ArenaIndex CodeWordId
+  idx-to-u64 (CodeWordId w) = w
+  u64-to-idx w = CodeWordId w
+
+#[repr(unboxed)]
+data FnId
+  | FnId: U64 -> FnId
+
+fn-id-raw: FnId -> U64
+fn-id-raw (FnId w) = w
+
+instance Eq_FnId: Eq FnId
+  (==) (FnId a) (FnId b) = eq-u64 a b
+  (/=) (FnId a) (FnId b) = ne-u64 a b
+
+instance ArenaIndex_FnId: ArenaIndex FnId
+  idx-to-u64 (FnId w) = w
+  u64-to-idx w = FnId w
+
+-- ------------------------------------------------------------------
+-- Calling convention tags (`FastCC`, `LentCC`, `CAbiCC`, `ClosureCC`)
+-- ------------------------------------------------------------------
+
+ir-cc-fast: U8
+ir-cc-fast = 0
+
+ir-cc-lent: U8
+ir-cc-lent = 1
+
+ir-cc-c-abi: U8
+ir-cc-c-abi = 2
+
+ir-cc-closure: U8
+ir-cc-closure = 3
+
+-- ------------------------------------------------------------------
+-- Flat 1-byte IR opcodes (arithmetic, CFG, heap cells & Perceus RC)
+-- ------------------------------------------------------------------
+
+ir-op-nop: U8
+ir-op-nop = 0
+
+ir-op-const-i64: U8
+ir-op-const-i64 = 1
+
+ir-op-param: U8
+ir-op-param = 4
+
+ir-op-mov: U8
+ir-op-mov = 5
+
+ir-op-add: U8
+ir-op-add = 6
+
+ir-op-sub: U8
+ir-op-sub = 7
+
+ir-op-mul: U8
+ir-op-mul = 8
+
+ir-op-sdiv: U8
+ir-op-sdiv = 9
+
+ir-op-mod: U8
+ir-op-mod = 10
+
+ir-op-neg: U8
+ir-op-neg = 11
+
+ir-op-cmp-eq: U8
+ir-op-cmp-eq = 12
+
+ir-op-cmp-lt: U8
+ir-op-cmp-lt = 14
+
+ir-op-call-direct: U8
+ir-op-call-direct = 20
+
+ir-op-alloc-ctor: U8
+ir-op-alloc-ctor = 22
+
+ir-op-load-field: U8
+ir-op-load-field = 23
+
+ir-op-store-field: U8
+ir-op-store-field = 24
+
+ir-op-br: U8
+ir-op-br = 27
+
+ir-op-br-if-zero: U8
+ir-op-br-if-zero = 28
+
+ir-op-label: U8
+ir-op-label = 29
+
+ir-op-ret: U8
+ir-op-ret = 30
+
+ir-op-alloc-closure: U8
+ir-op-alloc-closure = 33
+
+ir-op-rc-dup: U8
+ir-op-rc-dup = 40
+
+ir-op-rc-drop: U8
+ir-op-rc-drop = 41
+
+ir-op-rc-unique: U8
+ir-op-rc-unique = 42
+
+ir-op-rc-reset: U8
+ir-op-rc-reset = 43
+
+ir-op-rc-reuse-alloc: U8
+ir-op-rc-reuse-alloc = 44
+
+ir-op-frame-release: U8
+ir-op-frame-release = 45
+
+-- ------------------------------------------------------------------
+-- 16-byte `BlockRow`: basic-block slice & terminator directory
+-- ------------------------------------------------------------------
+
+data BlockRow = {
+  blk-inst-start: U32,
+  blk-inst-len: U32,
+  blk-param-start: U32,
+  blk-term-op: U32,
+}
+
+instance Storable_BlockRow: Storable BlockRow
+  storable-size _ = 16
+  storable-align _ = 4
+  storable-peek buf off = BlockRow {
+    blk-inst-start = storable-peek buf off,
+    blk-inst-len = storable-peek buf (wrapping-add-i64 off 4),
+    blk-param-start = storable-peek buf (wrapping-add-i64 off 8),
+    blk-term-op = storable-peek buf (wrapping-add-i64 off 12),
+  }
+  storable-poke buf off r =
+    let
+      u0 = storable-poke buf off r.blk-inst-start
+      u1 = storable-poke buf (wrapping-add-i64 off 4) r.blk-inst-len
+      u2 = storable-poke buf (wrapping-add-i64 off 8) r.blk-param-start
+      u3 = storable-poke buf (wrapping-add-i64 off 12) r.blk-term-op
+    in u3
+
+-- ------------------------------------------------------------------
+-- Two-phase `IrSlabBuilder %1` -> `freeze-ir-slab` -> `FrozenCol` `IrSlab`
+-- ------------------------------------------------------------------
+
+data IrSlabBuilder = {
+  ib-blocks: ColBuilder BlockId BlockRow,
+  ib-op: ColBuilder IrInstId U8,
+  ib-rep: ColBuilder IrInstId U8,
+  ib-dst: ColBuilder IrInstId U32,
+  ib-src-a: ColBuilder IrInstId U32,
+  ib-src-b: ColBuilder IrInstId U32,
+  ib-live-after: ColBuilder IrInstId U64,
+}
+
+data IrSlab = {
+  blocks: FrozenCol BlockId BlockRow,
+  op: FrozenCol IrInstId U8,
+  rep: FrozenCol IrInstId U8,
+  dst: FrozenCol IrInstId U32,
+  src-a: FrozenCol IrInstId U32,
+  src-b: FrozenCol IrInstId U32,
+  live-after: FrozenCol IrInstId U64,
+}
+
+ir-builder-with-capacity: U64 -> IrSlabBuilder
+ir-builder-with-capacity cap = IrSlabBuilder {
+  ib-blocks = cbuild-with-capacity 8,
+  ib-op = cbuild-with-capacity cap,
+  ib-rep = cbuild-with-capacity cap,
+  ib-dst = cbuild-with-capacity cap,
+  ib-src-a = cbuild-with-capacity cap,
+  ib-src-b = cbuild-with-capacity cap,
+  ib-live-after = cbuild-with-capacity cap,
+}
+
+ir-builder-emit-live-only: IrSlabBuilder %1 -> U8 -> U8 -> U32 -> U32 -> U32 -> U64 -> IrSlabBuilder
+ir-builder-emit-live-only bld op-tag rep-tag d a b live = case bld of
+  IrSlabBuilder blks op0 rep0 dst0 sa0 sb0 la0 ->
+    let
+      (op1, _) = cbuild-push op0 op-tag
+      (rep1, _) = cbuild-push rep0 rep-tag
+      (dst1, _) = cbuild-push dst0 d
+      (sa1, _) = cbuild-push sa0 a
+      (sb1, _) = cbuild-push sb0 b
+      (la1, _) = cbuild-push la0 live
+    in IrSlabBuilder {
+      ib-blocks = blks,
+      ib-op = op1,
+      ib-rep = rep1,
+      ib-dst = dst1,
+      ib-src-a = sa1,
+      ib-src-b = sb1,
+      ib-live-after = la1,
+    }
+
+ir-builder-emit-live: IrSlabBuilder %1 -> U8 -> U8 -> U32 -> U32 -> U32 -> U64 -> (IrSlabBuilder, IrInstId)
+ir-builder-emit-live bld op-tag rep-tag d a b live =
+  let
+    bld1 = ir-builder-emit-live-only bld op-tag rep-tag d a b live
+    (bld2, cnt) = ir-builder-inst-count bld1
+  in (bld2, IrInstId (wrapping-sub-u64 cnt 1))
+
+ir-builder-emit: IrSlabBuilder %1 -> U8 -> U8 -> U32 -> U32 -> U32 -> (IrSlabBuilder, IrInstId)
+ir-builder-emit bld op-tag rep-tag d a b =
+  ir-builder-emit-live bld op-tag rep-tag d a b 0
+
+ir-builder-push-block-only: IrSlabBuilder %1 -> BlockRow -> IrSlabBuilder
+ir-builder-push-block-only bld row = case bld of
+  IrSlabBuilder blks op0 rep0 dst0 sa0 sb0 la0 ->
+    let (blks1, _) = cbuild-push blks row
+    in IrSlabBuilder {
+      ib-blocks = blks1,
+      ib-op = op0,
+      ib-rep = rep0,
+      ib-dst = dst0,
+      ib-src-a = sa0,
+      ib-src-b = sb0,
+      ib-live-after = la0,
+    }
+
+ir-builder-push-block: IrSlabBuilder %1 -> BlockRow -> (IrSlabBuilder, BlockId)
+ir-builder-push-block bld row =
+  let
+    bld1 = ir-builder-push-block-only bld row
+    (bld2, cnt) = ir-builder-block-count bld1
+  in (bld2, BlockId (wrapping-sub-u64 cnt 1))
+
+ir-builder-inst-count: IrSlabBuilder %1 -> (IrSlabBuilder, U64)
+ir-builder-inst-count bld = case bld of
+  IrSlabBuilder blks op0 rep0 dst0 sa0 sb0 la0 ->
+    let (op1, n) = cbuild-length-keep op0
+    in (IrSlabBuilder blks op1 rep0 dst0 sa0 sb0 la0, n)
+
+ir-builder-block-count: IrSlabBuilder %1 -> (IrSlabBuilder, U64)
+ir-builder-block-count bld = case bld of
+  IrSlabBuilder blks op0 rep0 dst0 sa0 sb0 la0 ->
+    let (blks1, n) = cbuild-length-keep blks
+    in (IrSlabBuilder blks1 op0 rep0 dst0 sa0 sb0 la0, n)
+
+freeze-ir-slab: IrSlabBuilder %1 -> IrSlab
+freeze-ir-slab bld = case bld of
+  IrSlabBuilder blks op0 rep0 dst0 sa0 sb0 la0 ->
+    IrSlab {
+      blocks = freeze-col blks,
+      op = freeze-col op0,
+      rep = freeze-col rep0,
+      dst = freeze-col dst0,
+      src-a = freeze-col sa0,
+      src-b = freeze-col sb0,
+      live-after = freeze-col la0,
+    }
+
+ir-slab-empty: U64 -> IrSlab
+ir-slab-empty _ = IrSlab {
+  blocks = fcol-empty,
+  op = fcol-empty,
+  rep = fcol-empty,
+  dst = fcol-empty,
+  src-a = fcol-empty,
+  src-b = fcol-empty,
+  live-after = fcol-empty,
+}
+
+ir-slab-len: IrSlab -> U64
+ir-slab-len slab = fcol-length slab.op
+
+ir-slab-block-count: IrSlab -> U64
+ir-slab-block-count slab = fcol-length slab.blocks
+
+ir-slab-block: IrSlab -> BlockId -> Option BlockRow
+ir-slab-block slab bid = fcol-get slab.blocks bid
+
+ir-slab-emit: IrSlab -> U8 -> U8 -> U32 -> U32 -> U32 -> IrSlab
+ir-slab-emit slab op-tag rep-tag d a b =
+  let
+    (op1, _) = pcol-push (fcol-to-packed slab.op) op-tag
+    (rep1, _) = pcol-push (fcol-to-packed slab.rep) rep-tag
+    (dst1, _) = pcol-push (fcol-to-packed slab.dst) d
+    (sa1, _) = pcol-push (fcol-to-packed slab.src-a) a
+    (sb1, _) = pcol-push (fcol-to-packed slab.src-b) b
+    (la1, _) = pcol-push (fcol-to-packed slab.live-after) 0
+  in IrSlab {
+    blocks = slab.blocks,
+    op = fcol-from-packed op1,
+    rep = fcol-from-packed rep1,
+    dst = fcol-from-packed dst1,
+    src-a = fcol-from-packed sa1,
+    src-b = fcol-from-packed sb1,
+    live-after = fcol-from-packed la1,
+  }
+
+ir-slab-op: IrSlab -> IrInstId -> U8
+ir-slab-op slab i = fcol-get-or 0 slab.op i
+
+ir-slab-rep: IrSlab -> IrInstId -> U8
+ir-slab-rep slab i = fcol-get-or 0 slab.rep i
+
+ir-slab-dst: IrSlab -> IrInstId -> U32
+ir-slab-dst slab i = fcol-get-or 0 slab.dst i
+
+ir-slab-src-a: IrSlab -> IrInstId -> U32
+ir-slab-src-a slab i = fcol-get-or 0 slab.src-a i
+
+ir-slab-src-b: IrSlab -> IrInstId -> U32
+ir-slab-src-b slab i = fcol-get-or 0 slab.src-b i
+
+ir-slab-live-after: IrSlab -> IrInstId -> U64
+ir-slab-live-after slab i = fcol-get-or 0 slab.live-after i
+
+-- ------------------------------------------------------------------
+-- Flat SoA `CodeSlab`: contiguous 32-bit AArch64 instruction words
+-- ------------------------------------------------------------------
+
+data CodeSlab = {
+  words: PackedCol CodeWordId U32,
+  fn-offsets: PackedCol FnId U32,
+}
+
+code-slab-empty: U64 -> CodeSlab
+code-slab-empty cap =
+  CodeSlab (pcol-with-capacity cap) (pcol-with-capacity 16)
+
+code-slab-word-count: CodeSlab -> U64
+code-slab-word-count slab = pcol-length slab.words
+
+code-slab-push-word: CodeSlab -> U32 -> CodeSlab
+code-slab-push-word slab w =
+  let (ws, _) = pcol-push slab.words w in
+  CodeSlab ws slab.fn-offsets
+
+code-slab-word-at: CodeSlab -> CodeWordId -> U32
+code-slab-word-at slab i = pcol-get-or 0 slab.words i
+
+code-slab-set-word: CodeSlab -> CodeWordId -> U32 -> CodeSlab
+code-slab-set-word slab i w = case pcol-set slab.words i w of
+  Some ws -> CodeSlab ws slab.fn-offsets
+  None -> slab
+
+code-slab-bytes: CodeSlab -> Bytes
+code-slab-bytes slab = pcol-raw-bytes slab.words

@@ -83,7 +83,9 @@ impl Nat {
 
     /// `self % other`, faulting on division by zero.
     pub fn rem(&self, other: &Nat) -> Result<Nat> {
-        Ok(self.div_rem(other)?.1)
+        Ok(Nat {
+            limbs: rem_mag(&self.limbs, &other.limbs)?,
+        })
     }
 
     /// Three-way comparison.
@@ -182,6 +184,14 @@ pub(crate) fn div_rem_mag(a: &[u32], b: &[u32]) -> Result<(Vec<u32>, Vec<u32>)> 
         return Err(Error::DivByZero);
     }
     Ok(limbs::div_rem_limbs(a, b))
+}
+
+/// `a % b` on magnitudes, faulting on division by zero.
+pub(crate) fn rem_mag(a: &[u32], b: &[u32]) -> Result<Vec<u32>> {
+    if limbs::is_zero(b) {
+        return Err(Error::DivByZero);
+    }
+    Ok(limbs::rem_limbs(a, b))
 }
 
 /// Powers of 10 for O(1) decimal digit counting (`POW10_U64[0] == 0` so `v = 0`
@@ -1075,27 +1085,35 @@ pub(crate) fn write_decimal(limbs: &[u32], negative: bool, buf: &mut [u8]) -> Re
         _ => {}
     }
     let chunks = decimal_chunks(limbs);
-    let k = chunks.len();
-    debug_assert!(k > 0);
-    let top_width = u64_digit_count(chunks[k - 1]);
-    let digits = (k - 1) * DEC_BASE_DIGITS + top_width;
-    let sign = usize::from(negative);
-    let total = digits + sign;
-    if buf.len() < total {
+    let len = decimal_chunks_len(&chunks) + usize::from(negative);
+    if buf.len() < len {
         return Err(Error::BufferTooSmall);
     }
-    if sign != 0 {
+    write_decimal_chunks(&chunks, negative, &mut buf[..len]);
+    Ok(len)
+}
+
+/// The width of a nonempty, normalized sequence of base-10^19 chunks.
+fn decimal_chunks_len(chunks: &[u64]) -> usize {
+    let (&top, rest) = chunks.split_last().expect("nonzero decimal magnitude");
+    rest.len() * DEC_BASE_DIGITS + u64_digit_count(top)
+}
+
+/// Write into a buffer sized for these chunks and optional sign.
+fn write_decimal_chunks(chunks: &[u64], negative: bool, buf: &mut [u8]) {
+    let (&top, rest) = chunks.split_last().expect("nonzero decimal magnitude");
+    let digits = if negative {
         buf[0] = b'-';
+        &mut buf[1..]
+    } else {
+        buf
+    };
+    let top_width = digits.len() - rest.len() * DEC_BASE_DIGITS;
+    let (leading, trailing) = digits.split_at_mut(top_width);
+    write_u64_exact(top, leading);
+    for (&chunk, dst) in rest.iter().rev().zip(trailing.chunks_exact_mut(DEC_BASE_DIGITS)) {
+        write_19_digits(chunk, dst);
     }
-    let mut pos = sign;
-    write_u64_exact(chunks[k - 1], &mut buf[pos..pos + top_width]);
-    pos += top_width;
-    for &c in chunks[..k - 1].iter().rev() {
-        write_19_digits(c, &mut buf[pos..pos + DEC_BASE_DIGITS]);
-        pos += DEC_BASE_DIGITS;
-    }
-    debug_assert_eq!(pos, total);
-    Ok(total)
 }
 
 #[cfg(test)]

@@ -42,8 +42,6 @@ pub(crate) const PATH_MAX: usize = 4096;
 /// `openat` takes.
 const AT_FDCWD: i64 = -100;
 
-/// `O_RDONLY`.
-const O_RDONLY: i32 = 0;
 /// `O_CLOEXEC`: the descriptor must not survive an `exec`.
 const O_CLOEXEC: i32 = 0o2000000;
 
@@ -70,6 +68,13 @@ mod nr {
     pub(super) const READ: i64 = 0;
     pub(super) const WRITE: i64 = 1;
     pub(super) const CLOSE: i64 = 3;
+    pub(super) const SOCKET: i64 = 41;
+    pub(super) const CONNECT: i64 = 42;
+    pub(super) const SENDTO: i64 = 44;
+    pub(super) const RECVFROM: i64 = 45;
+    pub(super) const SETSOCKOPT: i64 = 54;
+    pub(super) const GETSOCKOPT: i64 = 55;
+    pub(super) const PPOLL: i64 = 271;
     /// Blocking kernel cryptographic entropy (`getrandom`).
     pub(super) const GETRANDOM: i64 = 318;
     pub(super) const MMAP: i64 = 9;
@@ -77,27 +82,45 @@ mod nr {
     pub(super) const MUNMAP: i64 = 11;
     pub(super) const IOCTL: i64 = 16;
     pub(super) const GETPID: i64 = 39;
+    pub(super) const GETTID: i64 = 186;
     pub(super) const KILL: i64 = 62;
     pub(super) const RT_SIGSUSPEND: i64 = 130;
     pub(super) const EXIT_GROUP: i64 = 231;
+    pub(super) const INOTIFY_ADD_WATCH: i64 = 254;
+    pub(super) const INOTIFY_RM_WATCH: i64 = 255;
     pub(super) const OPENAT: i64 = 257;
+    pub(super) const PIPE2: i64 = 293;
+    pub(super) const INOTIFY_INIT1: i64 = 294;
 }
 
-/// The syscall numbers, from the generic table Linux uses on aarch64
-/// (`include/uapi/asm-generic/unistd.h`).
-#[cfg(target_arch = "aarch64")]
+/// The syscall numbers, from the generic table Linux uses on aarch64,
+/// riscv64, and loongarch64 (`include/uapi/asm-generic/unistd.h`).
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64"))]
 mod nr {
+    pub(super) const INOTIFY_INIT1: i64 = 26;
+    pub(super) const INOTIFY_ADD_WATCH: i64 = 27;
+    pub(super) const INOTIFY_RM_WATCH: i64 = 28;
     pub(super) const IOCTL: i64 = 29;
     pub(super) const OPENAT: i64 = 56;
     pub(super) const CLOSE: i64 = 57;
+    pub(super) const PIPE2: i64 = 59;
     /// Blocking kernel cryptographic entropy (`getrandom`).
     pub(super) const GETRANDOM: i64 = 278;
     pub(super) const READ: i64 = 63;
     pub(super) const WRITE: i64 = 64;
+    pub(super) const PPOLL: i64 = 73;
     pub(super) const EXIT_GROUP: i64 = 94;
     pub(super) const KILL: i64 = 129;
     pub(super) const RT_SIGSUSPEND: i64 = 133;
     pub(super) const GETPID: i64 = 172;
+    #[cfg(target_arch = "aarch64")]
+    pub(super) const GETTID: i64 = 178;
+    pub(super) const SOCKET: i64 = 198;
+    pub(super) const CONNECT: i64 = 203;
+    pub(super) const SENDTO: i64 = 206;
+    pub(super) const RECVFROM: i64 = 207;
+    pub(super) const SETSOCKOPT: i64 = 208;
+    pub(super) const GETSOCKOPT: i64 = 209;
     pub(super) const MUNMAP: i64 = 215;
     pub(super) const MMAP: i64 = 222;
     pub(super) const MPROTECT: i64 = 226;
@@ -122,16 +145,174 @@ mod nr {
     pub(super) const KILL: i64 = 37;
     pub(super) const RT_SIGSUSPEND: i64 = 179;
     pub(super) const EXIT_GROUP: i64 = 252;
+    pub(super) const INOTIFY_ADD_WATCH: i64 = 292;
+    pub(super) const INOTIFY_RM_WATCH: i64 = 293;
     pub(super) const OPENAT: i64 = 295;
+    pub(super) const PIPE2: i64 = 331;
+    pub(super) const INOTIFY_INIT1: i64 = 332;
+    pub(super) const SOCKET: i64 = 359;
+    pub(super) const CONNECT: i64 = 362;
+    pub(super) const SENDTO: i64 = 369;
+    pub(super) const RECVFROM: i64 = 371;
+    pub(super) const SETSOCKOPT: i64 = 366;
+    pub(super) const GETSOCKOPT: i64 = 365;
+    pub(super) const PPOLL: i64 = 309;
+}
+
+#[cfg(target_arch = "arm")]
+mod nr {
+    pub(super) const READ: i64 = 3;
+    pub(super) const WRITE: i64 = 4;
+    pub(super) const CLOSE: i64 = 6;
+    pub(super) const GETRANDOM: i64 = 384;
+    pub(super) const MMAP: i64 = 192;
+    pub(super) const MPROTECT: i64 = 125;
+    pub(super) const MUNMAP: i64 = 91;
+    pub(super) const IOCTL: i64 = 54;
+    pub(super) const GETPID: i64 = 20;
+    pub(super) const KILL: i64 = 37;
+    pub(super) const RT_SIGSUSPEND: i64 = 179;
+    pub(super) const EXIT_GROUP: i64 = 248;
+    pub(super) const INOTIFY_ADD_WATCH: i64 = 317;
+    pub(super) const INOTIFY_RM_WATCH: i64 = 318;
+    pub(super) const OPENAT: i64 = 322;
+    pub(super) const PIPE2: i64 = 359;
+    pub(super) const INOTIFY_INIT1: i64 = 360;
+    pub(super) const SOCKET: i64 = 281;
+    pub(super) const CONNECT: i64 = 283;
+    pub(super) const SENDTO: i64 = 290;
+    pub(super) const RECVFROM: i64 = 292;
+    pub(super) const SETSOCKOPT: i64 = 294;
+    pub(super) const GETSOCKOPT: i64 = 295;
+    pub(super) const PPOLL: i64 = 336;
+}
+
+#[cfg(target_arch = "powerpc64")]
+mod nr {
+    pub(super) const READ: i64 = 3;
+    pub(super) const WRITE: i64 = 4;
+    pub(super) const CLOSE: i64 = 6;
+    pub(super) const GETRANDOM: i64 = 359;
+    pub(super) const MMAP: i64 = 90;
+    pub(super) const MPROTECT: i64 = 125;
+    pub(super) const MUNMAP: i64 = 91;
+    pub(super) const IOCTL: i64 = 54;
+    pub(super) const GETPID: i64 = 20;
+    pub(super) const KILL: i64 = 37;
+    pub(super) const RT_SIGSUSPEND: i64 = 178;
+    pub(super) const EXIT_GROUP: i64 = 234;
+    pub(super) const INOTIFY_ADD_WATCH: i64 = 276;
+    pub(super) const INOTIFY_RM_WATCH: i64 = 277;
+    pub(super) const OPENAT: i64 = 286;
+    pub(super) const PIPE2: i64 = 317;
+    pub(super) const INOTIFY_INIT1: i64 = 318;
+    pub(super) const SOCKET: i64 = 326;
+    pub(super) const CONNECT: i64 = 328;
+    pub(super) const SENDTO: i64 = 335;
+    pub(super) const RECVFROM: i64 = 337;
+    pub(super) const SETSOCKOPT: i64 = 339;
+    pub(super) const GETSOCKOPT: i64 = 340;
+    pub(super) const PPOLL: i64 = 281;
+}
+
+#[cfg(target_arch = "s390x")]
+mod nr {
+    pub(super) const READ: i64 = 3;
+    pub(super) const WRITE: i64 = 4;
+    pub(super) const CLOSE: i64 = 6;
+    pub(super) const GETRANDOM: i64 = 349;
+    pub(super) const MMAP: i64 = 90;
+    pub(super) const MPROTECT: i64 = 125;
+    pub(super) const MUNMAP: i64 = 91;
+    pub(super) const IOCTL: i64 = 54;
+    pub(super) const GETPID: i64 = 20;
+    pub(super) const KILL: i64 = 37;
+    pub(super) const RT_SIGSUSPEND: i64 = 179;
+    pub(super) const EXIT_GROUP: i64 = 248;
+    pub(super) const INOTIFY_ADD_WATCH: i64 = 285;
+    pub(super) const INOTIFY_RM_WATCH: i64 = 286;
+    pub(super) const OPENAT: i64 = 288;
+    pub(super) const PIPE2: i64 = 325;
+    pub(super) const INOTIFY_INIT1: i64 = 324;
+    pub(super) const SOCKET: i64 = 359;
+    pub(super) const CONNECT: i64 = 362;
+    pub(super) const SENDTO: i64 = 369;
+    pub(super) const RECVFROM: i64 = 371;
+    pub(super) const SETSOCKOPT: i64 = 366;
+    pub(super) const GETSOCKOPT: i64 = 365;
+    pub(super) const PPOLL: i64 = 302;
+}
+
+#[cfg(target_arch = "mips")]
+mod nr {
+    pub(super) const READ: i64 = 4003;
+    pub(super) const WRITE: i64 = 4004;
+    pub(super) const CLOSE: i64 = 4006;
+    pub(super) const GETRANDOM: i64 = 4353;
+    pub(super) const MMAP: i64 = 4210;
+    pub(super) const MPROTECT: i64 = 4125;
+    pub(super) const MUNMAP: i64 = 4091;
+    pub(super) const IOCTL: i64 = 4054;
+    pub(super) const GETPID: i64 = 4020;
+    pub(super) const KILL: i64 = 4037;
+    pub(super) const RT_SIGSUSPEND: i64 = 4199;
+    pub(super) const EXIT_GROUP: i64 = 4246;
+    pub(super) const INOTIFY_ADD_WATCH: i64 = 4285;
+    pub(super) const INOTIFY_RM_WATCH: i64 = 4286;
+    pub(super) const OPENAT: i64 = 4288;
+    pub(super) const PIPE2: i64 = 4328;
+    pub(super) const INOTIFY_INIT1: i64 = 4329;
+    pub(super) const SOCKET: i64 = 4183;
+    pub(super) const CONNECT: i64 = 4170;
+    pub(super) const SENDTO: i64 = 4180;
+    pub(super) const RECVFROM: i64 = 4176;
+    pub(super) const SETSOCKOPT: i64 = 4181;
+    pub(super) const GETSOCKOPT: i64 = 4172;
+    pub(super) const PPOLL: i64 = 4302;
+}
+
+#[cfg(target_arch = "mips64")]
+mod nr {
+    pub(super) const READ: i64 = 5000;
+    pub(super) const WRITE: i64 = 5001;
+    pub(super) const CLOSE: i64 = 5003;
+    pub(super) const GETRANDOM: i64 = 5313;
+    pub(super) const MMAP: i64 = 5009;
+    pub(super) const MPROTECT: i64 = 5010;
+    pub(super) const MUNMAP: i64 = 5011;
+    pub(super) const IOCTL: i64 = 5015;
+    pub(super) const GETPID: i64 = 5038;
+    pub(super) const KILL: i64 = 5060;
+    pub(super) const RT_SIGSUSPEND: i64 = 5128;
+    pub(super) const EXIT_GROUP: i64 = 5205;
+    pub(super) const INOTIFY_ADD_WATCH: i64 = 5244;
+    pub(super) const INOTIFY_RM_WATCH: i64 = 5245;
+    pub(super) const OPENAT: i64 = 5247;
+    pub(super) const PIPE2: i64 = 5287;
+    pub(super) const INOTIFY_INIT1: i64 = 5288;
+    pub(super) const SOCKET: i64 = 5040;
+    pub(super) const CONNECT: i64 = 5041;
+    pub(super) const SENDTO: i64 = 5043;
+    pub(super) const RECVFROM: i64 = 5044;
+    pub(super) const SETSOCKOPT: i64 = 5053;
+    pub(super) const GETSOCKOPT: i64 = 5054;
+    pub(super) const PPOLL: i64 = 5261;
 }
 
 #[cfg(not(any(
     target_arch = "x86_64",
     target_arch = "aarch64",
-    target_arch = "x86"
+    target_arch = "x86",
+    target_arch = "arm",
+    target_arch = "riscv64",
+    target_arch = "loongarch64",
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "mips",
+    target_arch = "mips64"
 )))]
 compile_error!(
-    "the Linux syscall numbers are pinned for x86_64, aarch64 and x86 only; \
+    "the Linux syscall numbers are pinned for x86_64, aarch64, x86, arm, riscv64, loongarch64, powerpc64, s390x, mips and mips64; \
      another architecture needs its own column in this table"
 );
 
@@ -239,6 +420,93 @@ unsafe fn syscall(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) 
     i64::from(ret)
 }
 
+#[cfg(target_arch = "riscv64")]
+unsafe fn syscall(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "ecall",
+            inlateout("a0") a1 => ret,
+            in("a1") a2,
+            in("a2") a3,
+            in("a3") a4,
+            in("a4") a5,
+            in("a5") a6,
+            in("a7") n,
+            options(nostack, preserves_flags)
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "loongarch64")]
+unsafe fn syscall(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
+    let ret: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall 0",
+            inlateout("$a0") a1 => ret,
+            in("$a1") a2,
+            in("$a2") a3,
+            in("$a3") a4,
+            in("$a4") a5,
+            in("$a5") a6,
+            in("$a7") n,
+            options(nostack, preserves_flags)
+        );
+    }
+    ret
+}
+
+#[cfg(target_arch = "arm")]
+unsafe fn syscall(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
+    let ret: i32;
+    unsafe {
+        core::arch::asm!(
+            "svc 0",
+            inlateout("r0") a1 as i32 => ret,
+            in("r1") a2 as i32,
+            in("r2") a3 as i32,
+            in("r3") a4 as i32,
+            in("r4") a5 as i32,
+            in("r5") a6 as i32,
+            in("r7") n as i32,
+            options(nostack, preserves_flags)
+        );
+    }
+    i64::from(ret)
+}
+
+#[cfg(any(
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "mips",
+    target_arch = "mips64"
+))]
+unsafe fn syscall(n: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64) -> i64 {
+    unsafe extern "C" {
+        #[link_name = "syscall"]
+        fn libc_syscall(num: isize, ...) -> isize;
+        fn __errno_location() -> *mut i32;
+    }
+    let r = unsafe {
+        libc_syscall(
+            n as isize,
+            a1 as isize,
+            a2 as isize,
+            a3 as isize,
+            a4 as isize,
+            a5 as isize,
+            a6 as isize,
+        )
+    };
+    if r == -1 {
+        -i64::from(unsafe { *__errno_location() })
+    } else {
+        r as i64
+    }
+}
+
 /// The kernel's convention, made `sys`'s: a result in `-4095..=-1` is
 /// `-errno`, so it becomes `(-1, errno)`; anything else is the value
 /// itself with no error. No address or count this interface returns can
@@ -264,6 +532,67 @@ pub(crate) fn write(fd: i64, buf: &[u8]) -> (i64, i64) {
 pub(crate) fn read(fd: i64, buf: &mut [u8]) -> (i64, i64) {
     let raw = unsafe { syscall(nr::READ, fd, buf.as_mut_ptr() as i64, buf.len() as i64, 0, 0, 0) };
     split(raw)
+}
+
+pub(super) const EWOULDBLOCK: i64 = 11;
+pub(super) const EINPROGRESS: i64 = 115;
+
+pub(super) fn tcp_socket(ipv6: bool) -> (i64, i64) {
+    // SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, atomically at creation.
+    split(unsafe { syscall(nr::SOCKET, if ipv6 { 10 } else { 2 }, 1 | 0x800 | 0x80000, 0, 0, 0, 0) })
+}
+
+pub(super) fn tcp_connect(fd: i64, addr: &[u8]) -> (i64, i64) {
+    split(unsafe { syscall(nr::CONNECT, fd, addr.as_ptr() as i64, addr.len() as i64, 0, 0, 0) })
+}
+
+pub(super) fn tcp_recv(fd: i64, buf: &mut [u8]) -> (i64, i64) {
+    // MSG_DONTWAIT is per call; O_NONBLOCK on a dup would affect all dups.
+    split(unsafe { syscall(nr::RECVFROM, fd, buf.as_mut_ptr() as i64, buf.len() as i64, 0x40, 0, 0) })
+}
+
+pub(super) fn tcp_prepare_write(_fd: i64) -> (i64, i64) {
+    (0, 0) // MSG_NOSIGNAL is set on every send below.
+}
+
+pub(super) fn tcp_send(fd: i64, buf: &[u8]) -> (i64, i64) {
+    // MSG_DONTWAIT | MSG_NOSIGNAL.
+    split(unsafe { syscall(nr::SENDTO, fd, buf.as_ptr() as i64, buf.len() as i64, 0x40 | 0x4000, 0, 0) })
+}
+
+pub(super) fn tcp_wait(fd: i64, write: bool, timeout_ns: i64) -> (i64, i64) {
+    let mut poll = super::PollFd { fd: fd as i32, events: if write { 4 } else { 1 }, revents: 0 };
+    // ppoll's old timespec uses native longs, including on 32-bit x86.
+    // Calls are cancellation quanta, not multi-year absolute deadlines.
+    let timeout = [(timeout_ns / 1_000_000_000) as isize, (timeout_ns % 1_000_000_000) as isize];
+    let timeout_ptr = if timeout_ns < 0 { 0 } else { timeout.as_ptr() as i64 };
+    let result = split(unsafe {
+        syscall(nr::PPOLL, &mut poll as *mut super::PollFd as i64, 1,
+            timeout_ptr, 0, 0, 0)
+    });
+    if result.0 > 0 && poll.revents & 0x20 != 0 {
+        (-1, 9) // POLLNVAL -> EBADF
+    } else {
+        result
+    }
+}
+
+pub(super) fn tcp_error(fd: i64) -> (i64, i64) {
+    let mut error = 0i32;
+    let mut len = size_of::<i32>() as u32;
+    let result = split(unsafe {
+        syscall(nr::GETSOCKOPT, fd, 1, 4, &mut error as *mut i32 as i64,
+            &mut len as *mut u32 as i64, 0)
+    });
+    if result.0 < 0 { result } else { (i64::from(error), 0) }
+}
+
+#[cfg(test)]
+pub(super) fn tcp_buffer(fd: i64, send: bool, size: i32) -> (i64, i64) {
+    split(unsafe {
+        syscall(nr::SETSOCKOPT, fd, 1, if send { 7 } else { 8 },
+            &size as *const i32 as i64, size_of::<i32>() as i64, 0)
+    })
 }
 
 /// Fill up to `buf.len()` bytes using the initialized kernel generator.
@@ -298,14 +627,15 @@ pub(crate) fn open(name: &[u8], flags: i32) -> (i64, i64) {
     split(raw)
 }
 
-pub(crate) fn open_read(name: &[u8]) -> (i64, i64) {
-    open(name, O_RDONLY | O_CLOEXEC)
-}
-
 pub(crate) fn exit(code: i32) -> ! {
     unsafe { syscall(nr::EXIT_GROUP, i64::from(code), 0, 0, 0, 0, 0) };
     // `exit_group` ends every thread of the process and does not return.
     unsafe { core::hint::unreachable_unchecked() }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+pub(crate) fn gettid() -> i64 {
+    unsafe { syscall(nr::GETTID, 0, 0, 0, 0, 0, 0) }
 }
 
 pub(crate) fn getpid() -> i64 {
@@ -422,6 +752,7 @@ mod c {
         pub(super) fn atexit(f: extern "C" fn()) -> i32;
         pub(super) fn dlopen(path: *const u8, mode: i32) -> *mut c_void;
         pub(super) fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+        pub(super) fn dlclose(handle: *mut c_void) -> i32;
         pub(super) fn getauxval(kind: usize) -> usize;
     }
 
@@ -510,15 +841,109 @@ pub(crate) fn atexit(f: extern "C" fn()) -> (i64, i64) {
 
 /// `RTLD_LAZY | RTLD_LOCAL` on Linux (`0x1`).
 const RTLD_LAZY: i32 = 0x1;
+/// `RTLD_NOW | RTLD_LOCAL` on Linux (`0x2`): resolve all symbols immediately
+/// without polluting the global symbol namespace so coexisting hotpatch
+/// bundles stay isolated.
+const RTLD_NOW_LOCAL: i32 = 0x2;
 
 pub(crate) fn dlopen(path_nul: &[u8]) -> *mut c_void {
     unsafe { c::dlopen(path_nul.as_ptr(), RTLD_LAZY) }
+}
+
+pub(crate) fn dlopen_local(path_nul: &[u8]) -> *mut c_void {
+    unsafe { c::dlopen(path_nul.as_ptr(), RTLD_NOW_LOCAL) }
 }
 
 pub(crate) fn dlsym(handle: *mut c_void, sym_nul: &[u8]) -> *mut c_void {
     unsafe { c::dlsym(handle, sym_nul.as_ptr()) }
 }
 
+pub(crate) fn dlclose(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    unsafe { c::dlclose(handle) }
+}
+
 pub(crate) fn getauxval(kind: usize) -> usize {
     unsafe { c::getauxval(kind) }
 }
+
+// ---------------------------------------------------------------------------
+// File watching (inotify + non-blocking wakeup pipe + ppoll)
+// ---------------------------------------------------------------------------
+
+/// `O_NONBLOCK` on Linux (`x86_64`, `aarch64`, `x86`).
+const O_NONBLOCK: i32 = 0o0004000;
+
+/// Kernel `struct timespec` for `ppoll`.
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct Timespec {
+    tv_sec: isize,
+    tv_nsec: isize,
+}
+
+/// Create a non-blocking, close-on-exec inotify instance.
+pub(crate) fn inotify_init_nonblock() -> (i64, i64) {
+    let flags = i64::from(O_NONBLOCK | O_CLOEXEC);
+    split(unsafe { syscall(nr::INOTIFY_INIT1, flags, 0, 0, 0, 0, 0) })
+}
+
+/// Add a watch descriptor on `path_nul` with event `mask`.
+pub(crate) fn inotify_add_watch(fd: i64, path_nul: &[u8], mask: u32) -> (i64, i64) {
+    split(unsafe {
+        syscall(
+            nr::INOTIFY_ADD_WATCH,
+            fd,
+            path_nul.as_ptr() as i64,
+            i64::from(mask),
+            0,
+            0,
+            0,
+        )
+    })
+}
+
+/// Remove a watch descriptor `wd` from `fd`.
+pub(crate) fn inotify_rm_watch(fd: i64, wd: i32) -> (i64, i64) {
+    split(unsafe { syscall(nr::INOTIFY_RM_WATCH, fd, i64::from(wd), 0, 0, 0, 0) })
+}
+
+/// Create a non-blocking, close-on-exec pipe `(read_fd, write_fd)`.
+pub(crate) fn pipe_nonblock() -> Result<(i64, i64), i64> {
+    let mut fds = [0i32; 2];
+    let flags = i64::from(O_NONBLOCK | O_CLOEXEC);
+    let (r, e) = split(unsafe {
+        syscall(nr::PIPE2, fds.as_mut_ptr() as i64, flags, 0, 0, 0, 0)
+    });
+    if r < 0 {
+        Err(e)
+    } else {
+        Ok((i64::from(fds[0]), i64::from(fds[1])))
+    }
+}
+
+/// Wait on `fds` with an optional millisecond timeout (`None` = wait forever).
+pub(crate) fn ppoll_fds(fds: &mut [super::PollFd], timeout_ms: Option<u64>) -> (i64, i64) {
+    let ts = timeout_ms.map(|ms| Timespec {
+        tv_sec: (ms / 1000) as isize,
+        tv_nsec: ((ms % 1000) * 1_000_000) as isize,
+    });
+    let ts_ptr = match &ts {
+        Some(t) => (t as *const Timespec) as i64,
+        None => 0,
+    };
+    split(unsafe {
+        syscall(
+            nr::PPOLL,
+            fds.as_mut_ptr() as i64,
+            fds.len() as i64,
+            ts_ptr,
+            0,
+            0,
+            0,
+        )
+    })
+}
+

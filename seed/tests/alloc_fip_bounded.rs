@@ -1,6 +1,6 @@
 //! Compile-time safety assertion tests for `#[alloc("bounded(n)")]` and
-//! `#[fip]` (fully in-place): positive execution/check cases, negative
-//! compile-fail diagnostics, `.cinchif` interface contract facts, and
+//! `#[alloc("in-place")]` (functional in-place): positive execution/check cases,
+//! negative compile-fail diagnostics, `.cinchif` interface contract facts, and
 //! `build/<Entry>.manifest.json` safety summaries.
 
 mod common;
@@ -54,113 +54,36 @@ fn write_project(files: &[(&str, &str)]) -> PathBuf {
 
 #[test]
 fn alloc_bounded_accepts_zero_sequential_branch_max_and_callee_composition() {
-    let src = r#"
-module Main where
-  #[repr(value)]
-  record Vec2 where
-    x :: I64
-    y :: I64
-
-  #[no-alloc]
-  bump :: Int -> Int
-  bump x = x + 1
-
-  #[alloc("bounded(0)")]
-  zeroAlloc :: Int -> Int
-  zeroAlloc x = bump x + x
-
-  #[alloc("bounded(0)")]
-  makeVec :: I64 -> I64 -> Vec2
-  makeVec a b = Vec2 { x = a, y = b }
-
-  #[alloc("once")]
-  wrapOne :: Int -> List Int -> List Int
-  wrapOne x xs = Cons x xs
-
-  #[alloc("bounded(1)")]
-  singleton :: Int -> List Int
-  singleton x = Cons x Nil
-
-  -- Branching takes worst-case `max(2, 1) = 2`.
-  #[alloc("bounded(2)")]
-  branchMax :: Bool -> Int -> List Int
-  branchMax flag x =
-    if flag then Cons x (Cons (bump x) Nil)
-    else Cons x Nil
-
-  -- `case` branching takes `max(0, 2) = 2`.
-  #[alloc("bounded(2)")]
-  caseMax :: List Int -> List Int
-  caseMax xs = case xs of
-    Nil -> Nil
-    Cons x _ -> Cons x (Cons (x + 1) Nil)
-
-  -- Sequential composition + callee bounds: `wrapOne` (1) + `singleton` (1) + tuple (1) = 3.
-  #[alloc("bounded(3)")]
-  composeBounds :: Bool -> Int -> (List Int, List Int)
-  composeBounds flag x =
-    let a = wrapOne x Nil in
-    let b = singleton x in
-    (a, b)
-
-  main :: Int
-  main =
-    let v = makeVec 3 4 in
-    let _ = branchMax True (zeroAlloc 1) in
-    let _ = caseMax (singleton 5) in
-    let _ = composeBounds False 7 in
-    if v.x == 3 && v.y == 4 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("alloc_fip_bounded", "alloc_bounded_accepts_zero_sequential_branch_max_and_callee_composition");
     expect_ok("alloc-bounded-ok", src, 0);
+}
+
+// Redirecting walk to a clone removes the last use of the fresh list.
+// Its construction can disappear, but the strict prefix must run once.
+#[test]
+fn ct215_memo_redirect_preserves_strict_prefix() {
+    let src = common::cinch_corpus::source("alloc_fip_bounded", "ct215_strict_prefix");
+    let (exit, trace) = common::source_frontend::run_project_source_io(src, b"", &[]).unwrap();
+    assert_eq!((exit, trace.as_str()), (0, "x"));
 }
 
 #[test]
 fn alloc_bounded_rejects_exceeding_bound_sequential_and_branch() {
     expect_err(
         "alloc-bounded-seq-exceed",
-        r#"
-module Main where
-  #[alloc("bounded(2)")]
-  three :: Int -> List Int
-  three x = Cons x (Cons x (Cons x Nil))
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_bounded_rejects_exceeding_bound_sequential_and_branch"),
         &["bounded(2)", "3", "above the bound of 2"],
     );
 
     expect_err(
         "alloc-bounded-branch-exceed",
-        r#"
-module Main where
-  #[alloc("bounded(1)")]
-  branchTooBig :: Bool -> Int -> List Int
-  branchTooBig b x =
-    if b then Cons x (Cons x Nil)
-    else Cons x Nil
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_bounded_rejects_exceeding_bound_sequential_and_branch_2"),
         &["bounded(1)", "2", "above the bound of 1"],
     );
 
     expect_err(
         "alloc-bounded-callee-sum-exceed",
-        r#"
-module Main where
-  #[alloc("bounded(2)")]
-  two :: Int -> List Int
-  two x = Cons x (Cons x Nil)
-
-  #[alloc("bounded(2)")]
-  threeViaCallee :: Int -> List Int
-  threeViaCallee x = Cons x (two x)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_bounded_rejects_exceeding_bound_sequential_and_branch_3"),
         &["bounded(2)", "3", "above the bound of 2"],
     );
 }
@@ -169,258 +92,81 @@ module Main where
 fn alloc_bounded_forbids_unbounded_recursion_allocating_closures_and_unannotated_callees() {
     expect_err(
         "alloc-bounded-unbounded-recursion",
-        r#"
-module Main where
-  #[alloc("bounded(4)")]
-  repeat :: Int -> List Int
-  repeat n = if n <= 0 then Nil else Cons n (repeat (n - 1))
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_bounded_forbids_unbounded_recursion_allocating_closures_and_unannotated_callees"),
         &["bounded(4)", "unbounded recursion"],
     );
 
     expect_err(
         "alloc-bounded-allocating-closure",
-        r#"
-module Main where
-  #[alloc("bounded(4)")]
-  mkClo :: Int -> Int
-  mkClo x =
-    let f = \y -> Cons y Nil in
-    0
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_bounded_forbids_unbounded_recursion_allocating_closures_and_unannotated_callees_2"),
         &["bounded(4)", "allocating closure"],
     );
 
     expect_err(
         "alloc-bounded-unannotated-callee",
-        r#"
-module Main where
-  helper :: Int -> List Int
-  helper x = Cons x Nil
-
-  #[alloc("bounded(2)")]
-  caller :: Int -> List Int
-  caller x = helper x
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_bounded_forbids_unbounded_recursion_allocating_closures_and_unannotated_callees_3"),
         &["bounded(2)", "helper"],
     );
 
     expect_err(
         "alloc-bounded-bad-arg",
-        r#"
-module Main where
-  #[alloc("bounded(-1)")]
-  bad :: Int -> Int
-  bad x = x
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_bounded_forbids_unbounded_recursion_allocating_closures_and_unannotated_callees_4"),
         &["not an allocation bound"],
     );
 }
 
 // =========================================================================
-// `#[fip]` (fully in-place)
+// `#[alloc("in-place")]`
 // =========================================================================
 
 #[test]
-fn fip_accepts_in_place_list_tree_pair_value_niche_and_fip_no_alloc_callees() {
-    let src = r#"
-module Main where
-  data Pair where
-    MkPair :: Int -> Int -> Pair
-
-  data Tree where
-    Leaf :: Int -> Tree
-    Node :: Tree -> Int -> Tree -> Tree
-
-  #[repr(value)]
-  record Point where
-    px :: I64
-    py :: I64
-
-  #[repr(niche)]
-  data SmallOpt where
-    SNone :: SmallOpt
-    SSome :: U8 -> SmallOpt
-
-  #[no-alloc]
-  inc :: Int -> Int
-  inc x = x + 1
-
-  #[fip]
-  swapPair :: Pair -> Pair
-  swapPair (MkPair a b) = MkPair b a
-
-  #[fip]
-  incList :: List Int -> List Int
-  incList xs = case xs of
-    Nil -> Nil
-    Cons x rest -> Cons (inc x) (incList rest)
-
-  #[fip]
-  revAcc :: List Int -> List Int -> List Int
-  revAcc xs acc = case xs of
-    Nil -> acc
-    Cons x rest -> revAcc rest (Cons x acc)
-
-  #[fip]
-  mirror :: Tree -> Tree
-  mirror t = case t of
-    Leaf x -> Leaf (inc x)
-    Node l x r -> Node (mirror r) x (mirror l)
-
-  #[fip]
-  addPoints :: Point -> Point -> Point
-  addPoints a b = Point { px = wrapping-add-i64 a.px b.px, py = wrapping-add-i64 a.py b.py }
-
-  #[fip]
-  wrapSmall :: U8 -> SmallOpt
-  wrapSmall x = SSome x
-
-  #[fip]
-  doubleIncList :: List Int -> List Int
-  doubleIncList xs = incList (incList xs)
-
-  sumList :: List Int -> Int
-  sumList xs = case xs of
-    Nil -> 0
-    Cons x rest -> x + sumList rest
-
-  treeSum :: Tree -> Int
-  treeSum t = case t of
-    Leaf x -> x
-    Node l x r -> treeSum l + x + treeSum r
-
-  main :: Int
-  main =
-    let p = swapPair (MkPair 10 20) in
-    let pOk = case p of MkPair a b -> a == 20 && b == 10 in
-    let xs = revAcc (doubleIncList (Cons 1 (Cons 2 (Cons 3 Nil)))) Nil in
-    let t = mirror (Node (Leaf 1) 10 (Leaf 2)) in
-    let pt = addPoints (Point { px = 3, py = 4 }) (Point { px = 5, py = 6 }) in
-    let opt = wrapSmall 9 in
-    let optOk = case opt of SNone -> False; SSome v -> v == 9 in
-    if pOk && sumList xs == 12 && treeSum t == 15 && pt.px == 8 && pt.py == 10 && optOk then 0
-    else 1
-"#;
-    expect_ok("fip-valid-suite", src, 0);
+fn alloc_in_place_accepts_list_tree_pair_value_niche_and_in_place_no_alloc_callees() {
+    let src = common::cinch_corpus::source("alloc_fip_bounded", "alloc_in_place_accepts_list_tree_pair_value_niche_and_in_place_no_alloc_callees");
+    expect_ok("in-place-valid-suite", src, 0);
 }
 
 #[test]
-fn fip_rejects_fresh_alloc_excess_alloc_arity_mismatch_aliasing_closures_and_allocating_callees() {
+fn alloc_in_place_rejects_fresh_alloc_excess_alloc_arity_mismatch_aliasing_closures_and_allocating_callees() {
     // 1. Fresh constructor allocation without any destructured input.
     expect_err(
-        "fip-fresh-alloc",
-        r#"
-module Main where
-  #[fip]
-  freshCons :: Int -> List Int -> List Int
-  freshCons x xs = Cons x xs
-
-  main :: Int
-  main = 0
-"#,
-        &["#[fip]", "Cons"],
+        "in-place-fresh-alloc",
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_in_place_rejects_fresh_alloc_excess_alloc_arity_mismatch_aliasing_closures_and_allocating_callees"),
+        &["in-place", "Cons"],
     );
 
     // 2. Net positive allocation: 2 `Cons` allocations vs 1 reuse credit.
     expect_err(
-        "fip-net-positive",
-        r#"
-module Main where
-  #[fip]
-  dupHead :: List Int -> List Int
-  dupHead xs = case xs of
-    Nil -> Nil
-    Cons x rest -> Cons x (Cons x rest)
-
-  main :: Int
-  main = 0
-"#,
-        &["#[fip]", "Cons"],
+        "in-place-net-positive",
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_in_place_rejects_fresh_alloc_excess_alloc_arity_mismatch_aliasing_closures_and_allocating_callees_2"),
+        &["in-place", "Cons"],
     );
 
     // 3. Arity mismatch: 1-field credit cannot satisfy 2-field constructor.
     expect_err(
-        "fip-arity-mismatch",
-        r#"
-module Main where
-  data Box1 where
-    B1 :: Int -> Box1
-  data Box2 where
-    B2 :: Int -> Int -> Box2
-
-  #[fip]
-  grow :: Box1 -> Box2
-  grow b = case b of
-    B1 x -> B2 x x
-
-  main :: Int
-  main = 0
-"#,
-        &["#[fip]", "B2"],
+        "in-place-arity-mismatch",
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_in_place_rejects_fresh_alloc_excess_alloc_arity_mismatch_aliasing_closures_and_allocating_callees_3"),
+        &["in-place", "B2"],
     );
 
     // 4. Aliased/still-live scrutinee cannot grant a unique reuse credit.
     expect_err(
-        "fip-aliased-scrutinee",
-        r#"
-module Main where
-  #[fip]
-  keepAndCons :: List Int -> List Int
-  keepAndCons xs = case xs of
-    Nil -> Nil
-    Cons x _ -> Cons x xs
-
-  main :: Int
-  main = 0
-"#,
-        &["#[fip]", "Cons"],
+        "in-place-aliased-scrutinee",
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_in_place_rejects_fresh_alloc_excess_alloc_arity_mismatch_aliasing_closures_and_allocating_callees_4"),
+        &["in-place", "Cons"],
     );
 
-    // 5. Closure allocation is forbidden inside `#[fip]`.
+    // 5. Closure allocation is forbidden inside `#[alloc("in-place")]`.
     expect_err(
-        "fip-closure",
-        r#"
-module Main where
-  #[fip]
-  mkLam :: Int -> Int
-  mkLam x = let f = \y -> y + 1 in f x
-
-  main :: Int
-  main = 0
-"#,
-        &["#[fip]"],
+        "in-place-closure",
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_in_place_rejects_fresh_alloc_excess_alloc_arity_mismatch_aliasing_closures_and_allocating_callees_5"),
+        &["in-place"],
     );
 
-    // 6. Calling an allocating callee (`#[alloc("once")]`) is forbidden inside `#[fip]`.
+    // 6. Calling an allocating callee (`#[alloc("once")]`) is forbidden inside `#[alloc("in-place")]`.
     expect_err(
-        "fip-allocating-callee",
-        r#"
-module Main where
-  #[alloc("once")]
-  wrap :: Int -> List Int -> List Int
-  wrap x xs = Cons x xs
-
-  #[fip]
-  badCall :: Int -> List Int
-  badCall x = wrap x Nil
-
-  main :: Int
-  main = 0
-"#,
-        &["#[fip]", "wrap"],
+        "in-place-allocating-callee",
+        common::cinch_corpus::source("alloc_fip_bounded", "alloc_in_place_rejects_fresh_alloc_excess_alloc_arity_mismatch_aliasing_closures_and_allocating_callees_6"),
+        &["in-place", "wrap"],
     );
 }
 
@@ -429,26 +175,8 @@ module Main where
 // =========================================================================
 
 #[test]
-fn alloc_bounded_and_fip_record_interface_and_manifest_facts() {
-    let src = r#"
-module Main where
-  export makeTwo, incList
-
-  #[alloc("bounded(2)")]
-  makeTwo :: Bool -> Int -> List Int
-  makeTwo flag x =
-    if flag then Cons x (Cons (x + 1) Nil)
-    else Cons x Nil
-
-  #[fip]
-  incList :: List Int -> List Int
-  incList xs = case xs of
-    Nil -> Nil
-    Cons x rest -> Cons (x + 1) (incList rest)
-
-  main :: Int
-  main = 0
-"#;
+fn alloc_bounded_and_in_place_record_interface_and_manifest_facts() {
+    let src = common::cinch_corpus::source("alloc_fip_bounded", "alloc_bounded_and_in_place_record_interface_and_manifest_facts");
     expect_checks("iface-checks", src);
     let ifaces = check_source_interfaces(src, "Main.cinch").expect("interfaces");
     let main_iface = ifaces
@@ -467,15 +195,15 @@ module Main where
         bounded_fact.facts
     );
 
-    let fip_fact = main_iface
+    let in_place_fact = main_iface
         .assertions
         .iter()
         .find(|a| a.name == "incList")
         .expect("incList assertion in .cinchif");
     assert!(
-        fip_fact.facts.iter().any(|f| f == "fip"),
-        "expected fip in .cinchif assertions, got {:?}",
-        fip_fact.facts
+        in_place_fact.facts.iter().any(|f| f == "alloc=in-place"),
+        "expected alloc=in-place in .cinchif assertions, got {:?}",
+        in_place_fact.facts
     );
 
     // Check manifest emission via `drive_with_profile`.
@@ -496,29 +224,311 @@ module Main where
         "manifest missing alloc=bounded(2): {manifest}"
     );
     assert!(
-        manifest.contains("\"attribute\":\"fip\""),
-        "manifest missing fip: {manifest}"
+        manifest.contains("\"attribute\":\"alloc=in-place\""),
+        "manifest missing alloc=in-place: {manifest}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn wide_module_retains_exact_safety_facts_and_lexical_shadowing() {
-    // Cross the wide-registration cutoff. Mix annotated and unannotated
-    // definitions and export in reverse order to exercise canonicalization.
-    let mut src = String::from("module Main where\n");
-    for i in (0..300).rev() {
-        src.push_str(&format!("  export f{i:03}\n"));
-    }
-    for i in 0..300 {
-        if i % 3 == 0 {
-            src.push_str("  #[no-raw-ptr]\n  #[no-alloc]\n");
-        }
-        src.push_str(&format!("  f{i:03} :: Int -> Int\n  f{i:03} x = x\n"));
-    }
-    src.push_str(
-        "  #[alloc(\"bounded(0)\")]\n  caller :: Int -> Int\n  caller f001 = f000 (f297 f001)\n  main :: Int\n  main = f299 (caller 0)\n",
+fn no_alloc_accepts_checked_static_constructors_and_rejects_heap_construction() {
+    expect_ok("static-nullary-constructors", common::cinch_corpus::source("alloc_fip_bounded", "no_alloc_accepts_checked_static_constructors_and_rejects_heap_construction"), 0);
+    expect_err("heap-constructor-still-allocates", common::cinch_corpus::source("alloc_fip_bounded", "no_alloc_accepts_checked_static_constructors_and_rejects_heap_construction_2"), &["no-allocation", "Payload"]);
+}
+
+#[test]
+fn issue_328_in_place_call_site_uniqueness_and_bounded_alloc() {
+    expect_err(
+        "issue-328-shared-arg-in-place-grow",
+        common::cinch_corpus::source("alloc_fip_bounded", "issue_328_shared_arg_in_place_grow"),
+        &["aliased"],
     );
+    expect_err(
+        "issue-328-bounded-shared-local-in-place",
+        common::cinch_corpus::source("alloc_fip_bounded", "issue_328_bounded_shared_local_in_place"),
+        &["shared"],
+    );
+    expect_err(
+        "issue-328-bounded-unrestricted-param-in-place",
+        common::cinch_corpus::source("alloc_fip_bounded", "issue_328_bounded_unrestricted_param_in_place"),
+        &["shared"],
+    );
+    expect_ok(
+        "issue-328-bounded-unique-fresh-in-place",
+        common::cinch_corpus::source("alloc_fip_bounded", "issue_328_bounded_unique_fresh_in_place"),
+        0,
+    );
+}
+
+#[test]
+fn issue_340_bounded_rejects_linear_param_and_fresh_outer_with_shared_tail() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    expect_err(
+        "issue-340-linear-param-in-bounded",
+        common::cinch_corpus::source("alloc_fip_bounded", "issue_340_linear_param_in_bounded"),
+        &["shared"],
+    );
+    expect_err(
+        "issue-340-fresh-outer-shared-tail",
+        common::cinch_corpus::source(
+            "alloc_fip_bounded",
+            "issue_340_fresh_outer_shared_tail_in_bounded",
+        ),
+        &["shared"],
+    );
+    expect_err(
+        "issue-340-let-fresh-outer-shared-tail",
+        common::cinch_corpus::source(
+            "alloc_fip_bounded",
+            "issue_340_let_fresh_outer_shared_tail_in_bounded",
+        ),
+        &["shared"],
+    );
+}
+
+#[test]
+fn issue_339_nested_call_moves_last_use_without_extra_dup() {
+    for case in ["issue_339_nested_call_param_move", "issue_339_nested_call_let_move"] {
+        let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+        if common::external_frontend::configured().unwrap().is_none() {
+            expect_ok(case, src, 0);
+            continue;
+        }
+        assert_eq!(header_blocks(case), 1000, "{case}");
+    }
+}
+
+// Count live and subsequently freed blocks together. A replacement node
+// followed by a drop still spends the caller's allocation budget.
+fn header_blocks(case: &str) -> usize {
+    let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+    let dir = write_project(&[("Main.cinch", src)]);
+    let exe = dir.join("program");
+    assert_eq!(
+        common::build_executable_with_profile(
+            &dir,
+            "Main.cinch",
+            &exe,
+            &TargetProfile::native(),
+        )
+        .expect("build executable"),
+        0
+    );
+    let output = std::process::Command::new(&exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .env("CINCH_ALLOC_STATS", "1")
+        .output()
+        .expect("run executable");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && log.contains("leaked=0"),
+        "{case}: unexpected exit or leak: {log}"
+    );
+    let blocks: usize = log
+        .split_once("header-blocks=")
+        .expect("header-blocks stat")
+        .1
+        .split_whitespace()
+        .next()
+        .expect("header-blocks count")
+        .parse()
+        .expect("parse header-blocks");
+    common::cleanup(&dir);
+    blocks
+}
+
+/// CT-197 (#265): path-sensitive `#[alloc("no-alloc-on-ok")]` and
+/// `#[alloc("bounded-on-ok(n)")]` contracts accept error-only allocations and
+/// zero-alloc tail loops, while rejecting shared-prefix allocations, reentrant
+/// self-calls, all-error functions, and unverified callees on the Ok path.
+#[test]
+fn ct197_path_sensitive_alloc_on_ok_contracts() {
+    let ok_src = common::cinch_corpus::source(
+        "alloc_fip_bounded",
+        "ct197_no_alloc_on_ok_accepts_err_alloc_and_loop",
+    );
+    expect_ok("ct197_ok", ok_src, 0);
+
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+
+    for (case, needle) in [
+        ("ct197_rejects_shared_prefix_alloc", "above the bound of 0"),
+        ("ct197_rejects_reentrant_self_call", "reentrant recursive call"),
+        ("ct197_rejects_all_error_function", "reachable non-error return path"),
+        ("ct197_rejects_unverified_callee_on_ok", "no verified allocation bound"),
+    ] {
+        expect_err(
+            case,
+            common::cinch_corpus::source("alloc_fip_bounded", case),
+            &[needle],
+        );
+    }
+}
+
+#[test]
+fn ct215_bounded_checks_every_alias_across_branches_and_calls() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    for case in [
+        "ct215_if_alias",
+        "ct215_case_alias",
+        "ct215_condition",
+        "ct215_tuple",
+        "ct215_bounded_on_ok",
+        "ct215_alias_helper",
+        "ct215_long_chain",
+        "ct215_rotating_arguments",
+    ] {
+        let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+        expect_err(case, src, &["in-place", "shared"]);
+    }
+}
+
+#[test]
+fn ct215_retained_aliases_cannot_pay_for_in_place_updates() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    for (case, diagnostic) in [
+        ("ct215_in_place", "aliased"),
+        ("ct215_as_pattern", "aliased"),
+        ("ct215_match_credit", "reuse credit"),
+        ("ct215_cow_alias", "aliased"),
+    ] {
+        let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+        expect_err(case, src, &["in-place", diagnostic]);
+    }
+}
+
+#[test]
+fn ct215_consuming_and_retained_inputs_have_different_costs() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    // Both programs build 257 nodes. Keeping the original list live
+    // requires an additional node per element to preserve its old values.
+    assert_eq!(header_blocks("ct215_consume"), 257);
+    assert_eq!(header_blocks("ct215_retain"), 514);
+}
+
+#[test]
+fn ct215_exclusive_uses_respect_the_declared_bound_after_specialization() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    // One new list cell and the result pair. Specializing the consumer
+    // must not materialize the list cell both at entry and inside a clone.
+    let blocks = header_blocks("ct215_exclusive");
+    assert!(blocks <= 2, "bounded(2) allocated {blocks} blocks");
+}
+
+#[test]
+fn ct215_fresh_choices_respect_the_declared_bound() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    // Both arms are exercised once, each with a one-block budget.
+    let blocks = header_blocks("ct215_fresh_choices");
+    assert!(blocks <= 2, "two bounded(1) calls allocated {blocks} blocks");
+}
+
+#[test]
+fn ct215_only_the_selected_list_requires_ownership() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    // The Boolean controls the choice and cannot alias a list cell.
+    let case = "ct215_select_shared";
+    let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+    expect_err(case, src, &["in-place", "argument 1", "shared"]);
+
+    // A nonempty result in ordinary and unboxed sum-result contexts,
+    // with an intervening empty result that must release the unused list.
+    let blocks = header_blocks("ct215_select_owner");
+    assert!(blocks <= 3, "three bounded(1) calls allocated {blocks} blocks");
+
+    // The local handoff must preserve a caller's separate reference.
+    let blocks = header_blocks("ct215_select_retained");
+    assert!(blocks <= 4, "two inputs and their copies allocated {blocks} blocks");
+}
+
+#[test]
+fn ct215_guard_failure_keeps_fallback_inputs_live_and_spends_budget() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    for (case, diagnostic) in [
+        ("ct215_guard_alias", "shared"),
+        ("ct215_guard_on_ok", "shared"),
+        ("ct215_guard_in_place", "aliased"),
+        ("ct215_guard_cost", "above the bound of 1"),
+        ("ct215_guard_clause", "aliased"),
+        ("ct215_guard_clause_cost", "above the bound of 2"),
+    ] {
+        let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+        expect_err(case, src, &[diagnostic]);
+    }
+
+    // Only the guard can fall through. After it succeeds, the selected
+    // body can consume the list that the fallback would have returned.
+    let blocks = header_blocks("ct215_guard_exclusive");
+    assert!(blocks <= 2, "two bounded(1) calls allocated {blocks} blocks");
+}
+
+#[test]
+fn ct215_selection_needs_a_proven_last_use_at_the_call() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    for case in [
+        "ct215_choice_live",
+        "ct215_choice_computed",
+        "ct215_choice_multiple",
+        "ct215_choice_tuple",
+    ] {
+        let src = common::cinch_corpus::source("alloc_fip_bounded", case);
+        expect_err(case, src, &["in-place", "shared"]);
+    }
+}
+
+#[test]
+fn ct215_selected_consumers_reuse_the_tail_as_well_as_the_head() {
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    // A one-node list hides a copied tail when the sum-result worker
+    // returns the head in registers. Two nodes expose that extra copy.
+    for case in [
+        "ct215_choice_integer_case",
+        "ct215_choice_local",
+        "ct215_choice_multiarg",
+        "ct215_choice_scrutinee",
+    ] {
+        let blocks = header_blocks(case);
+        assert!(blocks <= 2, "{case}: bounded(2) allocated {blocks} blocks");
+    }
+}
+
+#[test]
+fn wide_module_retains_exact_safety_facts_and_lexical_shadowing() {
+    use common::cinch_corpus::{fill, source};
+    let template = |case| source("alloc_fip_bounded", case);
+    let mut exports = String::new();
+    let mut definitions = String::new();
+    for i in 0..300 {
+        exports.push_str(&fill(template("wide_export"), &[("index", &format!("{:03}", 299 - i))]));
+        let attrs = if i % 3 == 0 { template("wide_attributes") } else { "" };
+        definitions.push_str(&fill(template("wide_definition"), &[
+            ("attributes", attrs), ("index", &format!("{i:03}")),
+        ]));
+    }
+    let src = fill(template("wide_module"), &[("exports", &exports), ("definitions", &definitions)]);
     let interfaces = check_source_interfaces(&src, "Main.cinch").expect("wide module");
     let main = interfaces.iter().find(|i| i.module == "Main").unwrap();
     assert_eq!(main.assertions.len(), 100);

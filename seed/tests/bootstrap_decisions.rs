@@ -4,15 +4,15 @@ mod common;
 #[test]
 fn core_decisions_recheck_tests_constructor_authority_and_branch_evidence() {
     let dir = common::project("core_decisions", &[
-        ("Cinch.Type.cinch", include_str!("../../compiler/Cinch.Type.cinch")),
-        ("Cinch.Core.cinch", include_str!("../../compiler/Cinch.Core.cinch")),
-        ("Cinch.Kinds.cinch", include_str!("../../compiler/Cinch.Kinds.cinch")),
-        ("Cinch.Global.cinch", include_str!("../../compiler/Cinch.Global.cinch")),
-        ("Cinch.Instance.cinch", include_str!("../../compiler/Cinch.Instance.cinch")),
-        ("Cinch.Typing.cinch", include_str!("../../compiler/Cinch.Typing.cinch")),
+        ("cinch/type.cinch", include_str!("../../compiler/cinch/type.cinch")),
+        ("cinch/core.cinch", include_str!("../../compiler/cinch/core.cinch")),
+        ("cinch/kinds.cinch", include_str!("../../compiler/cinch/kinds.cinch")),
+        ("cinch/global.cinch", include_str!("../../compiler/cinch/global.cinch")),
+        ("cinch/instance.cinch", include_str!("../../compiler/cinch/instance.cinch")),
+        ("cinch/typing.cinch", include_str!("../../compiler/cinch/typing.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.Decisions.cinch")),
     ]);
-    let exe = common::build(&dir, "Main.cinch", "core-decisions")
+    let exe = common::build_executable(&dir, "Main.cinch", "core-decisions")
         .expect("build fixed-semantics decision checker");
     for size in [0, 1, 17, 129, 4096] {
         std::fs::write(dir.join("nonce.txt"), vec![b'x'; size]).unwrap();

@@ -38,13 +38,287 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::Hash;
 
+/// Lock-free-read 4-byte interned string handle.
+///
+/// Strings are stored in an append-only 2-level slab table (up to 1,048,576
+/// unique entries) so `as_str()` / `Deref<Target = str>` is two array loads
+/// with zero locking and zero `unsafe`. `Ord` and `Hash` delegate to `str` so
+/// `BTreeMap`/`HashMap` ordering and `Borrow<str>` lookups behave identically
+/// to `String`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InternedStr(u32);
+
+impl InternedStr {
+    const SLAB_SHIFT: u32 = 10;
+    const SLAB_LEN: usize = 1 << Self::SLAB_SHIFT;
+    const SLAB_MASK: usize = Self::SLAB_LEN - 1;
+    const MAX_SLABS: usize = 1024;
+
+    fn slabs() -> &'static [std::sync::OnceLock<Box<[std::sync::OnceLock<&'static str>; Self::SLAB_LEN]>>; Self::MAX_SLABS] {
+        static SLABS: [std::sync::OnceLock<Box<[std::sync::OnceLock<&'static str>; 1024]>>; 1024] =
+            [const { std::sync::OnceLock::new() }; 1024];
+        &SLABS
+    }
+
+    #[crate::grows_stack]
+    pub fn intern(s: &str) -> Self {
+        struct Table {
+            map: HashMap<&'static str, u32>,
+            next: u32,
+        }
+        static TABLE: std::sync::OnceLock<std::sync::Mutex<Table>> = std::sync::OnceLock::new();
+        let mutex = TABLE.get_or_init(|| {
+            std::sync::Mutex::new(Table {
+                map: HashMap::with_capacity(4096),
+                next: 0,
+            })
+        });
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = guard.map.get(s) {
+            return Self(id);
+        }
+        let id = guard.next;
+        let slab_idx = (id >> Self::SLAB_SHIFT) as usize;
+        let slot_idx = (id as usize) & Self::SLAB_MASK;
+        assert!(slab_idx < Self::MAX_SLABS, "InternedStr table exhausted (>1M unique symbols)");
+        let leaked: &'static str = Box::leak(s.to_owned().into_boxed_str());
+        let slab = Self::slabs()[slab_idx].get_or_init(|| {
+            let mut v = Vec::with_capacity(Self::SLAB_LEN);
+            for _ in 0..Self::SLAB_LEN {
+                v.push(std::sync::OnceLock::new());
+            }
+            v.into_boxed_slice().try_into().ok().unwrap()
+        });
+        let _ = slab[slot_idx].set(leaked);
+        guard.map.insert(leaked, id);
+        guard.next = id + 1;
+        Self(id)
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        let slab_idx = (self.0 >> Self::SLAB_SHIFT) as usize;
+        let slot_idx = (self.0 as usize) & Self::SLAB_MASK;
+        Self::slabs()[slab_idx]
+            .get()
+            .expect("valid InternedStr slab")
+            [slot_idx]
+            .get()
+            .expect("valid InternedStr slot")
+    }
+}
+
+impl Default for InternedStr {
+    fn default() -> Self {
+        Self::intern("")
+    }
+}
+
+impl std::ops::Deref for InternedStr {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for InternedStr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for InternedStr {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Hash for InternedStr {
+    #[inline]
+    #[crate::grows_stack]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl PartialOrd for InternedStr {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for InternedStr {
+    #[inline]
+    #[crate::grows_stack]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if self.0 == other.0 {
+            std::cmp::Ordering::Equal
+        } else {
+            self.as_str().cmp(other.as_str())
+        }
+    }
+}
+
+impl fmt::Display for InternedStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for InternedStr {
+    #[crate::grows_stack]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl From<&str> for InternedStr {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self::intern(s)
+    }
+}
+
+impl From<String> for InternedStr {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self::intern(&s)
+    }
+}
+
+impl From<&String> for InternedStr {
+    #[inline]
+    fn from(s: &String) -> Self {
+        Self::intern(s)
+    }
+}
+
+impl PartialEq<str> for InternedStr {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for InternedStr {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for InternedStr {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<InternedStr> for String {
+    #[inline]
+    fn eq(&self, other: &InternedStr) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<InternedStr> for &str {
+    #[inline]
+    fn eq(&self, other: &InternedStr) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl From<InternedStr> for String {
+    #[inline]
+    fn from(s: InternedStr) -> Self {
+        s.as_str().to_owned()
+    }
+}
+
+impl serde::Serialize for InternedStr {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
 /// A resolved code generation unit name, e.g. `"Prelude.natAdd"`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct GlobalId(pub String);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct GlobalId { symbol: InternedStr }
+
+/// Borrowed view of a definition-site name. Modules can contain separators,
+/// so only the final dot separates the member. Builtins and entry points
+/// without a module have no qualified view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct QualifiedName<'a> {
+    pub module: &'a str,
+    pub member: &'a str,
+}
+
+impl<'a> QualifiedName<'a> {
+    pub fn parse(symbol: &'a str) -> Option<Self> {
+        let (module, member) = symbol.rsplit_once('.')?;
+        (!module.is_empty() && !member.is_empty()).then_some(Self { module, member })
+    }
+}
+
+impl GlobalId {
+    #[inline]
+    pub const fn from_interned(symbol: InternedStr) -> Self {
+        Self { symbol }
+    }
+
+    #[inline]
+    pub const fn symbol(self) -> InternedStr {
+        self.symbol
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        self.symbol.as_str()
+    }
+
+    pub fn from_parts(module: &str, member: &str) -> Self {
+        Self::new(format!("{module}.{member}"))
+    }
+
+    #[inline]
+    pub fn qualified(self) -> Option<QualifiedName<'static>> {
+        QualifiedName::parse(self.symbol.as_str())
+    }
+
+    #[inline]
+    pub fn parts(self) -> Option<(&'static str, &'static str)> {
+        self.qualified().map(|name| (name.module, name.member))
+    }
+
+    #[inline]
+    #[crate::grows_stack]
+    pub fn new(s: impl AsRef<str>) -> Self {
+        Self::from_interned(InternedStr::intern(s.as_ref()))
+    }
+}
+
+impl From<String> for GlobalId {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self::from_interned(InternedStr::intern(&s))
+    }
+}
+
+impl From<&str> for GlobalId {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self::from_interned(InternedStr::intern(s))
+    }
+}
 
 impl fmt::Display for GlobalId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
+        write!(f, "{}", self.symbol)
     }
 }
 
@@ -67,6 +341,141 @@ pub(crate) fn symbol_in_modules<S: Borrow<str> + Eq + Hash>(
 /// A local binder identity, unique within a function body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LocalId(pub usize);
+
+/// Compact 8-byte vector wrapper (`Option<Box<Vec<T>>>`) used in large `Core`
+/// variants so `sizeof(Core)` stays small while empty vectors allocate nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CompactVec<T>(Option<Box<Vec<T>>>);
+
+impl<T> Default for CompactVec<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<T> CompactVec<T> {
+    #[crate::grows_stack]
+    pub fn new() -> Self {
+        Self(None)
+    }
+
+    #[crate::grows_stack]
+    pub fn push(&mut self, value: T) {
+        self.0.get_or_insert_with(|| Box::new(Vec::new())).push(value);
+    }
+
+    #[crate::grows_stack]
+    pub fn pop(&mut self) -> Option<T> {
+        self.0.as_mut().and_then(|v| v.pop())
+    }
+
+    pub fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    pub fn retain<F: FnMut(&T) -> bool>(&mut self, f: F) {
+        if let Some(v) = self.0.as_mut() {
+            v.retain(f);
+            if v.is_empty() {
+                self.0 = None;
+            }
+        }
+    }
+
+    pub fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let mut iter = iter.into_iter();
+        if let Some(first) = iter.next() {
+            let v = self.0.get_or_insert_with(|| Box::new(Vec::new()));
+            v.push(first);
+            v.extend(iter);
+        }
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.0.as_deref().map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.0.as_deref_mut().map(Vec::as_mut_slice).unwrap_or(&mut [])
+    }
+
+    pub fn into_vec(self) -> Vec<T> {
+        self.0.map(|b| *b).unwrap_or_default()
+    }
+
+    #[crate::grows_stack]
+    pub fn shrink_to_fit(&mut self) {
+        if let Some(v) = self.0.as_mut() {
+            if v.is_empty() {
+                self.0 = None;
+            } else {
+                v.shrink_to_fit();
+            }
+        }
+    }
+
+    #[crate::grows_stack]
+    pub fn reserve(&mut self, additional: usize) {
+        if additional > 0 {
+            self.0.get_or_insert_with(|| Box::new(Vec::new())).reserve(additional);
+        }
+    }
+}
+
+impl<T> From<Vec<T>> for CompactVec<T> {
+    fn from(v: Vec<T>) -> Self {
+        if v.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(v)))
+        }
+    }
+}
+
+impl<T> FromIterator<T> for CompactVec<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let v: Vec<T> = iter.into_iter().collect();
+        Self::from(v)
+    }
+}
+
+impl<T> std::ops::Deref for CompactVec<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T> std::ops::DerefMut for CompactVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        self.as_mut_slice()
+    }
+}
+
+impl<T> IntoIterator for CompactVec<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+    #[crate::grows_stack]
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a CompactVec<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut CompactVec<T> {
+    type Item = &'a mut T;
+    type IntoIter = std::slice::IterMut<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
 
 /// A join point identity, unique within a function body and disjoint from
 /// the local ids (a join is not a value and cannot be passed, stored or
@@ -191,6 +600,23 @@ impl WordOp {
             WordOp::Sub => "Sub",
             WordOp::NanCanon => "NanCanon",
         }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "TestMask" => WordOp::TestMask,
+            "TagOr" => WordOp::TagOr,
+            "Untag" => WordOp::Untag,
+            "And" => WordOp::And,
+            "Or" => WordOp::Or,
+            "Shl" => WordOp::Shl,
+            "Shr" => WordOp::Shr,
+            "Ushr" => WordOp::Ushr,
+            "Add" => WordOp::Add,
+            "Sub" => WordOp::Sub,
+            "NanCanon" => WordOp::NanCanon,
+            _ => return None,
+        })
     }
 }
 
@@ -317,6 +743,10 @@ pub enum NatOp {
     FromU128,
     /// `natToU128`: value as a `U128`; the caller proves it fits.
     ToU128,
+    /// Number of 64-bit magnitude words, with the sign of the value.
+    WordCount,
+    /// Zero-extended absolute magnitude in little-endian word order.
+    WordAt,
 }
 
 impl NatOp {
@@ -332,22 +762,26 @@ impl NatOp {
             NatOp::ToI64 => "ToI64",
             NatOp::FromU128 => "FromU128",
             NatOp::ToU128 => "ToU128",
+            NatOp::WordCount => "WordCount",
+            NatOp::WordAt => "WordAt",
         }
     }
 
     /// The runtime extern this operation is emitted against.
     pub fn extern_name(self) -> &'static str {
         match self {
-            NatOp::Add => "cinch_nat_add",
-            NatOp::Sub => "cinch_nat_sub",
+            NatOp::Add => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::NatAdd.descriptor().runtime.descriptor().symbol,
+            NatOp::Sub => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::NatSub.descriptor().runtime.descriptor().symbol,
             NatOp::Mul => "cinch_nat_mul",
             NatOp::Div => "cinch_nat_div",
             NatOp::Rem => "cinch_nat_rem",
-            NatOp::Cmp => "cinch_nat_cmp",
-            NatOp::FromI64 => "cinch_nat_from_i64",
-            NatOp::ToI64 => "cinch_nat_to_i64",
+            NatOp::Cmp => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::NatCmp.descriptor().runtime.descriptor().symbol,
+            NatOp::FromI64 => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::NatFromI64.descriptor().runtime.descriptor().symbol,
+            NatOp::ToI64 => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::NatToI64.descriptor().runtime.descriptor().symbol,
             NatOp::FromU128 => "cinch_nat_from_u128",
             NatOp::ToU128 => "cinch_nat_to_u128",
+            NatOp::WordCount => "cinch_nat_word_count",
+            NatOp::WordAt => "cinch_nat_word_at",
         }
     }
 }
@@ -380,6 +814,10 @@ pub enum IntOp {
     FromI128,
     /// `intToI128`: value as an `I128`; the caller proves it fits.
     ToI128,
+    /// Number of 64-bit magnitude words, with the sign of the value.
+    WordCount,
+    /// Zero-extended absolute magnitude in little-endian word order.
+    WordAt,
 }
 
 impl IntOp {
@@ -398,6 +836,8 @@ impl IntOp {
             IntOp::ToNat => "ToNat",
             IntOp::FromI128 => "FromI128",
             IntOp::ToI128 => "ToI128",
+            IntOp::WordCount => "WordCount",
+            IntOp::WordAt => "WordAt",
         }
     }
 
@@ -417,6 +857,8 @@ impl IntOp {
             IntOp::ToNat => "cinch_int_to_nat",
             IntOp::FromI128 => "cinch_int_from_i128",
             IntOp::ToI128 => "cinch_int_to_i128",
+            IntOp::WordCount => "cinch_int_word_count",
+            IntOp::WordAt => "cinch_int_word_at",
         }
     }
 }
@@ -453,6 +895,9 @@ pub enum BytesOp {
     /// `bytesCompare :: Bytes -> Bytes -> I64`: the lexicographic order
     /// of the two buffers' contents as -1/0/1, read in place.
     Compare,
+    /// `bytesEq :: Bytes -> Bytes -> Bool`: fast-path byte-buffer
+    /// equality checking pointer identity and length first, read in place.
+    Eq,
     /// `bytesLenI64 :: Bytes -> I64`: buffer length as an unboxed `I64`.
     LenI64,
     /// `bytesGetU8 :: Bytes -> Nat -> U8`: unboxed byte read at `Nat` index.
@@ -499,6 +944,7 @@ impl BytesOp {
             BytesOp::Data => "Data",
             BytesOp::Copy => "Copy",
             BytesOp::Compare => "Compare",
+            BytesOp::Eq => "Eq",
             BytesOp::LenI64 => "LenI64",
             BytesOp::GetU8 => "GetU8",
             BytesOp::SetU8 => "SetU8",
@@ -522,20 +968,21 @@ impl BytesOp {
     /// The runtime extern this operation is emitted against.
     pub fn extern_name(self) -> &'static str {
         match self {
-            BytesOp::New => "cinch_bytes_new",
-            BytesOp::Len | BytesOp::LenI64 => "cinch_bytes_len",
-            BytesOp::Get
-            | BytesOp::GetU8
-            | BytesOp::GetU8At
+            BytesOp::New => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::BytesNew.descriptor().runtime.descriptor().symbol,
+            BytesOp::Len => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::BytesLen.descriptor().runtime.descriptor().symbol,
+            BytesOp::LenI64 => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::BytesLenI64.descriptor().runtime.descriptor().symbol,
+            BytesOp::Get => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::BytesGet.descriptor().runtime.descriptor().symbol,
+            BytesOp::Set => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::BytesSet.descriptor().runtime.descriptor().symbol,
+            BytesOp::GetU8At => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::BytesGetU8At.descriptor().runtime.descriptor().symbol,
+            BytesOp::SetU8At => crate::runtime_abi::source_manifest::RuntimeBuiltinOperation::BytesSetU8At.descriptor().runtime.descriptor().symbol,
+            BytesOp::GetU8
             | BytesOp::LoadLe32
             | BytesOp::LoadLe32At
             | BytesOp::LoadLe64
             | BytesOp::LoadLe64At
             | BytesOp::LoadU128
             | BytesOp::LoadU128At => "cinch_bytes_get",
-            BytesOp::Set
-            | BytesOp::SetU8
-            | BytesOp::SetU8At
+            BytesOp::SetU8
             | BytesOp::StoreLe32
             | BytesOp::StoreLe32At
             | BytesOp::StoreLe64
@@ -545,65 +992,26 @@ impl BytesOp {
             BytesOp::Data => "cinch_bytes_data",
             BytesOp::Copy => "cinch_bytes_copy",
             BytesOp::Compare => "cinch_bytes_compare",
-        }
-    }
-}
-
-/// The UTF-8 string operations on `Bytes` buffers (`cinch.runtime.utf8*`;
-/// runtime ABI, `cinch_utf8_*` over `seed/runtime/src/string.rs`). The
-/// surface `String` library is defined over these.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum Utf8Op {
-    /// `utf8Validate :: Bytes -> Bool`: whether the buffer is valid UTF-8.
-    Validate,
-    /// `utf8CountChars :: Bytes -> Nat`: the number of Unicode scalar
-    /// values in a valid buffer (a malformed buffer faults).
-    CountChars,
-    /// `utf8DecodeAt :: Bytes -> Nat -> Option (Char, Nat)`: the scalar
-    /// value at a byte index and the byte width it occupies; `None` at
-    /// end of buffer or a non-boundary index.
-    DecodeAt,
-    /// `utf8Encode :: Char -> Bytes`: the buffer holding one encoded
-    /// scalar value.
-    Encode,
-}
-
-impl Utf8Op {
-    fn name(self) -> &'static str {
-        match self {
-            Utf8Op::Validate => "Validate",
-            Utf8Op::CountChars => "CountChars",
-            Utf8Op::DecodeAt => "DecodeAt",
-            Utf8Op::Encode => "Encode",
-        }
-    }
-
-    /// The runtime extern this operation is emitted against.
-    pub fn extern_name(self) -> &'static str {
-        match self {
-            Utf8Op::Validate => "cinch_utf8_validate",
-            Utf8Op::CountChars => "cinch_utf8_count_chars",
-            Utf8Op::DecodeAt => "cinch_utf8_decode_at",
-            Utf8Op::Encode => "cinch_utf8_encode",
+            BytesOp::Eq => "cinch_bytes_eq",
         }
     }
 }
 
 /// Interned symbol operations (`cinch.runtime.sym*`; runtime ABI,
-/// `cinch_sym_*` over `seed/runtime/src/sym.rs`). `Sym` is a one-word
+/// `cinch_sym_*` over `seed/runtime/src/sym.rs`). `Symbol` is a one-word
 /// handle to a process-wide interned name cell (primitive types
 /// specification section 9): `Eq` is the identity pointer test and
 /// `Cmp` orders by the name's bytes (never by cell address), so the
 /// order is deterministic across runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SymOp {
-    /// `symIntern :: Bytes -> Sym`: the cell for the buffer's name.
+    /// `symIntern :: Bytes -> Symbol`: the cell for the buffer's name.
     Intern,
-    /// `symName :: Sym -> Bytes`: a fresh buffer holding the name.
+    /// `symName :: Symbol -> Bytes`: a fresh buffer holding the name.
     Name,
-    /// `symEq :: Sym -> Sym -> Bool`: identity (the same cell).
+    /// `symEq :: Symbol -> Symbol -> Bool`: identity (the same cell).
     Eq,
-    /// `symCmp :: Sym -> Sym -> I64`: the raw -1, 0 or 1 of the
+    /// `symCmp :: Symbol -> Symbol -> I64`: the raw -1, 0 or 1 of the
     /// lexicographic name order (`natCmp`'s convention).
     Cmp,
 }
@@ -639,19 +1047,6 @@ pub enum TextOp {
     /// `textSha256 :: Bytes -> Bytes`: the SHA-256 digest of a buffer
     /// as a fresh 32-byte buffer (content identity).
     Sha256,
-    /// `textSha512 :: Bytes -> Bytes`: the SHA-512 digest (FIPS 180-4)
-    /// as a fresh 64-byte buffer.
-    Sha512,
-    /// `textSha1 :: Bytes -> Bytes`: the SHA-1 digest (FIPS 180-1) as a
-    /// fresh 20-byte buffer (legacy content identity).
-    Sha1,
-    /// `textMd5 :: Bytes -> Bytes`: the MD5 digest (RFC 1321) as a
-    /// fresh 16-byte buffer (legacy content identity).
-    Md5,
-    /// `textHmacSha256 :: Bytes -> Bytes -> Bytes`: HMAC-SHA-256
-    /// (RFC 2104) of the message under the key as a fresh 32-byte
-    /// buffer.
-    HmacSha256,
     /// `textF64ToDecimal :: F64 -> Bytes`: one float's shortest
     /// round-trip decimal text (the canonical number formatting).
     F64ToDecimal,
@@ -664,10 +1059,6 @@ impl TextOp {
     fn name(self) -> &'static str {
         match self {
             TextOp::Sha256 => "Sha256",
-            TextOp::Sha512 => "Sha512",
-            TextOp::Sha1 => "Sha1",
-            TextOp::Md5 => "Md5",
-            TextOp::HmacSha256 => "HmacSha256",
             TextOp::F64ToDecimal => "F64ToDecimal",
             TextOp::F64FromDecimal => "F64FromDecimal",
         }
@@ -677,10 +1068,6 @@ impl TextOp {
     pub fn extern_name(self) -> &'static str {
         match self {
             TextOp::Sha256 => "cinch_text_sha256",
-            TextOp::Sha512 => "cinch_text_sha512",
-            TextOp::Sha1 => "cinch_text_sha1",
-            TextOp::Md5 => "cinch_text_md5",
-            TextOp::HmacSha256 => "cinch_text_hmac_sha256",
             TextOp::F64ToDecimal => "cinch_text_f64_to_decimal",
             TextOp::F64FromDecimal => "cinch_text_f64_from_decimal",
         }
@@ -709,6 +1096,44 @@ pub enum PlatformOp {
     /// `fsTempDir :: Unit -> Bytes`: the platform temp directory as a
     /// `Bytes` path.
     FsTempDir,
+    /// `envGet :: Bytes -> Result I64 Bytes`: look up an environment variable.
+    EnvGet,
+    /// `envSet :: Bytes -> Bytes -> Result I64 Unit`: set an environment variable.
+    EnvSet,
+    /// `envUnset :: Bytes -> Result I64 Unit`: unset an environment variable.
+    EnvUnset,
+    /// `envList :: Unit -> Result I64 Bytes`: sorted NUL-separated `KEY=VALUE` entries.
+    EnvList,
+    /// `fsOpen :: Bytes -> I64 -> I64 -> Result I64 I64`: open a streaming file handle.
+    FsOpen,
+    /// `fsFileRead :: I64 -> Nat -> Result I64 Bytes`: read up to `max` bytes from a file handle.
+    FsFileRead,
+    /// `fsFileWrite :: I64 -> Bytes -> Result I64 Nat`: write bytes to a file handle.
+    FsFileWrite,
+    /// `fsFileSeek :: I64 -> I64 -> I64 -> Result I64 I64`: seek a file handle.
+    FsFileSeek,
+    /// `fsFileReadAt :: I64 -> I64 -> Nat -> Result I64 Bytes`: positional read without advancing cursor.
+    FsFileReadAt,
+    /// `fsFileFlush :: I64 -> Result I64 Unit`: sync file handle data to storage.
+    FsFileFlush,
+    /// `fsFileTruncate :: I64 -> I64 -> Result I64 Unit`: truncate/extend an open file handle.
+    FsFileTruncate,
+    /// `fsFileClose :: I64 -> Result I64 Unit`: close a live file handle.
+    FsFileClose,
+    /// `fsStatExt :: Bytes -> Bool -> Result I64 Bytes`: 32-byte LE extended stat/lstat record.
+    FsStatExt,
+    /// `fsSymlink :: Bytes -> Bytes -> Result I64 Unit`: create a symbolic link.
+    FsSymlink,
+    /// `fsReadlink :: Bytes -> Result I64 Bytes`: read a symbolic link target.
+    FsReadlink,
+    /// `fsChmod :: Bytes -> I64 -> Result I64 Unit`: change POSIX permission bits.
+    FsChmod,
+    /// `fsGetwd :: Unit -> Result I64 Bytes`: query current working directory.
+    FsGetwd,
+    /// `fsChdir :: Bytes -> Result I64 Unit`: change current working directory.
+    FsChdir,
+    /// `fsCanonicalize :: Bytes -> Result I64 Bytes`: resolve symlinks to canonical absolute path.
+    FsCanonicalize,
     /// Map a stable package file as an owned read-only byte buffer.
     MapPackageBytes,
     /// Validate text and retain an immutable package string span.
@@ -734,6 +1159,8 @@ pub enum PlatformOp {
     ArenaEscapeRun,
     /// `arenaEscapeAbort :: forall e a. I64 -> e -> a`
     ArenaEscapeAbort,
+    /// `bytesEnsureUnique :: Bytes -> Bytes` (consumes input; zero-copy when unique `KIND_BYTES`)
+    BytesEnsureUnique,
 }
 
 impl PlatformOp {
@@ -743,6 +1170,25 @@ impl PlatformOp {
             PlatformOp::FsMkdir => "fsMkdir",
             PlatformOp::FsRemove => "fsRemove",
             PlatformOp::FsTempDir => "fsTempDir",
+            PlatformOp::EnvGet => "envGet",
+            PlatformOp::EnvSet => "envSet",
+            PlatformOp::EnvUnset => "envUnset",
+            PlatformOp::EnvList => "envList",
+            PlatformOp::FsOpen => "fsOpen",
+            PlatformOp::FsFileRead => "fsFileRead",
+            PlatformOp::FsFileWrite => "fsFileWrite",
+            PlatformOp::FsFileSeek => "fsFileSeek",
+            PlatformOp::FsFileReadAt => "fsFileReadAt",
+            PlatformOp::FsFileFlush => "fsFileFlush",
+            PlatformOp::FsFileTruncate => "fsFileTruncate",
+            PlatformOp::FsFileClose => "fsFileClose",
+            PlatformOp::FsStatExt => "fsStatExt",
+            PlatformOp::FsSymlink => "fsSymlink",
+            PlatformOp::FsReadlink => "fsReadlink",
+            PlatformOp::FsChmod => "fsChmod",
+            PlatformOp::FsGetwd => "fsGetwd",
+            PlatformOp::FsChdir => "fsChdir",
+            PlatformOp::FsCanonicalize => "fsCanonicalize",
             PlatformOp::MapPackageBytes => "mapPackageBytes",
             PlatformOp::PackageText => "packageText",
             PlatformOp::PackageOffset => "packageOffset",
@@ -753,6 +1199,7 @@ impl PlatformOp {
             PlatformOp::ArenaExitPhase => "arenaExitPhase",
             PlatformOp::ArenaEscapeRun => "arenaEscapeRun",
             PlatformOp::ArenaEscapeAbort => "arenaEscapeAbort",
+            PlatformOp::BytesEnsureUnique => "bytesEnsureUnique",
         }
     }
 
@@ -763,7 +1210,30 @@ impl PlatformOp {
             PlatformOp::FsMkdir => "cinch_fs_mkdir",
             PlatformOp::FsRemove => "cinch_fs_remove",
             PlatformOp::FsTempDir => "cinch_fs_temp_dir",
-            PlatformOp::MapPackageBytes => "cinch_map_package_bytes",
+            PlatformOp::EnvGet => "cinch_env_get",
+            PlatformOp::EnvSet => "cinch_env_set",
+            PlatformOp::EnvUnset => "cinch_env_unset",
+            PlatformOp::EnvList => "cinch_env_list",
+            PlatformOp::FsOpen => "cinch_fs_open",
+            PlatformOp::FsFileRead => "cinch_fs_file_read",
+            PlatformOp::FsFileWrite => "cinch_fs_file_write",
+            PlatformOp::FsFileSeek => "cinch_fs_file_seek",
+            PlatformOp::FsFileReadAt => "cinch_fs_file_read_at",
+            PlatformOp::FsFileFlush => "cinch_fs_file_flush",
+            PlatformOp::FsFileTruncate => "cinch_fs_file_truncate",
+            PlatformOp::FsFileClose => "cinch_fs_file_close",
+            PlatformOp::FsStatExt => "cinch_fs_stat_ext",
+            PlatformOp::FsSymlink => "cinch_fs_symlink",
+            PlatformOp::FsReadlink => "cinch_fs_readlink",
+            PlatformOp::FsChmod => "cinch_fs_chmod",
+            PlatformOp::FsGetwd => "cinch_fs_getwd",
+            PlatformOp::FsChdir => "cinch_fs_chdir",
+            PlatformOp::FsCanonicalize => "cinch_fs_canonicalize",
+            PlatformOp::MapPackageBytes => {
+                crate::runtime_abi::source_manifest::RuntimeCAbiOperation::MapPackageBytes
+                    .descriptor()
+                    .symbol
+            }
             PlatformOp::PackageText => "cinch_package_text",
             PlatformOp::PackageOffset => "cinch_nat_to_i64",
             PlatformOp::SignalSend => "cinch_signal_send",
@@ -773,6 +1243,148 @@ impl PlatformOp {
             PlatformOp::ArenaExitPhase => "cinch_arena_exit_phase",
             PlatformOp::ArenaEscapeRun => "cinch_arena_escape_run",
             PlatformOp::ArenaEscapeAbort => "cinch_arena_escape_abort",
+            PlatformOp::BytesEnsureUnique => "cinch_bytes_ensure_unique",
+        }
+    }
+}
+
+/// Scoped explicit allocator capability intrinsics (`Effect.Allocator`;
+/// `cinch.runtime.alloc*` over `seed/runtime/src/allocator.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AllocOp {
+    WithGlobal,
+    WithBump,
+    WithFixedBuffer,
+    WithPool,
+    WithBudget,
+    WithCustom,
+    CapBytes,
+    CapRaw,
+    CapFreeRaw,
+    CapUsed,
+    CapPeak,
+    CapCount,
+    CapReset,
+    CapIn,
+    CapEvacuate,
+}
+
+impl AllocOp {
+    pub const ALL: [Self; 15] = [
+        Self::WithGlobal,
+        Self::WithBump,
+        Self::WithFixedBuffer,
+        Self::WithPool,
+        Self::WithBudget,
+        Self::WithCustom,
+        Self::CapBytes,
+        Self::CapRaw,
+        Self::CapFreeRaw,
+        Self::CapUsed,
+        Self::CapPeak,
+        Self::CapCount,
+        Self::CapReset,
+        Self::CapIn,
+        Self::CapEvacuate,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::WithGlobal => "allocWithGlobal",
+            Self::WithBump => "allocWithBump",
+            Self::WithFixedBuffer => "allocWithFixedBuffer",
+            Self::WithPool => "allocWithPool",
+            Self::WithBudget => "allocWithBudget",
+            Self::WithCustom => "allocWithCustom",
+            Self::CapBytes => "allocCapBytes",
+            Self::CapRaw => "allocCapRaw",
+            Self::CapFreeRaw => "allocCapFreeRaw",
+            Self::CapUsed => "allocCapUsed",
+            Self::CapPeak => "allocCapPeak",
+            Self::CapCount => "allocCapCount",
+            Self::CapReset => "allocCapReset",
+            Self::CapIn => "allocCapIn",
+            Self::CapEvacuate => "allocCapEvacuate",
+        }
+    }
+
+    pub fn extern_name(self) -> &'static str {
+        match self {
+            Self::WithGlobal => "cinch_alloc_with_global",
+            Self::WithBump => "cinch_alloc_with_bump",
+            Self::WithFixedBuffer => "cinch_alloc_with_fixed_buffer",
+            Self::WithPool => "cinch_alloc_with_pool",
+            Self::WithBudget => "cinch_alloc_with_budget",
+            Self::WithCustom => "cinch_alloc_with_custom",
+            Self::CapBytes => "cinch_alloc_cap_bytes",
+            Self::CapRaw => "cinch_alloc_cap_raw",
+            Self::CapFreeRaw => "cinch_alloc_cap_free_raw",
+            Self::CapUsed => "cinch_alloc_cap_used",
+            Self::CapPeak => "cinch_alloc_cap_peak",
+            Self::CapCount => "cinch_alloc_cap_count",
+            Self::CapReset => "cinch_alloc_cap_reset",
+            Self::CapIn => "cinch_alloc_cap_in",
+            Self::CapEvacuate => "cinch_alloc_cap_evacuate",
+        }
+    }
+
+    pub fn params(self) -> Vec<String> {
+        match self {
+            Self::WithGlobal | Self::WithBump | Self::WithCustom => {
+                vec!["a".into(), "c".into()]
+            }
+            Self::CapIn | Self::CapEvacuate => vec!["a".into()],
+            Self::WithFixedBuffer | Self::WithPool | Self::WithBudget => {
+                vec!["a".into(), "r".into(), "c".into()]
+            }
+            Self::CapBytes
+            | Self::CapRaw
+            | Self::CapFreeRaw
+            | Self::CapUsed
+            | Self::CapPeak
+            | Self::CapCount
+            | Self::CapReset => vec![],
+        }
+    }
+
+    pub fn sig(self) -> (Vec<Ty>, Ty) {
+        let i64t = Ty::Prim(Scalar::I64);
+        let u64t = Ty::Prim(Scalar::U64);
+        let ta = Ty::Param("a".into());
+        let tr = Ty::Param("r".into());
+        let tc = Ty::Param("c".into());
+        let pure_fn = |a: Ty, b: Ty| Ty::fun(a, b);
+        match self {
+            Self::WithGlobal | Self::WithBump => (
+                vec![pure_fn(i64t, tc.clone()), pure_fn(tc, ta.clone())],
+                ta,
+            ),
+            Self::WithFixedBuffer | Self::WithPool | Self::WithBudget => (
+                vec![
+                    i64t.clone(),
+                    pure_fn(i64t, tc.clone()),
+                    pure_fn(tc, ta.clone()),
+                    pure_fn(ta, tr.clone()),
+                    pure_fn(Ty::Unit, tr.clone()),
+                ],
+                tr,
+            ),
+            Self::WithCustom => (
+                vec![
+                    pure_fn(u64t.clone(), pure_fn(u64t.clone(), u64t.clone())),
+                    pure_fn(u64t.clone(), pure_fn(u64t.clone(), pure_fn(u64t, Ty::Unit))),
+                    pure_fn(i64t, tc.clone()),
+                    pure_fn(tc, ta.clone()),
+                ],
+                ta,
+            ),
+            Self::CapBytes => (vec![i64t, Ty::Nat], Ty::Bytes),
+            Self::CapRaw => (vec![i64t, u64t.clone(), u64t.clone()], u64t),
+            Self::CapFreeRaw => (vec![i64t, u64t.clone(), u64t.clone(), u64t], Ty::Unit),
+            Self::CapUsed | Self::CapPeak | Self::CapCount => (vec![i64t], u64t),
+            Self::CapReset => (vec![i64t], Ty::Unit),
+            Self::CapIn => (vec![i64t, pure_fn(Ty::Unit, ta.clone())], ta),
+            Self::CapEvacuate => (vec![i64t, ta.clone()], ta),
         }
     }
 }
@@ -794,12 +1406,28 @@ pub enum NetOp {
     /// `netTcpConnect :: Bytes -> I64 -> Result I64 I64`: connect to
     /// UTF-8 host text at a port; the payload is the socket handle.
     TcpConnect,
+    /// Numeric IPv4/IPv6 connect with an absolute monotonic nanosecond
+    /// deadline and explicit cancellation policy:
+    /// `Bytes -> I64 -> I64 -> I64 -> Result I64 I64`.
+    TcpConnectUntil,
+    /// `netTcpConnectTimeout :: Bytes -> I64 -> I64 -> Result I64 I64`: TCP connect with ms timeout.
+    TcpConnectTimeout,
+    /// `netSetReadTimeout :: I64 -> I64 -> Result I64 Unit`: set socket read timeout in ms (`0` clears).
+    SetReadTimeout,
+    /// `netSetWriteTimeout :: I64 -> I64 -> Result I64 Unit`: set socket write timeout in ms (`0` clears).
+    SetWriteTimeout,
     /// `netRead :: I64 -> Nat -> Result I64 Bytes`: up to `max` bytes of
     /// the socket (empty at the end of the stream).
     Read,
+    /// Read with an absolute deadline and cancellation-policy word:
+    /// `I64 -> Nat -> I64 -> I64 -> Result I64 Bytes`.
+    ReadUntil,
     /// `netWrite :: I64 -> Bytes -> Result I64 Nat`: the byte count
     /// written.
     Write,
+    /// Whole-buffer write with an absolute deadline and cancellation policy:
+    /// `I64 -> Bytes -> I64 -> I64 -> Result I64 Nat`.
+    WriteUntil,
     /// `netClose :: I64 -> Result I64 Unit`: close the socket (the
     /// handle is gone afterwards).
     Close,
@@ -820,14 +1448,36 @@ pub enum NetOp {
     /// `netUdpSend :: Bytes -> I64 -> Bytes -> Result I64 Nat`: send one
     /// UDP datagram to `(host, port)`.
     UdpSend,
+    /// `netUdpBind :: Bytes -> I64 -> Result I64 I64`: bind a UDP socket.
+    UdpBind,
+    /// `netUdpRecvFrom :: I64 -> Nat -> Result I64 Bytes`: receive `<peer>\n<payload>`.
+    UdpRecvFrom,
+    /// `netUdpSendTo :: I64 -> Bytes -> I64 -> Bytes -> Result I64 Nat`: send datagram from bound UDP socket.
+    UdpSendTo,
+    /// `netUdpAddr :: I64 -> Result I64 Bytes`: bound local address of UDP socket.
+    UdpAddr,
+    /// `netUdpClose :: I64 -> Result I64 Unit`: close bound UDP socket.
+    UdpClose,
+    /// `netUnixConnect :: Bytes -> Result I64 I64`: connect to Unix domain stream socket.
+    UnixConnect,
+    /// `netUnixListen :: Bytes -> Result I64 I64`: bind Unix domain stream listener.
+    UnixListen,
+    /// `netUnixDgramSend :: Bytes -> Bytes -> Result I64 Nat`: send Unix domain datagram.
+    UnixDgramSend,
 }
 
 impl NetOp {
     fn name(self) -> &'static str {
         match self {
             NetOp::TcpConnect => "TcpConnect",
+            NetOp::TcpConnectUntil => "TcpConnectUntil",
+            NetOp::TcpConnectTimeout => "TcpConnectTimeout",
+            NetOp::SetReadTimeout => "SetReadTimeout",
+            NetOp::SetWriteTimeout => "SetWriteTimeout",
             NetOp::Read => "Read",
+            NetOp::ReadUntil => "ReadUntil",
             NetOp::Write => "Write",
+            NetOp::WriteUntil => "WriteUntil",
             NetOp::Close => "Close",
             NetOp::Resolve => "Resolve",
             NetOp::TcpListen => "TcpListen",
@@ -835,6 +1485,14 @@ impl NetOp {
             NetOp::ListenerAddr => "ListenerAddr",
             NetOp::ListenerClose => "ListenerClose",
             NetOp::UdpSend => "UdpSend",
+            NetOp::UdpBind => "UdpBind",
+            NetOp::UdpRecvFrom => "UdpRecvFrom",
+            NetOp::UdpSendTo => "UdpSendTo",
+            NetOp::UdpAddr => "UdpAddr",
+            NetOp::UdpClose => "UdpClose",
+            NetOp::UnixConnect => "UnixConnect",
+            NetOp::UnixListen => "UnixListen",
+            NetOp::UnixDgramSend => "UnixDgramSend",
         }
     }
 
@@ -842,8 +1500,14 @@ impl NetOp {
     pub fn extern_name(self) -> &'static str {
         match self {
             NetOp::TcpConnect => "cinch_net_tcp_connect",
+            NetOp::TcpConnectUntil => "cinch_net_tcp_connect_until",
+            NetOp::TcpConnectTimeout => "cinch_net_tcp_connect_timeout",
+            NetOp::SetReadTimeout => "cinch_net_set_read_timeout",
+            NetOp::SetWriteTimeout => "cinch_net_set_write_timeout",
             NetOp::Read => "cinch_net_read",
+            NetOp::ReadUntil => "cinch_net_read_until",
             NetOp::Write => "cinch_net_write",
+            NetOp::WriteUntil => "cinch_net_write_until",
             NetOp::Close => "cinch_net_close",
             NetOp::Resolve => "cinch_net_resolve",
             NetOp::TcpListen => "cinch_net_tcp_listen",
@@ -851,6 +1515,14 @@ impl NetOp {
             NetOp::ListenerAddr => "cinch_net_listener_addr",
             NetOp::ListenerClose => "cinch_net_listener_close",
             NetOp::UdpSend => "cinch_net_udp_send",
+            NetOp::UdpBind => "cinch_net_udp_bind",
+            NetOp::UdpRecvFrom => "cinch_net_udp_recv_from",
+            NetOp::UdpSendTo => "cinch_net_udp_send_to",
+            NetOp::UdpAddr => "cinch_net_udp_addr",
+            NetOp::UdpClose => "cinch_net_udp_close",
+            NetOp::UnixConnect => "cinch_net_unix_connect",
+            NetOp::UnixListen => "cinch_net_unix_listen",
+            NetOp::UnixDgramSend => "cinch_net_unix_dgram_send",
         }
     }
 }
@@ -901,6 +1573,10 @@ pub enum ProcOp {
     /// `processClose :: I64 -> Result I64 Unit`: the handle is gone
     /// afterwards, and a child no wait reaped is killed and reaped.
     Close,
+    /// `processPid :: I64 -> Result I64 I64`: OS process ID of a live child.
+    Pid,
+    /// `processKill :: I64 -> I64 -> Result I64 Unit`: send POSIX signal to live child.
+    Kill,
 }
 
 impl ProcOp {
@@ -914,6 +1590,8 @@ impl ProcOp {
             ProcOp::Read => "Read",
             ProcOp::Wait => "Wait",
             ProcOp::Close => "Close",
+            ProcOp::Pid => "Pid",
+            ProcOp::Kill => "Kill",
         }
     }
 
@@ -932,6 +1610,8 @@ impl ProcOp {
             ProcOp::Read => "cinch_process_read",
             ProcOp::Wait => "cinch_process_wait",
             ProcOp::Close => "cinch_process_close",
+            ProcOp::Pid => "cinch_process_pid",
+            ProcOp::Kill => "cinch_process_kill",
         }
     }
 }
@@ -1014,7 +1694,7 @@ impl PtyOp {
 pub enum ConcOp {
     /// `withScope body`: run `body` with a fresh structured scope, then
     /// cancel and join every remaining child before returning (section
-    /// 2). Arguments: the `Io r` capability, the scope body closure.
+    /// 2). Arguments: the scope body closure.
     WithScope,
     /// `spawn scope body`: start the body on a task thread of `scope`.
     /// Arguments: the scope, the body closure.
@@ -1030,8 +1710,24 @@ pub enum ConcOp {
     /// `ioSleep millis`: a suspension point that observes cancellation
     /// (section 4) and returns early once it is requested.
     IoSleep,
-    /// `pollCancel`: the cancellation observation point of section 4.
+    /// `pollCancel` / `poll-cancel`: the cancellation observation point of section 4.
     PollCancel,
+    /// `with-background bg fg`: run `bg` concurrently with `fg` and cancel `bg` on exit.
+    WithBackground,
+    /// `timeout millis body`: run `body` with cancellation on timeout, returning `Option a`.
+    Timeout,
+    /// `race left right`: race two computations, cancelling the loser.
+    Race,
+    /// `sleep-or-cancel millis`: sleep up to `millis`, returning `True` if cancelled.
+    SleepOrCancel,
+    /// `recv-or-cancel ()`: receive or observe cancellation, returning `Option a`.
+    RecvOrCancel,
+    /// `run-blocking body`: offload `[Blocking, ..e] a` to blocking pool, discharging `Blocking`.
+    RunBlocking,
+    /// `run-blocking-with-cancel cancel-hook body`: cancellable blocking pool offload.
+    RunBlockingWithCancel,
+    /// `run-blocking-or-abandon body`: abandon-on-cancel blocking pool offload returning `Option a`.
+    RunBlockingOrAbandon,
 }
 
 impl ConcOp {
@@ -1047,15 +1743,76 @@ impl ConcOp {
             IoRead => "cinch.runtime.ioRead".to_string(),
             IoSleep => "cinch.runtime.ioSleep".to_string(),
             PollCancel => "cinch.runtime.pollCancel".to_string(),
+            WithBackground => "cinch.runtime.withBackground".to_string(),
+            Timeout => "cinch.runtime.timeout".to_string(),
+            Race => "cinch.runtime.race".to_string(),
+            SleepOrCancel => "cinch.runtime.sleepOrCancel".to_string(),
+            RecvOrCancel => "cinch.runtime.recvOrCancel".to_string(),
+            RunBlocking => "cinch.runtime.runBlocking".to_string(),
+            RunBlockingWithCancel => "cinch.runtime.runBlockingWithCancel".to_string(),
+            RunBlockingOrAbandon => "cinch.runtime.runBlockingOrAbandon".to_string(),
         }
     }
 
-    /// The unit's argument count: the capability argument of the `Io r`
-    /// operations first, then the operation's own arguments.
+    fn from_runtime_name(name: &str) -> Option<Self> {
+        use ConcOp::*;
+        if let Some(rest) = name.strip_prefix("joinAllOrCancel") {
+            return rest.parse::<usize>().ok().map(JoinN);
+        }
+        Some(match name {
+            "withScope" => WithScope,
+            "spawn" => Spawn,
+            "ioWrite" => IoWrite,
+            "ioRead" => IoRead,
+            "ioSleep" => IoSleep,
+            "pollCancel" => PollCancel,
+            "withBackground" => WithBackground,
+            "timeout" => Timeout,
+            "race" => Race,
+            "sleepOrCancel" => SleepOrCancel,
+            "recvOrCancel" => RecvOrCancel,
+            "runBlocking" => RunBlocking,
+            "runBlockingWithCancel" => RunBlockingWithCancel,
+            "runBlockingOrAbandon" => RunBlockingOrAbandon,
+            _ => return None,
+        })
+    }
+
+    /// The same word ABI used by native codegen and artifact-bound task
+    /// selection. Representation classes do not prove source callback types.
+    pub(crate) fn parameter_class(self, index: usize) -> Class {
+        debug_assert!(index < self.arity());
+        match self {
+            Self::WithScope | Self::IoWrite | Self::RecvOrCancel if index == 0 => Class::Obj,
+            Self::IoRead | Self::IoSleep | Self::SleepOrCancel if index == 0 => Class::TObj,
+            Self::Spawn if index == 1 => Class::Obj,
+            Self::WithBackground | Self::Race | Self::RunBlockingWithCancel => Class::Obj,
+            Self::Timeout => if index == 0 { Class::TObj } else { Class::Obj },
+            Self::RunBlocking | Self::RunBlockingOrAbandon => Class::Obj,
+            _ => Class::Raw,
+        }
+    }
+
+    /// Existing primitive-unit ownership: these runtimes consume the
+    /// closure parameter through the actual apply stub, not a borrowed call.
+    pub(crate) fn consumes(self, index: usize) -> bool {
+        match self {
+            Self::WithScope | Self::RunBlocking | Self::RunBlockingOrAbandon => index == 0,
+            Self::Spawn | Self::Timeout => index == 1,
+            Self::WithBackground | Self::Race | Self::RunBlockingWithCancel => {
+                index == 0 || index == 1
+            }
+            _ => false,
+        }
+    }
+
+    /// The unit's argument count.
     pub fn arity(self) -> usize {
         use ConcOp::*;
         match self {
-            WithScope | Spawn | IoWrite | IoRead | IoSleep | PollCancel => 2,
+            WithScope | IoWrite | IoRead | IoSleep | PollCancel | SleepOrCancel
+            | RecvOrCancel | RunBlocking | RunBlockingOrAbandon => 1,
+            Spawn | WithBackground | Timeout | Race | RunBlockingWithCancel => 2,
             JoinN(n) => n + 1,
         }
     }
@@ -1099,6 +1856,16 @@ impl ParOp {
             ParOp::MapArray => "parMapArray",
             ParOp::Workers => "parWorkers",
         }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "parBoth" => ParOp::Both,
+            "parTabulate" => ParOp::Tabulate,
+            "parMapArray" => ParOp::MapArray,
+            "parWorkers" => ParOp::Workers,
+            _ => return None,
+        })
     }
 
     /// How many element classes the unit is parameterized by: the pair's
@@ -1146,14 +1913,14 @@ impl AdOp {
 
 /// Layout of a POD unboxed value type (`#[repr(value)]` record, `FixedArray n a`,
 /// or a POD scalar/pointer leaf used inside `withLocal` or field/element access).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq, Hash)]
 pub struct ValueLayout {
     pub size: u64,
     pub align: u64,
     pub kind: ValueLayoutKind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq, Hash)]
 pub enum ValueLayoutKind {
     /// A POD scalar, `Bool`, `Unit`, or native `Ptr` leaf.
     Scalar { signed: bool, is_ptr: bool, is_float: bool },
@@ -1163,11 +1930,20 @@ pub enum ValueLayoutKind {
     Array { len: u64, stride: u64, elem: Box<ValueLayout> },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq, Hash)]
 pub struct ValueField {
     pub name: String,
     pub offset: u64,
     pub layout: ValueLayout,
+}
+
+/// Definition of a zero-initialized POD static or thread-local storage global.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StaticDef {
+    pub symbol: String,
+    pub size: u64,
+    pub align: u64,
+    pub thread_local: bool,
 }
 
 /// Inline operations over unboxed POD value types, `FixedArray`, and stack places.
@@ -1195,6 +1971,16 @@ pub enum ValOp {
     PlaceIndex { stride: u64 },
     /// Extract a native LLVM `ptr` (`Borrowed a` / `RawPtr a`) from a place-backed `Ref`/`Mut`.
     RefAsPtr,
+    /// Borrow the stack buffer pointer of an owned `#[repr(value)]` / `FixedArray` local (`layout`).
+    ValBorrowPtr { layout: u32, is_mut: bool },
+    /// Stack-allocate a 16-byte `[0 | payload_word]` cell for a call-scoped `Mut` auto-borrow.
+    StackBorrowMut,
+    /// Heap-allocate a 1-word raw `KIND_CTOR` cell `[header(mask=0) | payload_word]` for an escaping `Mut` auto-borrow.
+    RawCellBorrowMut,
+    /// Zero-instruction Perceus keep-alive touch of a borrowed local after a `StackBorrowMut` call.
+    Touch,
+    /// Address of a zero-initialized POD static or thread-local global (`Program::statics[id]`).
+    StaticAddr { id: u32 },
 }
 
 impl ValOp {
@@ -1206,7 +1992,12 @@ impl ValOp {
             | ValOp::StackAlloc { .. }
             | ValOp::PlaceLoad { .. }
             | ValOp::PlaceGep { .. }
-            | ValOp::RefAsPtr => 1,
+            | ValOp::RefAsPtr
+            | ValOp::ValBorrowPtr { .. }
+            | ValOp::StackBorrowMut
+            | ValOp::RawCellBorrowMut
+            | ValOp::Touch
+            | ValOp::StaticAddr { .. } => 1,
             ValOp::FixedArrayGet { .. }
             | ValOp::PlaceStore { .. }
             | ValOp::PlaceIndex { .. } => 2,
@@ -1216,7 +2007,13 @@ impl ValOp {
     pub fn is_effectful(self) -> bool {
         matches!(
             self,
-            ValOp::StackAlloc { .. } | ValOp::PlaceLoad { .. } | ValOp::PlaceStore { .. }
+            ValOp::StackAlloc { .. }
+                | ValOp::StackBorrowMut
+                | ValOp::RawCellBorrowMut
+                | ValOp::Touch
+                | ValOp::PlaceLoad { .. }
+                | ValOp::PlaceStore { .. }
+                | ValOp::StaticAddr { .. }
         )
     }
 
@@ -1232,6 +2029,13 @@ impl ValOp {
             ValOp::PlaceGep { offset } => format!("cinch.val.gep.{offset}"),
             ValOp::PlaceIndex { stride } => format!("cinch.val.idx.{stride}"),
             ValOp::RefAsPtr => "cinch.val.refAsPtr".to_string(),
+            ValOp::ValBorrowPtr { layout, is_mut } => {
+                format!("cinch.val.borrowPtr.{layout}.{}", u8::from(is_mut))
+            }
+            ValOp::StackBorrowMut => "cinch.val.stackBorrowMut".to_string(),
+            ValOp::RawCellBorrowMut => "cinch.val.rawCellBorrowMut".to_string(),
+            ValOp::Touch => "cinch.val.touch".to_string(),
+            ValOp::StaticAddr { id } => format!("cinch.val.static.{id}"),
         }
     }
 }
@@ -1256,10 +2060,20 @@ pub enum PrimOp {
     Atomic(crate::sync_prim::AtomicOp),
     /// Native reader-writer lock boxes (`Effect.Concurrent.RwLock`), specialized by stored value class.
     RwLock { op: crate::sync_prim::RwLockOp, classes: [Class; 2] },
+    /// Native bounded channel boxes (`Effect.Channel`), specialized by payload value class.
+    Channel { op: crate::sync_prim::ChannelOp, classes: [Class; 2] },
+    /// Multi-channel atomic select operations (`Effect.Channel`).
+    Select(crate::sync_prim::SelectOp),
     /// Mutable slot arrays (`cinch.runtime.slots*`; runtime ABI,
     /// `cinch_slots_*`), specialized by the element's representation
     /// (`crate::slots`).
     Slots { op: crate::slots::SlotOp, classes: [Class; 2] },
+    /// Finalized-resource primitives (`cinch.runtime.managed*`/`owned*`;
+    /// `KIND_FINALIZED` blocks, `seed/runtime/src/finalized.rs`),
+    /// specialized by payload/result representation (`crate::managed`).
+    Managed { op: crate::managed::ManagedOp, classes: [Class; 2] },
+    /// Scoped explicit allocator capability intrinsics (`Effect.Allocator`).
+    Alloc { op: AllocOp, classes: [Class; 2] },
     /// Mathematical `Nat` operations on opaque runtime words
     /// (`cinch.runtime.nat*`; runtime ABI, `cinch_nat_*`).
     Nat(NatOp),
@@ -1269,9 +2083,6 @@ pub enum PrimOp {
     /// `Bytes` operations on boxed byte buffers
     /// (`cinch.runtime.bytes*`; runtime ABI, `cinch_bytes_*`).
     Bytes(BytesOp),
-    /// UTF-8 string operations on boxed byte buffers
-    /// (`cinch.runtime.utf8*`; runtime ABI, `cinch_utf8_*`).
-    Utf8(Utf8Op),
     /// Interned symbol operations on name-cell handles
     /// (`cinch.runtime.sym*`; runtime ABI, `cinch_sym_*`).
     Sym(SymOp),
@@ -1363,6 +2174,16 @@ pub enum PrimOp {
     /// `Code a` type when constructed; `eval` carries no capability or
     /// effect of its own and is never evidence.
     Eval,
+    /// Allocate a 3-word `KIND_CTOR` lazy 1-step view proxy block (`tag = 254`,
+    /// payload `[carrier, 0, step_fn_ptr]`, counted mask `(carrier_counted ? 1 : 0) | 2`).
+    /// Arguments: `(carrier, step_fn_global)`.
+    ViewProxyNew { carrier_class: Class },
+    /// Check whether a value is a lazy view proxy (`tag = 254`) with the given
+    /// `step_fn_global` pointer. Arguments: `(scrut, step_fn_global)` -> `Bool`.
+    ViewProxyIs,
+    /// Extract (and retain if counted) the carrier word from a verified lazy
+    /// view proxy block. Argument: `(scrut)` -> `carrier_class`.
+    ViewProxyCarrier { carrier_class: Class },
 }
 
 /// Low-level runtime operations for Koka-style evidence-passing algebraic
@@ -1370,16 +2191,33 @@ pub enum PrimOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EvOp {
     Push,
+    PushEx,
     Pop,
     Lookup,
     VtableSlot,
     EntryMarker,
     EntrySlotAborts,
+    EntrySlotMode,
     Abort,
+    TraceSite,
+    TraceTail,
+    CleanupSite,
+    TakeTrace,
+    RestoreTrace,
+    TracePrompt,
+    BeginAttachment,
+    EndCleanup,
+    Attach,
+    EnterCause,
+    LeaveCause,
+    Capture,
     IsYielding,
     IsCaught,
     YieldSlot,
     TakeYieldArg,
+    YieldExtend,
+    YieldRehandle,
+    TakeYieldCont,
     IdClosure,
 }
 
@@ -1387,43 +2225,114 @@ impl EvOp {
     pub fn name(self) -> &'static str {
         match self {
             EvOp::Push => "evPush",
+            EvOp::PushEx => "evPushEx",
             EvOp::Pop => "evPop",
             EvOp::Lookup => "evLookup",
             EvOp::VtableSlot => "evVtableSlot",
             EvOp::EntryMarker => "evEntryMarker",
             EvOp::EntrySlotAborts => "evEntrySlotAborts",
+            EvOp::EntrySlotMode => "evEntrySlotMode",
             EvOp::Abort => "evAbort",
+            EvOp::TraceSite => "evTraceSite",
+            EvOp::TraceTail => "evTraceTail",
+            EvOp::CleanupSite => "evCleanupSite",
+            EvOp::TakeTrace => "evTakeTrace",
+            EvOp::RestoreTrace => "evRestoreTrace",
+            EvOp::TracePrompt => "evTracePrompt",
+            EvOp::BeginAttachment => "evBeginAttachment",
+            EvOp::EndCleanup => "evEndCleanup",
+            EvOp::Attach => "evAttach",
+            EvOp::EnterCause => "evEnterCause",
+            EvOp::LeaveCause => "evLeaveCause",
+            EvOp::Capture => "evCapture",
             EvOp::IsYielding => "evIsYielding",
             EvOp::IsCaught => "evIsCaught",
             EvOp::YieldSlot => "evYieldSlot",
             EvOp::TakeYieldArg => "evTakeYieldArg",
+            EvOp::YieldExtend => "evYieldExtend",
+            EvOp::YieldRehandle => "evYieldRehandle",
+            EvOp::TakeYieldCont => "evTakeYieldCont",
             EvOp::IdClosure => "evIdClosure",
         }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "evPush" => EvOp::Push,
+            "evPushEx" => EvOp::PushEx,
+            "evPop" => EvOp::Pop,
+            "evLookup" => EvOp::Lookup,
+            "evVtableSlot" => EvOp::VtableSlot,
+            "evEntryMarker" => EvOp::EntryMarker,
+            "evEntrySlotAborts" => EvOp::EntrySlotAborts,
+            "evEntrySlotMode" => EvOp::EntrySlotMode,
+            "evAbort" => EvOp::Abort,
+            "evTraceSite" => EvOp::TraceSite,
+            "evTraceTail" => EvOp::TraceTail,
+            "evCleanupSite" => EvOp::CleanupSite,
+            "evTakeTrace" => EvOp::TakeTrace,
+            "evRestoreTrace" => EvOp::RestoreTrace,
+            "evTracePrompt" => EvOp::TracePrompt,
+            "evBeginAttachment" => EvOp::BeginAttachment,
+            "evEndCleanup" => EvOp::EndCleanup,
+            "evAttach" => EvOp::Attach,
+            "evEnterCause" => EvOp::EnterCause,
+            "evLeaveCause" => EvOp::LeaveCause,
+            "evCapture" => EvOp::Capture,
+            "evIsYielding" => EvOp::IsYielding,
+            "evIsCaught" => EvOp::IsCaught,
+            "evYieldSlot" => EvOp::YieldSlot,
+            "evTakeYieldArg" => EvOp::TakeYieldArg,
+            "evYieldExtend" => EvOp::YieldExtend,
+            "evYieldRehandle" => EvOp::YieldRehandle,
+            "evTakeYieldCont" => EvOp::TakeYieldCont,
+            "evIdClosure" => EvOp::IdClosure,
+            _ => return None,
+        })
     }
 
     pub fn extern_name(self) -> &'static str {
         match self {
             EvOp::Push => "cinch_ev_push",
+            EvOp::PushEx => "cinch_ev_push_ex",
             EvOp::Pop => "cinch_ev_pop",
             EvOp::Lookup => "cinch_ev_lookup",
             EvOp::VtableSlot => "cinch_ev_vtable_slot",
             EvOp::EntryMarker => "cinch_ev_entry_marker",
             EvOp::EntrySlotAborts => "cinch_ev_entry_slot_aborts",
+            EvOp::EntrySlotMode => "cinch_ev_entry_slot_mode",
             EvOp::Abort => "cinch_ev_abort",
+            EvOp::TraceSite => "cinch_ev_trace_index",
+            EvOp::TraceTail => "cinch_ev_trace_tail",
+            EvOp::CleanupSite => "cinch_ev_cleanup_index",
+            EvOp::TakeTrace => "cinch_ev_take_trace",
+            EvOp::RestoreTrace => "cinch_ev_restore_trace",
+            EvOp::TracePrompt => "cinch_ev_trace_prompt",
+            EvOp::BeginAttachment => "cinch_ev_begin_attachment",
+            EvOp::EndCleanup => "cinch_ev_end_cleanup",
+            EvOp::Attach => "cinch_ev_attach",
+            EvOp::EnterCause => "cinch_ev_enter_cause",
+            EvOp::LeaveCause => "cinch_ev_leave_cause",
+            EvOp::Capture => "cinch_ev_capture",
             EvOp::IsYielding => "cinch_ev_is_yielding",
             EvOp::IsCaught => "cinch_ev_is_caught",
             EvOp::YieldSlot => "cinch_ev_yield_slot",
             EvOp::TakeYieldArg => "cinch_ev_take_yield_arg",
+            EvOp::YieldExtend => "cinch_ev_yield_extend",
+            EvOp::YieldRehandle => "cinch_ev_yield_rehandle",
+            EvOp::TakeYieldCont => "cinch_ev_take_yield_cont",
             EvOp::IdClosure => "cinch_ev_id_closure",
         }
     }
 
     pub fn arity(self) -> usize {
         match self {
+            EvOp::PushEx | EvOp::YieldRehandle | EvOp::TakeYieldCont => 5,
             EvOp::Push => 4,
-            EvOp::Abort => 3,
-            EvOp::VtableSlot | EvOp::EntrySlotAborts => 2,
-            EvOp::Pop | EvOp::Lookup | EvOp::EntryMarker | EvOp::IsCaught => 1,
+            EvOp::TraceSite | EvOp::TraceTail | EvOp::CleanupSite | EvOp::Abort | EvOp::Capture => 3,
+            EvOp::TakeTrace | EvOp::RestoreTrace | EvOp::TracePrompt | EvOp::BeginAttachment | EvOp::EndCleanup | EvOp::Attach | EvOp::EnterCause | EvOp::LeaveCause => 1,
+            EvOp::VtableSlot | EvOp::EntrySlotAborts | EvOp::EntrySlotMode => 2,
+            EvOp::Pop | EvOp::Lookup | EvOp::EntryMarker | EvOp::IsCaught | EvOp::YieldExtend => 1,
             // Zero-arg runtime queries take a dummy Unit/0 arg in Core::App so
             // they are never treated as unapplied zero-arg values.
             EvOp::IsYielding | EvOp::YieldSlot | EvOp::TakeYieldArg | EvOp::IdClosure => 1,
@@ -1431,7 +2340,7 @@ impl EvOp {
     }
 
     pub fn uses_class(self) -> bool {
-        matches!(self, EvOp::Abort | EvOp::TakeYieldArg)
+        matches!(self, EvOp::Abort | EvOp::Capture | EvOp::TakeYieldArg)
     }
 }
 
@@ -1481,6 +2390,70 @@ impl PrimOp {
 
     /// The intrinsic symbol names recognised on `foreign import ccall`.
     pub fn from_symbol(sym: &str) -> Option<PrimOp> {
+        if let Some(name) = sym.strip_prefix("cinch.val.") {
+            if name == "stackBorrowMut" {
+                return Some(Self::Value(ValOp::StackBorrowMut));
+            }
+            if name == "rawCellBorrowMut" {
+                return Some(Self::Value(ValOp::RawCellBorrowMut));
+            }
+            if name == "touch" {
+                return Some(Self::Value(ValOp::Touch));
+            }
+            if let Some(rest) = name.strip_prefix("repeat.") {
+                if let Ok(layout) = rest.parse::<u32>() {
+                    return Some(Self::Value(ValOp::FixedArrayRepeat { layout }));
+                }
+            }
+            if let Some(rest) = name.strip_prefix("borrowPtr.") {
+                if let Some((layout, is_mut)) = rest.split_once('.') {
+                    if let (Ok(layout), Ok(is_mut)) =
+                        (layout.parse::<u32>(), is_mut.parse::<u8>())
+                    {
+                        return Some(Self::Value(ValOp::ValBorrowPtr {
+                            layout,
+                            is_mut: is_mut != 0,
+                        }));
+                    }
+                }
+            }
+            if let Some(rest) = name.strip_prefix("pload.") {
+                if let Some((layout, offset)) = rest.split_once('.') {
+                    if let (Ok(layout), Ok(offset)) =
+                        (layout.parse::<u32>(), offset.parse::<u64>())
+                    {
+                        return Some(Self::Value(ValOp::PlaceLoad { layout, offset }));
+                    }
+                }
+            }
+            if let Some(rest) = name.strip_prefix("pstore.") {
+                if let Some((layout, offset)) = rest.split_once('.') {
+                    if let (Ok(layout), Ok(offset)) =
+                        (layout.parse::<u32>(), offset.parse::<u64>())
+                    {
+                        return Some(Self::Value(ValOp::PlaceStore { layout, offset }));
+                    }
+                }
+            }
+            if let Some(rest) = name.strip_prefix("gep.") {
+                if let Ok(offset) = rest.parse::<u64>() {
+                    return Some(Self::Value(ValOp::PlaceGep { offset }));
+                }
+            }
+            if let Some(rest) = name.strip_prefix("idx.") {
+                if let Ok(stride) = rest.parse::<u64>() {
+                    return Some(Self::Value(ValOp::PlaceIndex { stride }));
+                }
+            }
+            if let Some(rest) = name.strip_prefix("static.") {
+                if let Ok(id) = rest.parse::<u32>() {
+                    return Some(Self::Value(ValOp::StaticAddr { id }));
+                }
+            }
+        }
+        if sym == "cinch.val.refAsPtr" {
+            return Some(Self::Value(ValOp::RefAsPtr));
+        }
         if let Some(name) = sym.strip_prefix("cinch.ad.") {
             return match name {
                 "jvp2" => Some(Self::Ad { op: AdOp::Jvp2, classes: [Class::Param(0), Class::Param(1)] }),
@@ -1489,6 +2462,9 @@ impl PrimOp {
             };
         }
         if let Some(name) = sym.strip_prefix("cinch.runtime.") {
+            if let Some(descriptor) = crate::runtime_abi::source_manifest::builtin_descriptor(sym) {
+                return Some(Self::from_runtime_builtin(descriptor.operation));
+            }
             for op in crate::arrays::ArrayOp::ALL {
                 if name == op.name() {
                     return Some(Self::Array { op, classes: [Class::Param(0), Class::Param(1)], packed: None });
@@ -1521,6 +2497,16 @@ impl PrimOp {
                     return Some(Self::RwLock { op, classes: [Class::Param(0), Class::Param(1)] });
                 }
             }
+            for op in crate::sync_prim::ChannelOp::ALL {
+                if name == op.name() {
+                    return Some(Self::Channel { op, classes: [Class::Param(0), Class::Param(1)] });
+                }
+            }
+            for op in crate::sync_prim::SelectOp::ALL {
+                if name == op.name() {
+                    return Some(Self::Select(op));
+                }
+            }
             for op in crate::stm::StmOp::ALL {
                 if name == op.name() {
                     return Some(Self::Stm { op, classes: [Class::Param(0), Class::Param(1)] });
@@ -1531,19 +2517,72 @@ impl PrimOp {
                     return Some(Self::Slots { op, classes: [Class::Param(0), Class::Param(1)] });
                 }
             }
+            for op in crate::managed::ManagedOp::ALL {
+                if name == op.name() {
+                    return Some(Self::Managed { op, classes: [Class::Param(0), Class::Param(1)] });
+                }
+            }
+            for op in AllocOp::ALL {
+                if name == op.name() {
+                    return Some(Self::Alloc { op, classes: [Class::Param(0), Class::Param(1)] });
+                }
+            }
         }
         if let Some(name) = sym.strip_prefix("cinch.runtime.") {
+            if let Some(op) = ConcOp::from_runtime_name(name) {
+                return Some(Self::Conc(op));
+            }
+            if let Some((head, cls)) = name.split_once('@') {
+                if let Some(op) = ParOp::from_name(head) {
+                    let parsed = crate::repr::parse_classes(cls, true)?;
+                    if parsed.len() == op.class_count() {
+                        let classes = [
+                            parsed.first().copied().unwrap_or(Class::Raw),
+                            parsed.get(1).copied().unwrap_or(Class::Raw),
+                        ];
+                        return Some(Self::Par { op, classes });
+                    }
+                    return None;
+                }
+                if let Some(op) = EvOp::from_name(head) {
+                    if op.uses_class() {
+                        let parsed = crate::repr::parse_classes(cls, true)?;
+                        if let [class] = parsed.as_slice() {
+                            return Some(Self::Ev { op, class: *class });
+                        }
+                    }
+                    return None;
+                }
+            } else if let Some(op) = EvOp::from_name(name) {
+                if !op.uses_class() {
+                    return Some(Self::Ev { op, class: Class::Raw });
+                }
+            }
+            if let Some(cls) = name.strip_prefix("viewProxyNew@") {
+                if let Some(cs) = crate::repr::parse_classes(cls, true) {
+                    if let [c] = cs.as_slice() {
+                        return Some(Self::ViewProxyNew { carrier_class: *c });
+                    }
+                }
+            }
+            if name == "viewProxyIs" {
+                return Some(Self::ViewProxyIs);
+            }
+            if let Some(cls) = name.strip_prefix("viewProxyCarrier@") {
+                if let Some(cs) = crate::repr::parse_classes(cls, true) {
+                    if let [c] = cs.as_slice() {
+                        return Some(Self::ViewProxyCarrier { carrier_class: *c });
+                    }
+                }
+            }
             return Some(match name {
-                "natAdd" => Nat(NatOp::Add),
-                "natSub" => Nat(NatOp::Sub),
                 "natMul" => Nat(NatOp::Mul),
                 "natDiv" => Nat(NatOp::Div),
                 "natRem" => Nat(NatOp::Rem),
-                "natCmp" => Nat(NatOp::Cmp),
-                "natFromI64" => Nat(NatOp::FromI64),
-                "natToI64" => Nat(NatOp::ToI64),
                 "natFromU128" => Nat(NatOp::FromU128),
                 "natToU128" => Nat(NatOp::ToU128),
+                "natWordCount" => Nat(NatOp::WordCount),
+                "natWordAt" => Nat(NatOp::WordAt),
                 "intAdd" => Int(IntOp::Add),
                 "intSub" => Int(IntOp::Sub),
                 "intMul" => Int(IntOp::Mul),
@@ -1555,20 +2594,16 @@ impl PrimOp {
                 "intToI64" => Int(IntOp::ToI64),
                 "intFromI128" => Int(IntOp::FromI128),
                 "intToI128" => Int(IntOp::ToI128),
+                "intWordCount" => Int(IntOp::WordCount),
+                "intWordAt" => Int(IntOp::WordAt),
                 "intFromNat" => Int(IntOp::FromNat),
                 "intToNat" => Int(IntOp::ToNat),
-                "bytesNew" => Bytes(BytesOp::New),
-                "bytesLen" => Bytes(BytesOp::Len),
-                "bytesGet" => Bytes(BytesOp::Get),
-                "bytesSet" => Bytes(BytesOp::Set),
                 "bytesData" => Bytes(BytesOp::Data),
                 "bytesCopy" => Bytes(BytesOp::Copy),
                 "bytesCompare" => Bytes(BytesOp::Compare),
-                "bytesLenI64" => Bytes(BytesOp::LenI64),
+                "bytesEq" => Bytes(BytesOp::Eq),
                 "bytesGetU8" => Bytes(BytesOp::GetU8),
                 "bytesSetU8" => Bytes(BytesOp::SetU8),
-                "bytesGetU8At" => Bytes(BytesOp::GetU8At),
-                "bytesSetU8At" => Bytes(BytesOp::SetU8At),
                 "bytesLoadLe32" => Bytes(BytesOp::LoadLe32),
                 "bytesStoreLe32" => Bytes(BytesOp::StoreLe32),
                 "bytesLoadLe32At" => Bytes(BytesOp::LoadLe32At),
@@ -1581,25 +2616,36 @@ impl PrimOp {
                 "bytesStoreU128" => Bytes(BytesOp::StoreU128),
                 "bytesLoadU128At" => Bytes(BytesOp::LoadU128At),
                 "bytesStoreU128At" => Bytes(BytesOp::StoreU128At),
-                "utf8Validate" => Utf8(Utf8Op::Validate),
-                "utf8CountChars" => Utf8(Utf8Op::CountChars),
-                "utf8DecodeAt" => Utf8(Utf8Op::DecodeAt),
-                "utf8Encode" => Utf8(Utf8Op::Encode),
                 "symIntern" => Sym(SymOp::Intern),
                 "symName" => Sym(SymOp::Name),
                 "symEq" => Sym(SymOp::Eq),
                 "symCmp" => Sym(SymOp::Cmp),
                 "textSha256" => Text(TextOp::Sha256),
-                "textSha512" => Text(TextOp::Sha512),
-                "textSha1" => Text(TextOp::Sha1),
-                "textMd5" => Text(TextOp::Md5),
-                "textHmacSha256" => Text(TextOp::HmacSha256),
                 "textF64ToDecimal" => Text(TextOp::F64ToDecimal),
                 "textF64FromDecimal" => Text(TextOp::F64FromDecimal),
                 "randomBytes" => Platform(PlatformOp::RandomBytes),
                 "fsMkdir" => Platform(PlatformOp::FsMkdir),
                 "fsRemove" => Platform(PlatformOp::FsRemove),
                 "fsTempDir" => Platform(PlatformOp::FsTempDir),
+                "envGet" => Platform(PlatformOp::EnvGet),
+                "envSet" => Platform(PlatformOp::EnvSet),
+                "envUnset" => Platform(PlatformOp::EnvUnset),
+                "envList" => Platform(PlatformOp::EnvList),
+                "fsOpen" => Platform(PlatformOp::FsOpen),
+                "fsFileRead" => Platform(PlatformOp::FsFileRead),
+                "fsFileWrite" => Platform(PlatformOp::FsFileWrite),
+                "fsFileSeek" => Platform(PlatformOp::FsFileSeek),
+                "fsFileReadAt" => Platform(PlatformOp::FsFileReadAt),
+                "fsFileFlush" => Platform(PlatformOp::FsFileFlush),
+                "fsFileTruncate" => Platform(PlatformOp::FsFileTruncate),
+                "fsFileClose" => Platform(PlatformOp::FsFileClose),
+                "fsStatExt" => Platform(PlatformOp::FsStatExt),
+                "fsSymlink" => Platform(PlatformOp::FsSymlink),
+                "fsReadlink" => Platform(PlatformOp::FsReadlink),
+                "fsChmod" => Platform(PlatformOp::FsChmod),
+                "fsGetwd" => Platform(PlatformOp::FsGetwd),
+                "fsChdir" => Platform(PlatformOp::FsChdir),
+                "fsCanonicalize" => Platform(PlatformOp::FsCanonicalize),
                 "mapPackageBytes" => Platform(PlatformOp::MapPackageBytes),
                 "packageText" => Platform(PlatformOp::PackageText),
                 "packageOffset" => Platform(PlatformOp::PackageOffset),
@@ -1610,14 +2656,29 @@ impl PrimOp {
                 "arenaExitPhase" => Platform(PlatformOp::ArenaExitPhase),
                 "arenaEscapeRun" => Platform(PlatformOp::ArenaEscapeRun),
                 "arenaEscapeAbort" => Platform(PlatformOp::ArenaEscapeAbort),
+                "bytesEnsureUnique" => Platform(PlatformOp::BytesEnsureUnique),
                 "netTcpConnect" => Net(NetOp::TcpConnect),
+                "netTcpConnectUntil" => Net(NetOp::TcpConnectUntil),
+                "netTcpConnectTimeout" => Net(NetOp::TcpConnectTimeout),
+                "netSetReadTimeout" => Net(NetOp::SetReadTimeout),
+                "netSetWriteTimeout" => Net(NetOp::SetWriteTimeout),
                 "netTcpListen" => Net(NetOp::TcpListen),
                 "netTcpAccept" => Net(NetOp::TcpAccept),
                 "netListenerAddr" => Net(NetOp::ListenerAddr),
                 "netListenerClose" => Net(NetOp::ListenerClose),
                 "netUdpSend" => Net(NetOp::UdpSend),
+                "netUdpBind" => Net(NetOp::UdpBind),
+                "netUdpRecvFrom" => Net(NetOp::UdpRecvFrom),
+                "netUdpSendTo" => Net(NetOp::UdpSendTo),
+                "netUdpAddr" => Net(NetOp::UdpAddr),
+                "netUdpClose" => Net(NetOp::UdpClose),
+                "netUnixConnect" => Net(NetOp::UnixConnect),
+                "netUnixListen" => Net(NetOp::UnixListen),
+                "netUnixDgramSend" => Net(NetOp::UnixDgramSend),
                 "netRead" => Net(NetOp::Read),
+                "netReadUntil" => Net(NetOp::ReadUntil),
                 "netWrite" => Net(NetOp::Write),
+                "netWriteUntil" => Net(NetOp::WriteUntil),
                 "netClose" => Net(NetOp::Close),
                 "netResolve" => Net(NetOp::Resolve),
                 "processArgCount" => Proc(ProcOp::ArgCount),
@@ -1628,6 +2689,8 @@ impl PrimOp {
                 "processRead" => Proc(ProcOp::Read),
                 "processWait" => Proc(ProcOp::Wait),
                 "processClose" => Proc(ProcOp::Close),
+                "processPid" => Proc(ProcOp::Pid),
+                "processKill" => Proc(ProcOp::Kill),
                 "ptyOpen" => Pty(PtyOp::Open),
                 "ptySpawn" => Pty(PtyOp::Spawn),
                 "ptyRead" => Pty(PtyOp::Read),
@@ -1648,10 +2711,23 @@ impl PrimOp {
             "orBool" => OrBool,
             "delay" => Delay,
             "force" => Force,
+            "applyErased" => ApplyErased,
+            "eval" => Eval,
             "charToU32" => CharToU32,
             "u32ToChar" => U32ToChar,
             _ => {
-                if let Some(op) = parse_conv(name) {
+                if let Some(rest) = name.strip_prefix("wordCmp") {
+                    let (mid, unsigned) = if let Some(m) = rest.strip_suffix('U') {
+                        (m, true)
+                    } else if let Some(m) = rest.strip_suffix('S') {
+                        (m, false)
+                    } else {
+                        return None;
+                    };
+                    WordCmp { op: CmpOp::parse(mid)?, unsigned }
+                } else if let Some(rest) = name.strip_prefix("wordOp") {
+                    WordOp { op: self::WordOp::from_name(rest)? }
+                } else if let Some(op) = parse_conv(name) {
                     op
                 } else {
                     parse_typed_op(name)?
@@ -1663,7 +2739,47 @@ impl PrimOp {
     /// The unit name this operation is emitted under (and the
     /// `cinch.prim.*`/`cinch.runtime.*` foreign symbol it is bound
     /// by).
+    fn from_runtime_builtin(operation: crate::runtime_abi::source_manifest::RuntimeBuiltinOperation) -> Self {
+        use crate::runtime_abi::source_manifest::RuntimeBuiltinOperation as B;
+        match operation {
+            B::NatAdd => Self::Nat(NatOp::Add), B::NatSub => Self::Nat(NatOp::Sub),
+            B::NatCmp => Self::Nat(NatOp::Cmp), B::NatFromI64 => Self::Nat(NatOp::FromI64),
+            B::NatToI64 => Self::Nat(NatOp::ToI64), B::BytesLen => Self::Bytes(BytesOp::Len),
+            B::BytesLenI64 => Self::Bytes(BytesOp::LenI64), B::BytesGet => Self::Bytes(BytesOp::Get),
+            B::BytesSet => Self::Bytes(BytesOp::Set), B::BytesGetU8At => Self::Bytes(BytesOp::GetU8At),
+            B::BytesSetU8At => Self::Bytes(BytesOp::SetU8At),
+            B::BytesNew => Self::Bytes(BytesOp::New),
+        }
+    }
+
+    pub fn runtime_builtin_descriptor(self) -> Option<&'static crate::runtime_abi::source_manifest::RuntimeBuiltinDescriptor> {
+        use crate::runtime_abi::source_manifest::RuntimeBuiltinOperation as B;
+        let operation = match self {
+            Self::Bytes(BytesOp::New) => B::BytesNew,
+            Self::Nat(NatOp::Add) => B::NatAdd, Self::Nat(NatOp::Sub) => B::NatSub,
+            Self::Nat(NatOp::Cmp) => B::NatCmp, Self::Nat(NatOp::FromI64) => B::NatFromI64,
+            Self::Nat(NatOp::ToI64) => B::NatToI64, Self::Bytes(BytesOp::Len) => B::BytesLen,
+            Self::Bytes(BytesOp::LenI64) => B::BytesLenI64, Self::Bytes(BytesOp::Get) => B::BytesGet,
+            Self::Bytes(BytesOp::Set) => B::BytesSet, Self::Bytes(BytesOp::GetU8At) => B::BytesGetU8At,
+            Self::Bytes(BytesOp::SetU8At) => B::BytesSetU8At, _ => return None,
+        };
+        Some(operation.descriptor())
+    }
+
+    fn runtime_builtin_signature(self) -> (Vec<Ty>, Ty) {
+        use crate::runtime_abi::source_manifest::RuntimeBuiltinType as T;
+        let convert = |ty| match ty {
+            T::Nat => Ty::Nat, T::I64 => Ty::Prim(Scalar::I64), T::Bytes => Ty::Bytes,
+            T::U8 => Ty::Prim(Scalar::U8), T::Unit => Ty::Unit,
+        };
+        let descriptor = self.runtime_builtin_descriptor().expect("registered canonical operation");
+        (descriptor.parameters.iter().copied().map(convert).collect(), convert(descriptor.result))
+    }
+
+    #[crate::grows_stack]
     pub fn symbol(self) -> String {
+        if let Some(descriptor) = self.runtime_builtin_descriptor() { return descriptor.symbol.into(); }
+
         use PrimOp::*;
         let n = match self {
             Value(op) => return op.symbol(),
@@ -1674,11 +2790,14 @@ impl PrimOp {
             MVar { op, .. } => return format!("cinch.runtime.{}", op.name()),
             Atomic(op) => return format!("cinch.runtime.{}", op.name()),
             RwLock { op, .. } => return format!("cinch.runtime.{}", op.name()),
+            Channel { op, .. } => return format!("cinch.runtime.{}", op.name()),
+            Select(op) => return format!("cinch.runtime.{}", op.name()),
             Slots { op, .. } => return format!("cinch.runtime.{}", op.name()),
+            Managed { op, .. } => return format!("cinch.runtime.{}", op.name()),
+            Alloc { op, .. } => return format!("cinch.runtime.{}", op.name()),
             Nat(op) => return format!("cinch.runtime.nat{}", op.name()),
             Int(op) => return format!("cinch.runtime.int{}", op.name()),
             Bytes(op) => return format!("cinch.runtime.bytes{}", op.name()),
-            Utf8(op) => return format!("cinch.runtime.utf8{}", op.name()),
             Sym(op) => return format!("cinch.runtime.sym{}", op.name()),
             Text(op) => return format!("cinch.runtime.text{}", op.name()),
             Platform(op) => return format!("cinch.runtime.{}", op.name()),
@@ -1708,6 +2827,13 @@ impl PrimOp {
                     return format!("cinch.runtime.{}@{}", op.name(), crate::repr::letters(&[class]));
                 }
                 return format!("cinch.runtime.{}", op.name());
+            }
+            ViewProxyNew { carrier_class } => {
+                return format!("cinch.runtime.viewProxyNew@{}", crate::repr::letters(&[carrier_class]));
+            }
+            ViewProxyIs => return "cinch.runtime.viewProxyIs".into(),
+            ViewProxyCarrier { carrier_class } => {
+                return format!("cinch.runtime.viewProxyCarrier@{}", crate::repr::letters(&[carrier_class]));
             }
             Bound { ty, max } => {
                 format!("{}Bound{}", if max { "max" } else { "min" }, ty.name())
@@ -1782,6 +2908,7 @@ impl PrimOp {
         }
     }
 
+    #[crate::grows_stack]
     pub fn arity(self) -> usize {
         use PrimOp::*;
         match self {
@@ -1793,16 +2920,17 @@ impl PrimOp {
             MVar { op, .. } => op.sig().0.len(),
             Atomic(op) => op.sig().0.len(),
             RwLock { op, .. } => op.sig().0.len(),
+            Channel { op, .. } => op.sig().0.len(),
+            Select(op) => op.sig().0.len(),
             Slots { op, .. } => op.sig().0.len(),
+            Managed { op, .. } => op.sig().0.len(),
+            Alloc { op, .. } => op.sig().0.len(),
             Bound { .. } => 0,
             Nat(NatOp::FromI64 | NatOp::ToI64 | NatOp::FromU128 | NatOp::ToU128)
+            | Nat(NatOp::WordCount) | Int(IntOp::WordCount)
             | Int(IntOp::FromI64 | IntOp::ToI64 | IntOp::Neg | IntOp::FromNat | IntOp::ToNat | IntOp::FromI128 | IntOp::ToI128)
             | Bytes(BytesOp::New | BytesOp::Len | BytesOp::LenI64 | BytesOp::Data)
-            | Utf8(Utf8Op::Validate | Utf8Op::CountChars | Utf8Op::Encode)
-            | Text(
-                TextOp::Sha256 | TextOp::Sha512 | TextOp::Sha1 | TextOp::Md5
-                    | TextOp::F64ToDecimal | TextOp::F64FromDecimal,
-            )
+            | Text(TextOp::Sha256 | TextOp::F64ToDecimal | TextOp::F64FromDecimal)
             | Platform(PlatformOp::RandomBytes | PlatformOp::FsTempDir)
             | Platform(
                 PlatformOp::ArenaNew
@@ -1811,7 +2939,7 @@ impl PrimOp {
                     | PlatformOp::ArenaExitPhase
                     | PlatformOp::PackageOffset,
             ) => 1,
-            Net(_) | Proc(_) | Pty(_) | Platform(PlatformOp::PackageText | PlatformOp::ArenaEscapeRun | PlatformOp::ArenaEscapeAbort) => self.sig().0.len(),
+            Net(_) | Proc(_) | Pty(_) | Platform(_) => self.sig().0.len(),
             Bytes(
                 BytesOp::Set
                 | BytesOp::SetU8
@@ -1836,25 +2964,31 @@ impl PrimOp {
             Par { op: ParOp::Workers, .. } => 1,
             Par { .. } => 2,
             Ev { op, .. } => op.arity(),
+            ViewProxyNew { .. } | ViewProxyIs => 2,
+            ViewProxyCarrier { .. } => 1,
             _ => 2,
         }
     }
 
     /// Does the operation return `Option t` (so its unit needs a `None`
     /// block and boxes `Some`)?
+    #[crate::grows_stack]
     pub fn returns_option(self) -> bool {
         use PrimOp::*;
         match self {
             Array { op, .. } => op.returns_option(),
             MVar { op, .. } => op.returns_option(),
             RwLock { op, .. } => op.returns_option(),
+            Channel { op, .. } => op.returns_option(),
             CheckedDiv { .. } | CheckedRem { .. } | U32ToChar => true,
             Arith { mode: ArithMode::Checked, .. } => true,
             Neg { mode: ArithMode::Checked, .. } => true,
             Shift { checked: true, .. } => true,
             Conv { mode: ConvMode::Checked, .. } => true,
-            Conc(ConcOp::IoRead) => true,
-            Utf8(Utf8Op::DecodeAt) => true,
+            Conc(ConcOp::IoRead)
+            | Conc(ConcOp::Timeout)
+            | Conc(ConcOp::RecvOrCancel)
+            | Conc(ConcOp::RunBlockingOrAbandon) => true,
             _ => false,
         }
     }
@@ -1866,6 +3000,7 @@ impl PrimOp {
 
     /// The argument types and result type of the primitive (the prelude
     /// `foreign import` declaration must match this exactly).
+    #[crate::grows_stack]
     pub fn sig(self) -> (Vec<Ty>, Ty) {
         use PrimOp::*;
         let prim = |s: Scalar| Ty::Prim(s);
@@ -1887,18 +3022,21 @@ impl PrimOp {
             MVar { op, .. } => op.sig(),
             Atomic(op) => op.sig(),
             RwLock { op, .. } => op.sig(),
+            Channel { op, .. } => op.sig(),
+            Select(op) => op.sig(),
             Slots { op, .. } => op.sig(),
+            Managed { op, .. } => op.sig(),
+            Alloc { op, .. } => op.sig(),
             Value(_) => (Vec::new(), Ty::Unit),
-            Nat(NatOp::Add | NatOp::Sub | NatOp::Mul | NatOp::Div | NatOp::Rem) => {
+            Nat(NatOp::Add | NatOp::Sub | NatOp::Cmp | NatOp::FromI64 | NatOp::ToI64)
+            | Bytes(BytesOp::New | BytesOp::Len | BytesOp::LenI64 | BytesOp::Get | BytesOp::Set | BytesOp::GetU8At | BytesOp::SetU8At) => self.runtime_builtin_signature(),
+            Nat(NatOp::Mul | NatOp::Div | NatOp::Rem) => {
                 (vec![Ty::Nat, Ty::Nat], Ty::Nat)
             }
-            // The comparison prims return the raw -1/0/1 immediate;
-            // `eqI64 (natCmp a b) 0` is the equality test.
-            Nat(NatOp::Cmp) => (vec![Ty::Nat, Ty::Nat], i64t),
-            Nat(NatOp::FromI64) => (vec![i64t], Ty::Nat),
-            Nat(NatOp::ToI64) => (vec![Ty::Nat], i64t),
             Nat(NatOp::FromU128) => (vec![prim(Scalar::U128)], Ty::Nat),
             Nat(NatOp::ToU128) => (vec![Ty::Nat], prim(Scalar::U128)),
+            Nat(NatOp::WordCount) => (vec![Ty::Nat], i64t),
+            Nat(NatOp::WordAt) => (vec![Ty::Nat, i64t], prim(Scalar::U64)),
             Int(IntOp::Add | IntOp::Sub | IntOp::Mul | IntOp::Div | IntOp::Rem) => {
                 (vec![Ty::Int, Ty::Int], Ty::Int)
             }
@@ -1910,15 +3048,10 @@ impl PrimOp {
             Int(IntOp::ToNat) => (vec![Ty::Int], Ty::Nat),
             Int(IntOp::FromI128) => (vec![prim(Scalar::I128)], Ty::Int),
             Int(IntOp::ToI128) => (vec![Ty::Int], prim(Scalar::I128)),
-            Bytes(BytesOp::New) => (vec![Ty::Nat], Ty::Bytes),
-            Bytes(BytesOp::Len) => (vec![Ty::Bytes], Ty::Nat),
-            Bytes(BytesOp::LenI64) => (vec![Ty::Bytes], i64t),
-            Bytes(BytesOp::Get) => (vec![Ty::Bytes, Ty::Nat], Ty::Nat),
-            Bytes(BytesOp::Set) => (vec![Ty::Bytes, Ty::Nat, Ty::Nat], Ty::Unit),
+            Int(IntOp::WordCount) => (vec![Ty::Int], i64t),
+            Int(IntOp::WordAt) => (vec![Ty::Int, i64t], prim(Scalar::U64)),
             Bytes(BytesOp::GetU8) => (vec![Ty::Bytes, Ty::Nat], u8t),
             Bytes(BytesOp::SetU8) => (vec![Ty::Bytes, Ty::Nat, u8t], Ty::Unit),
-            Bytes(BytesOp::GetU8At) => (vec![Ty::Bytes, i64t], u8t),
-            Bytes(BytesOp::SetU8At) => (vec![Ty::Bytes, i64t, u8t], Ty::Unit),
             Bytes(BytesOp::LoadLe32) => (vec![Ty::Bytes, Ty::Nat], u32t),
             Bytes(BytesOp::StoreLe32) => (vec![Ty::Bytes, Ty::Nat, u32t], Ty::Unit),
             Bytes(BytesOp::LoadLe32At) => (vec![Ty::Bytes, i64t], u32t),
@@ -1936,19 +3069,12 @@ impl PrimOp {
             }
             Bytes(BytesOp::Data) => (vec![Ty::Bytes], i64t),
             Bytes(BytesOp::Compare) => (vec![Ty::Bytes, Ty::Bytes], i64t),
-            Utf8(Utf8Op::Validate) => (vec![Ty::Bytes], Ty::Bool),
-            Utf8(Utf8Op::CountChars) => (vec![Ty::Bytes], Ty::Nat),
-            Utf8(Utf8Op::DecodeAt) => {
-                (vec![Ty::Bytes, Ty::Nat], opt(Ty::Tuple(vec![prim(Scalar::Char), Ty::Nat])))
-            }
-            Utf8(Utf8Op::Encode) => (vec![prim(Scalar::Char)], Ty::Bytes),
+            Bytes(BytesOp::Eq) => (vec![Ty::Bytes, Ty::Bytes], Ty::Bool),
             Sym(SymOp::Intern) => (vec![Ty::Bytes], Ty::Sym),
             Sym(SymOp::Name) => (vec![Ty::Sym], Ty::Bytes),
             Sym(SymOp::Eq) => (vec![Ty::Sym, Ty::Sym], Ty::Bool),
             Sym(SymOp::Cmp) => (vec![Ty::Sym, Ty::Sym], i64t),
             Text(TextOp::Sha256) => (vec![Ty::Bytes], Ty::Bytes),
-            Text(TextOp::Sha512 | TextOp::Sha1 | TextOp::Md5) => (vec![Ty::Bytes], Ty::Bytes),
-            Text(TextOp::HmacSha256) => (vec![Ty::Bytes, Ty::Bytes], Ty::Bytes),
             Text(TextOp::F64ToDecimal) => (vec![prim(Scalar::F64)], Ty::Bytes),
             Text(TextOp::F64FromDecimal) => (vec![Ty::Bytes], prim(Scalar::F64)),
             Platform(PlatformOp::RandomBytes) => (vec![Ty::Nat], Ty::Bytes),
@@ -1956,6 +3082,37 @@ impl PrimOp {
                 (vec![Ty::Bytes, Ty::Bool], i64t)
             }
             Platform(PlatformOp::FsTempDir) => (vec![Ty::Unit], Ty::Bytes),
+            Platform(PlatformOp::EnvGet | PlatformOp::FsReadlink | PlatformOp::FsCanonicalize) => {
+                (vec![Ty::Bytes], res(Ty::Bytes))
+            }
+            Platform(PlatformOp::EnvSet | PlatformOp::FsSymlink) => {
+                (vec![Ty::Bytes, Ty::Bytes], res(Ty::Unit))
+            }
+            Platform(PlatformOp::EnvUnset | PlatformOp::FsChdir) => {
+                (vec![Ty::Bytes], res(Ty::Unit))
+            }
+            Platform(PlatformOp::EnvList | PlatformOp::FsGetwd) => {
+                (vec![Ty::Unit], res(Ty::Bytes))
+            }
+            Platform(PlatformOp::FsOpen) => {
+                (vec![Ty::Bytes, i64t.clone(), i64t.clone()], res(i64t.clone()))
+            }
+            Platform(PlatformOp::FsFileRead) => (vec![i64t.clone(), Ty::Nat], res(Ty::Bytes)),
+            Platform(PlatformOp::FsFileWrite) => (vec![i64t.clone(), Ty::Bytes], res(Ty::Nat)),
+            Platform(PlatformOp::FsFileSeek) => {
+                (vec![i64t.clone(), i64t.clone(), i64t.clone()], res(i64t.clone()))
+            }
+            Platform(PlatformOp::FsFileReadAt) => {
+                (vec![i64t.clone(), i64t.clone(), Ty::Nat], res(Ty::Bytes))
+            }
+            Platform(PlatformOp::FsFileFlush | PlatformOp::FsFileClose) => {
+                (vec![i64t.clone()], res(Ty::Unit))
+            }
+            Platform(PlatformOp::FsFileTruncate) => {
+                (vec![i64t.clone(), i64t.clone()], res(Ty::Unit))
+            }
+            Platform(PlatformOp::FsStatExt) => (vec![Ty::Bytes, Ty::Bool], res(Ty::Bytes)),
+            Platform(PlatformOp::FsChmod) => (vec![Ty::Bytes, i64t.clone()], res(Ty::Unit)),
             Platform(PlatformOp::MapPackageBytes) => (vec![i64t.clone(), i64t.clone()], res(Ty::Bytes)),
             Platform(PlatformOp::PackageText) => (
                 vec![Ty::Bytes, i64t.clone(), i64t.clone()],
@@ -1989,15 +3146,37 @@ impl PrimOp {
                 let a = Ty::Param("a".into());
                 (vec![i64t, e], a)
             }
-            Net(NetOp::TcpConnect) => (vec![Ty::Bytes, i64t.clone()], res(i64t.clone())),
-            Net(NetOp::TcpListen) => (vec![Ty::Bytes, i64t.clone()], res(i64t.clone())),
+            Platform(PlatformOp::BytesEnsureUnique) => (vec![Ty::Bytes], Ty::Bytes),
+            Net(NetOp::TcpConnect | NetOp::TcpListen | NetOp::UdpBind) => {
+                (vec![Ty::Bytes, i64t.clone()], res(i64t.clone()))
+            }
+            Net(NetOp::TcpConnectUntil) => {
+                (vec![Ty::Bytes, i64t.clone(), i64t.clone(), i64t.clone()], res(i64t.clone()))
+            }
+            Net(NetOp::TcpConnectTimeout) => {
+                (vec![Ty::Bytes, i64t.clone(), i64t.clone()], res(i64t.clone()))
+            }
+            Net(NetOp::SetReadTimeout | NetOp::SetWriteTimeout) => {
+                (vec![i64t.clone(), i64t.clone()], res(Ty::Unit))
+            }
             Net(NetOp::TcpAccept) => (vec![i64t.clone()], res(i64t.clone())),
-            Net(NetOp::ListenerAddr) => (vec![i64t.clone()], res(Ty::Bytes)),
-            Net(NetOp::ListenerClose) => (vec![i64t.clone()], res(Ty::Unit)),
+            Net(NetOp::ListenerAddr | NetOp::UdpAddr) => (vec![i64t.clone()], res(Ty::Bytes)),
+            Net(NetOp::ListenerClose | NetOp::Close | NetOp::UdpClose) => {
+                (vec![i64t.clone()], res(Ty::Unit))
+            }
             Net(NetOp::UdpSend) => (vec![Ty::Bytes, i64t.clone(), Ty::Bytes], res(Ty::Nat)),
-            Net(NetOp::Read) => (vec![i64t.clone(), Ty::Nat], res(Ty::Bytes)),
+            Net(NetOp::UdpRecvFrom | NetOp::Read) => (vec![i64t.clone(), Ty::Nat], res(Ty::Bytes)),
+            Net(NetOp::ReadUntil) => {
+                (vec![i64t.clone(), Ty::Nat, i64t.clone(), i64t.clone()], res(Ty::Bytes))
+            }
+            Net(NetOp::UdpSendTo) => (
+                vec![i64t.clone(), Ty::Bytes, i64t.clone(), Ty::Bytes],
+                res(Ty::Nat),
+            ),
+            Net(NetOp::UnixConnect | NetOp::UnixListen) => (vec![Ty::Bytes], res(i64t.clone())),
+            Net(NetOp::UnixDgramSend) => (vec![Ty::Bytes, Ty::Bytes], res(Ty::Nat)),
             Net(NetOp::Write) => (vec![i64t.clone(), Ty::Bytes], res(Ty::Nat)),
-            Net(NetOp::Close) => (vec![i64t.clone()], res(Ty::Unit)),
+            Net(NetOp::WriteUntil) => (vec![i64t.clone(), Ty::Bytes, i64t.clone(), i64t.clone()], res(Ty::Nat)),
             Net(NetOp::Resolve) => (vec![Ty::Bytes, i64t.clone()], res(Ty::Bytes)),
             Proc(ProcOp::ArgCount) => (vec![Ty::Unit], Ty::Nat),
             Proc(ProcOp::Arg) => (vec![Ty::Nat], Ty::Bytes),
@@ -2010,6 +3189,8 @@ impl PrimOp {
             Proc(ProcOp::Read) => (vec![i64t.clone(), i64t.clone(), Ty::Nat], res(Ty::Bytes)),
             Proc(ProcOp::Wait) => (vec![i64t.clone()], res(Ty::Nat)),
             Proc(ProcOp::Close) => (vec![i64t.clone()], res(Ty::Unit)),
+            Proc(ProcOp::Pid) => (vec![i64t.clone()], res(i64t.clone())),
+            Proc(ProcOp::Kill) => (vec![i64t.clone(), i64t.clone()], res(Ty::Unit)),
             // The pseudo-terminal units follow the same boundary
             // convention: `Result` over the raw word. The open takes a
             // `Unit` argument so its declared arity matches the prelude's
@@ -2063,6 +3244,9 @@ impl PrimOp {
             Par { op: ParOp::Workers, .. } => (vec![Ty::Nat], Ty::Unit),
             Par { .. } => unreachable!("the parallel callback builtins are not foreign imports"),
             Ev { .. } => unreachable!("evidence-passing effect primitives are not foreign imports"),
+            ViewProxyNew { .. } | ViewProxyIs | ViewProxyCarrier { .. } => {
+                unreachable!("view proxy primitives are not foreign imports")
+            }
             Conv { from, to, mode } => {
                 let res = if mode == ConvMode::Checked { opt(prim(to)) } else { prim(to) };
                 (vec![prim(from)], res)
@@ -2243,13 +3427,13 @@ pub enum CPat {
     /// Zero-arity constructor; `tag` selects the branch. `classes` is
     /// parallel to `fields` (each field binder's class, resolved against
     /// the scrutinee's type); it is empty only before lowering.
-    Con { tag: usize, fields: Vec<LocalId>, classes: Vec<Class> },
+    Con { tag: usize, fields: CompactVec<LocalId>, classes: CompactVec<Class> },
 }
 
 impl CPat {
     /// A constructor pattern whose field classes lowering fills in.
     pub fn con(tag: usize, fields: Vec<LocalId>) -> CPat {
-        CPat::Con { tag, fields, classes: Vec::new() }
+        CPat::Con { tag, fields: fields.into(), classes: CompactVec::new() }
     }
 }
 
@@ -2257,10 +3441,40 @@ impl CPat {
 /// compiled comparison) with its optional weight beside it (attribute
 /// annotations specification section 2.1: a weight is a property of the
 /// alternative itself, never a parallel list on the decision node).
+/// Inner storage of [`CBranch`], boxed so `CBranch<B>` is 8 bytes and
+/// `Core::If` stays within the 32-byte payload budget (`sizeof(Core) == 40`).
 #[derive(Clone, Debug)]
-pub struct CBranch<B> {
+pub struct CBranchInner<B> {
     pub weight: Option<u32>,
     pub body: Box<B>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CBranch<B>(pub Box<CBranchInner<B>>);
+
+impl<B> std::ops::Deref for CBranch<B> {
+    type Target = CBranchInner<B>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<B> std::ops::DerefMut for CBranch<B> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+/// Boxed payload for [`Core::Release`] so `sizeof(Core)` stays at 40 bytes.
+#[derive(crate::StackClone, Debug)]
+pub struct CoreRelease {
+    pub block: LocalId,
+    pub moved: CompactVec<(LocalId, Class)>,
+    pub rest: CompactVec<(LocalId, Class)>,
+    pub token: Option<LocalId>,
+    pub body: Box<Core>,
 }
 
 /// One alternative of a `case` decision point, weight beside it (same
@@ -2274,19 +3488,21 @@ pub struct CAlt<B> {
 
 impl<B> CBranch<B> {
     /// An unweighted branch.
+    #[crate::grows_stack]
     pub fn new(body: B) -> Self {
-        CBranch { weight: None, body: Box::new(body) }
+        CBranch(Box::new(CBranchInner { weight: None, body: Box::new(body) }))
     }
 
     /// A weighted branch (weight is `Some` exactly when the decision
     /// point is fully annotated).
     pub fn weighted(weight: Option<u32>, body: B) -> Self {
-        CBranch { weight, body: Box::new(body) }
+        CBranch(Box::new(CBranchInner { weight, body: Box::new(body) }))
     }
 }
 
 impl<B> CAlt<B> {
     /// An unweighted alternative.
+    #[crate::grows_stack]
     pub fn new(pat: CPat, body: B) -> Self {
         CAlt { pat, weight: None, body: Box::new(body) }
     }
@@ -2298,21 +3514,19 @@ impl<B> CAlt<B> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub enum Core {
     /// Raw `i64` word constant (machine scalar values and words).
     Int(i64),
     /// A wide scalar constant (`I128`/`U128`, `design/wide-scalars.md`):
     /// the value's 128-bit two's complement bit pattern. Its class is
     /// `Wide`; code generation emits it as an `i128` operand.
-    Wide(u128),
+    Wide(Box<u128>),
     /// Mathematical `Nat`/`Int` constant, carried as a decimal digit
     /// string with an optional leading `-` (`nat` selects the `Nat`
     /// runtime). Code generation folds a value in the runtime's immediate
-    /// range to its constant word; a larger one goes through
-    /// `cinch_int_from_i64` when it fits an `i64` (an `Int` only), else
-    /// through `cinch_nat_from_decimal`/`cinch_int_from_decimal` over a
-    /// private constant string.
+    /// range to its constant word. Larger native literals share a
+    /// runtime-owned immutable box per site.
     ConstBig { nat: bool, digits: String },
     /// Constant `Bytes` (the compile-time fold of a collection literal
     /// and the file converters' `txt`/`bytes` payloads). Code generation
@@ -2330,7 +3544,7 @@ pub enum Core {
     /// the representation constructor's unit (`Data.String`'s
     /// `StrBuf`).
     ConstString { ctor: GlobalId, bytes: Vec<u8> },
-    /// Constant `Sym`: the interned name of a tick literal (primitive
+    /// Constant `Symbol`: the interned name of a tick literal (primitive
     /// types specification section 9). Code generation emits the name as
     /// a private constant and materialises the cell through
     /// `cinch_sym_intern` (the P14 constant-emission path); the runtime
@@ -2369,10 +3583,32 @@ pub enum Core {
     DictProj(Box<Core>, usize, Option<Box<MethodSite>>, Class),
     /// Record field projection: load the field from the record block
     /// (uniform-word slot, or the recorded offset for boundary layouts).
-    Proj(Box<Core>, ProjField),
+    Proj(Box<Core>, Box<ProjField>),
+    /// Borrowed identity test on a `KIND_CLOSURE` block: returns `Bool` (`Raw`
+    /// `0`/`1`) true iff word 0 equals `ptrtoint(ptr @"<fn_id>.app")` and word 2
+    /// (`filled_words`) equals `env_len`. Used by lambda-set devirtualization
+    /// (`crate::lambda_set`) to dispatch a closed set of closures stored in data
+    /// structures without indirect `@__apply`.
+    ClosureIs {
+        closure: Box<Core>,
+        fn_id: GlobalId,
+        env_len: usize,
+        check_env_len: bool,
+    },
+    /// Borrowed projection of captured word `index` (block word `3 + index`)
+    /// from a `KIND_CLOSURE` block, duplicating it by `class` to return an owned
+    /// value unless `borrowed` is set (when passed directly to a borrowed
+    /// callee parameter while the closure stays live). Same ownership contract
+    /// as `DictProj` and `Proj`.
+    ClosureEnv {
+        closure: Box<Core>,
+        index: usize,
+        class: Class,
+        borrowed: bool,
+    },
     /// Instance dictionary construction: call the instance's `mk` unit,
     /// with the class vector of the instance's own type parameters.
-    InstDict(GlobalId, Vec<Core>, Vec<Class>),
+    InstDict(GlobalId, CompactVec<Core>, CompactVec<Class>),
     /// Curried application spine with at least one argument.
     App(Box<Core>, Vec<Core>),
     /// Hoisted lambda: create a closure over `env` for function `fn_id`,
@@ -2380,7 +3616,7 @@ pub enum Core {
     /// `classes` is the hoisted unit's instantiation vector: the
     /// enclosing definition's identity vector at lowering, substituted
     /// when unfolding copies the closure into another unit.
-    Lam { fn_id: GlobalId, env: Vec<Core>, classes: Vec<Class> },
+    Lam { fn_id: GlobalId, env: CompactVec<Core>, classes: CompactVec<Class> },
     /// `let`, with the binder's class.
     Let(LocalId, Class, Box<Core>, Box<Core>),
     /// A join point: `body` is the join's code, reached only by a `Jump` of
@@ -2415,7 +3651,7 @@ pub enum Core {
     /// branch to it: no closure, no frame, no call.
     Join {
         id: JoinId,
-        params: Vec<(LocalId, Class)>,
+        params: CompactVec<(LocalId, Class)>,
         body: Box<Core>,
         rest: Box<Core>,
     },
@@ -2498,13 +3734,7 @@ pub enum Core {
     /// own word on the unique path, where the block is kept instead of
     /// freed, and to 0 otherwise. The body then holds one `Reuse` of that
     /// token, which writes a new constructor into the cell.
-    Release {
-        block: LocalId,
-        moved: Vec<(LocalId, Class)>,
-        rest: Vec<(LocalId, Class)>,
-        token: Option<LocalId>,
-        body: Box<Core>,
-    },
+    Release(Box<CoreRelease>),
     /// Reuse a dying constructor's cell for a new constructor (Lean 4's
     /// `reuse`, `src/Lean/Compiler/IR/ResetReuse.lean`; the same construct
     /// as Idris 2's RefC drop-and-reuse): allocate `ctor` from `args`, in
@@ -2528,7 +3758,7 @@ pub enum Core {
     /// every word. This is Lean's `partitionSelfSets`
     /// (`src/Lean/Compiler/LCNF/ExpandResetReuse.lean`), and the list is
     /// sorted and deduplicated.
-    Reuse { token: LocalId, ctor: GlobalId, args: Vec<Core>, already_set: Vec<u32> },
+    Reuse { token: LocalId, ctor: GlobalId, args: CompactVec<Core>, already_set: CompactVec<u32> },
     /// A typed quotation template under construction (staging): the
     /// template carrying `SpliceHole` placeholders plus the elaborated
     /// splice expressions, evaluated when the quote is constructed
@@ -2539,7 +3769,7 @@ pub enum Core {
     /// compile time only.
     Quote {
         template: Box<crate::ast::Term>,
-        holes: Vec<Core>,
+        holes: CompactVec<Core>,
         body: Option<Box<Core>>,
     },
     /// A `quoteDecls` template under construction (modules specification
@@ -2547,9 +3777,9 @@ pub enum Core {
     /// rules). `name_holes` marks the holes that fill declaration name
     /// slots (D46 name splices).
     DeclsQuote {
-        template: Vec<crate::ast::Decl>,
-        holes: Vec<Core>,
-        name_holes: Vec<usize>,
+        template: CompactVec<crate::ast::Decl>,
+        holes: CompactVec<Core>,
+        name_holes: CompactVec<usize>,
     },
     /// A macro argument's raw token tree: a `Syntax` value.
     SyntaxLit(Vec<crate::lexer::Token>, crate::syntax::SyntaxScope),
@@ -2602,6 +3832,12 @@ pub enum StageOp {
     QuoteInt,
     /// `Stage.quoteBool b`: approved constant transport.
     QuoteBool,
+    /// `Stage.quoteString s`: approved constant transport; the string
+    /// becomes a string literal.
+    QuoteString,
+    /// `Stage.quoteRef s`: code referring to the declaration the qualified
+    /// symbol `s` names, resolved by identity.
+    QuoteRef,
     /// `Stage.strNat s`: parse decimal digits into a `Nat`.
     StrNat,
     /// `Stage.natStr n`: render a `Nat` as decimal digits.
@@ -2610,10 +3846,10 @@ pub enum StageOp {
     StrAppend,
     /// `Stage.strLen s`.
     StrLen,
-    /// `name-to-sym nm`: reify a `Name` as the interned `Sym` of its
-    /// spelling (the `Name`/`Sym` correspondence, D123).
+    /// `name-to-sym nm`: reify a `Name` as the interned `Symbol` of its
+    /// spelling (the `Name`/`Symbol` correspondence, D123).
     NameToSym,
-    /// `sym-to-name s`: reify a `Sym` as the `Name` of its spelling.
+    /// `sym-to-name s`: reify a `Symbol` as the `Name` of its spelling.
     SymToName,
     /// Native scoped syntax construction. Bindings are opaque compile-time
     /// handles; these operations never substitute identifier strings.
@@ -2626,8 +3862,6 @@ pub enum StageOp {
     SyntaxApply,
     NameAppend,
     NamePrefix,
-    NameSuffix,
-    NameJoin,
     SyntaxDefinition,
     SyntaxRecord,
     SyntaxRecordDeclaration,
@@ -2639,20 +3873,7 @@ pub enum StageOp {
     SyntaxItems,
     SyntaxName,
     SyntaxError,
-    SyntaxCaptureType,
-    SyntaxDeclarationType,
-    SyntaxSignatureType,
-    SyntaxFunctionCode,
-    SyntaxDeclarationReference,
-    SyntaxApplyType,
-    SyntaxFunctionType,
-    SyntaxTupleType,
-    SyntaxSpecializeType,
-    SyntaxAddConstructor,
-    SyntaxExportDeclaration,
-    SyntaxAddEquations,
-    SyntaxPackCode,
-    SyntaxTupleCode,
+    SyntaxReifyType,
 }
 
 impl StageOp {
@@ -2675,6 +3896,8 @@ impl StageOp {
             "quoteNat" => QuoteNat,
             "quoteInt" => QuoteInt,
             "quoteBool" => QuoteBool,
+            "quoteString" => QuoteString,
+            "quoteRef" => QuoteRef,
             "strNat" => StrNat,
             "natStr" => NatStr,
             "strAppend" => StrAppend,
@@ -2690,8 +3913,6 @@ impl StageOp {
             "syntax-apply" => SyntaxApply,
             "name-append" => NameAppend,
             "name-prefix" => NamePrefix,
-            "name-suffix" => NameSuffix,
-            "name-join" => NameJoin,
             "syntax-definition" => SyntaxDefinition,
             "syntax-record" => SyntaxRecord,
             "syntax-record-declaration" => SyntaxRecordDeclaration,
@@ -2703,20 +3924,7 @@ impl StageOp {
             "syntax-specialize-declaration-type" => SyntaxSpecializeDeclarationType,
             "syntax-append-declarations" => SyntaxAppendDeclarations,
             "syntax-empty-declarations" => SyntaxEmptyDeclarations,
-            "syntax-capture-type" => SyntaxCaptureType,
-            "syntax-declaration-type" => SyntaxDeclarationType,
-            "syntax-signature-type" => SyntaxSignatureType,
-            "syntax-function-code" => SyntaxFunctionCode,
-            "syntax-declaration-reference" => SyntaxDeclarationReference,
-            "syntax-apply-type" => SyntaxApplyType,
-            "syntax-function-type" => SyntaxFunctionType,
-            "syntax-tuple-type" => SyntaxTupleType,
-            "syntax-specialize-type" => SyntaxSpecializeType,
-            "syntax-add-constructor" => SyntaxAddConstructor,
-            "syntax-export-declaration" => SyntaxExportDeclaration,
-            "syntax-add-equations" => SyntaxAddEquations,
-            "syntax-pack-code" => SyntaxPackCode,
-            "syntax-tuple-code" => SyntaxTupleCode,
+            "syntax-reify-type" => SyntaxReifyType,
 
             _ => return None,
         })
@@ -2741,6 +3949,8 @@ impl StageOp {
             QuoteNat => "quoteNat",
             QuoteInt => "quoteInt",
             QuoteBool => "quoteBool",
+            QuoteString => "quoteString",
+            QuoteRef => "quoteRef",
             StrNat => "strNat",
             NatStr => "natStr",
             StrAppend => "strAppend",
@@ -2756,8 +3966,6 @@ impl StageOp {
             SyntaxApply => "syntax-apply",
             NameAppend => "name-append",
             NamePrefix => "name-prefix",
-            NameSuffix => "name-suffix",
-            NameJoin => "name-join",
             SyntaxDefinition => "syntax-definition",
             SyntaxRecord => "syntax-record",
             SyntaxRecordDeclaration => "syntax-record-declaration",
@@ -2769,23 +3977,10 @@ impl StageOp {
             SyntaxSpecializeDeclarationType => "syntax-specialize-declaration-type",
             SyntaxAppendDeclarations => "syntax-append-declarations",
             SyntaxEmptyDeclarations => "syntax-empty-declarations",
-            SyntaxCaptureType => "syntax-capture-type",
-            SyntaxDeclarationType => "syntax-declaration-type",
-            SyntaxSignatureType => "syntax-signature-type",
-            SyntaxFunctionCode => "syntax-function-code",
-            SyntaxDeclarationReference => "syntax-declaration-reference",
-            SyntaxApplyType => "syntax-apply-type",
-            SyntaxFunctionType => "syntax-function-type",
-            SyntaxTupleType => "syntax-tuple-type",
-            SyntaxSpecializeType => "syntax-specialize-type",
-            SyntaxAddConstructor => "syntax-add-constructor",
-            SyntaxExportDeclaration => "syntax-export-declaration",
-            SyntaxAddEquations => "syntax-add-equations",
-            SyntaxPackCode => "syntax-pack-code",
-            SyntaxTupleCode => "syntax-tuple-code",
+            SyntaxReifyType => "syntax-reify-type",
 
         };
-        GlobalId(format!("<builtin>.Stage.{n}"))
+        GlobalId::new(format!("<builtin>.Stage.{n}"))
     }
 }
 
@@ -2842,7 +4037,7 @@ pub struct SchemaColumn {
 /// during compilation. Compile-time-only types (`Code`, `Syntax`,
 /// `Declarations`, `Name`, `String`, `Secret`, capabilities) never reach
 /// target code.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub enum Value {
     /// Machine scalar and `Char` words.
     Word(i64),
@@ -2862,7 +4057,7 @@ pub enum Value {
     Sym(String),
     /// A reified name (the `Name` signature member): the spelling of a
     /// declaration, value or type name as compile-time data (a name
-    /// quote, or the `sym-to-name` reification of a `Sym`).
+    /// quote, or the `sym-to-name` reification of a `Symbol`).
     Name(String),
     Bool(bool),
     Unit,
@@ -2898,11 +4093,6 @@ pub enum Value {
     PrimFn { op: PrimOp, args: Vec<Value> },
     /// A typed code value: the hygienically prepared template.
     Code(crate::ast::Term),
-    /// Existential code in heterogeneous construction lists; all annotations
-    /// and binding identities remain on the tree until ordinary checking.
-    PackedCode(crate::ast::Term),
-    /// Opaque, source-scoped native type syntax, never a runtime object.
-    TypeSyntax(crate::ast::Type),
     /// An opaque compile-time lexical binding. Its spelling grants no source
     /// authority; references carry the native quotation binding identity.
     SyntaxBinding(crate::syntax::ScopedValue),
@@ -2956,6 +4146,28 @@ pub mod big {
 
         pub fn is_zero(&self) -> bool {
             self.mag.is_empty()
+        }
+
+        /// The stage evaluator stores decimal limbs. Convert to binary for
+        /// the two magnitude observations, independently of target width.
+        pub(crate) fn magnitude_word(&self, index: Option<i64>) -> i64 {
+            let mut words = Vec::<u64>::new();
+            for &digit in self.mag.iter().rev() {
+                let mut carry = u128::from(digit);
+                for word in &mut words {
+                    carry += u128::from(*word) * u128::from(BASE);
+                    *word = carry as u64;
+                    carry >>= 64;
+                }
+                if carry != 0 {
+                    words.push(carry as u64);
+                }
+            }
+            match index {
+                Some(i) => usize::try_from(i).ok().and_then(|i| words.get(i)).copied().unwrap_or(0) as i64,
+                None if self.neg => -(words.len() as i64),
+                None => words.len() as i64,
+            }
         }
 
         pub fn from_i64(v: i64) -> Big {
@@ -3029,6 +4241,7 @@ pub mod big {
             Some(Big { neg, mag })
         }
 
+        #[crate::grows_stack]
         fn cmp_abs(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
             use std::cmp::Ordering;
             if a.len() != b.len() {
@@ -3043,6 +4256,7 @@ pub mod big {
             Ordering::Equal
         }
 
+        #[crate::grows_stack]
         pub fn cmp(&self, other: &Big) -> std::cmp::Ordering {
             use std::cmp::Ordering;
             match (self.is_zero(), other.is_zero()) {
@@ -3224,6 +4438,7 @@ pub mod big {
 /// hint attribute on a function declaration, erasable and never part of
 /// the contract projection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum InlineHint {
     /// `#[inline]`: inlining is desirable at the optimizer's discretion
     /// (LLVM `inlinehint`).
@@ -3244,6 +4459,7 @@ pub enum InlineHint {
 /// program's meaning, and is never an error when the function has no loop
 /// (the metadata has no terminator to attach to and none is emitted).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum UnrollHint {
     /// `#[unroll(N)]` with `N >= 1`: `!llvm.loop.unroll.count` with `N`.
     /// The parser maps `0` to [`UnrollHint::Disable`], so `Count` is never
@@ -3259,6 +4475,7 @@ pub enum UnrollHint {
 /// never observable behavior: they are erased before the contract
 /// projection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct FnHints {
     pub inline: Option<InlineHint>,
     /// `#[cold]` on a function declaration: the function is unlikely to
@@ -3271,6 +4488,9 @@ pub struct FnHints {
     /// `#[multiversion]` on a function declaration: clone-then-inline ISA
     /// specialization boundary (`crate::multiversion`).
     pub multiversion: bool,
+    /// `#[specialize]` / `#[specialize(k)]` (default 2, range 1..=4): opt-in
+    /// k-CFA polyvariant specialization depth for multi-level HOF pipelines.
+    pub specialize: Option<u8>,
     /// Bitmask of CPU ISA extensions (`crate::isa`) required to execute this
     /// function safely. Non-zero values emit LLVM `"target-features"` and
     /// forbid inlining into callers lacking those bits (SIGILL guard).
@@ -3282,6 +4502,7 @@ pub struct FnHints {
 /// is also re-derivable from the checked program; it is recorded on the
 /// [`FnDef`] so the optimizer can consult it on residual programs.
 #[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct FnMeta {
     /// Parameters with a `%1` or `%aff` usage multiplicity (`(index,
     /// mult)`); every unlisted parameter behaves as `%many`. Driving
@@ -3310,13 +4531,29 @@ pub struct FnMeta {
     /// table]), never core, so unfolding treats the unit as a leaf like
     /// a foreign import (section 7).
     pub prim_body: bool,
+    /// Whether `hints.inline = Some(InlineHint::Never)` was synthesized by
+    /// effect-evidence lowering (rather than a user `#[inline(never)]` hint),
+    /// so simplification may clear it once all evidence ops are eliminated.
+    pub ev_noinline: bool,
+    /// Local evidence lowering outlined this unit as the continuation of
+    /// a possibly suspending call. Imported units stay conservative.
+    #[serde(skip)]
+    pub ev_continuation: bool,
+    /// The checked performed row is closed and contains only effects
+    /// that cannot suspend through the evidence-passing ABI. Unlike
+    /// purity this includes ordinary IO. Unknown metadata stays conservative.
+    #[serde(default)]
+    pub no_evidence_yield: bool,
     /// The LLVM contract surface's facts about the definition (the
     /// effect-derived function attributes, the usage-derived parameter
     /// attributes, and the P20 assertions code generation re-states).
     pub contract: FnContract,
+    /// Refinement predicates attached to parameters `{ x: T | P }`, `(param_idx, pred_str)`.
+    pub param_refinements: Vec<(usize, String)>,
 }
 
 impl Default for FnMeta {
+    #[crate::grows_stack]
     fn default() -> Self {
         // Units the checker does not annotate (builtins and synthesized
         // helpers) are pure unless their body says otherwise; the
@@ -3329,7 +4566,11 @@ impl Default for FnMeta {
             dicts: Vec::new(),
             pure: true,
             prim_body: false,
+            ev_noinline: false,
+            ev_continuation: false,
+            no_evidence_yield: false,
             contract: FnContract::default(),
+            param_refinements: Vec::new(),
         }
     }
 }
@@ -3340,6 +4581,7 @@ impl Default for FnMeta {
 /// value word and, for pointer-shaped parameters, the pointee the role
 /// asserts.
 #[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct ParamContract {
     /// The parameter's type is a machine scalar, `Bool` or `Char`: the
     /// word is never undef or poison (`noundef`).
@@ -3371,6 +4613,7 @@ pub struct ParamContract {
 /// unchanged: the callee widens on entry and narrows on return, and the
 /// caller mirrors it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Crossing {
     /// A machine scalar of this many bits (`U8`/`I16`/`F32` and their
     /// siblings), whatever the target. `signed` says how the narrowed
@@ -3399,7 +4642,11 @@ pub enum Crossing {
 /// proof-derived; a fact the analyses did not establish stays `false` or
 /// `None` and the attribute is omitted rather than guessed.
 #[derive(Clone, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct FnContract {
+    /// Checked before representation specialization erases the payload to Raw.
+    #[serde(default)]
+    pub result_niche: Option<(usize, i64)>,
     /// The result value's range `[lo, hi)` as canonical words when the
     /// result type is bounded (`U8` and friends, `Bool`, `Fin n`):
     /// `!range` metadata on calls and the `range` attribute on the
@@ -3430,10 +4677,10 @@ pub struct FnContract {
 /// annotations specification section 4.3). `class` is the projected
 /// field's representation class: the projection hands out an owned
 /// reference to the field, so code generation counts it by this class.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq)]
 pub struct ProjField {
     pub slot: usize,
-    pub access: Option<FieldAccess>,
+    pub access: Option<Box<FieldAccess>>,
     pub class: Class,
     pub mutable: bool,
     /// The classes of the runtime fields before `slot`, when one of them
@@ -3441,7 +4688,7 @@ pub struct ProjField {
     /// payload words, so the field's word offset is `slot` plus the wide
     /// classes here. Empty means every earlier field is one word, which
     /// is every projection but a record's or a tuple's.
-    pub before: Vec<Class>,
+    pub before: CompactVec<Class>,
 }
 
 pub(crate) const MUTABLE_CELL: &str = "<builtin>.MutCell";
@@ -3454,7 +4701,7 @@ impl ProjField {
     }
 
     pub fn slot(slot: usize, class: Class) -> ProjField {
-        ProjField { slot, access: None, class, mutable: false, before: Vec::new() }
+        ProjField { slot, access: None, class, mutable: false, before: CompactVec::new() }
     }
 
     /// The payload word the field starts at: sum of word widths of all fields before it.
@@ -3471,7 +4718,7 @@ impl ProjField {
 /// annotations specification section 4.3): the recorded offset and size
 /// from the interface ABI table, plus how the stored bytes convert to
 /// and from the value word.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq)]
 pub struct FieldAccess {
     /// Byte offset from the payload base (the recorded layout offset).
     pub offset: u64,
@@ -3485,7 +4732,7 @@ pub struct FieldAccess {
 }
 
 /// The stored shape of a boundary-layout field.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq)]
 pub enum FieldShape {
     /// A machine scalar stored in `size` bytes (including `Bool` and
     /// `Unit` at their recorded widths): `signed` selects sign
@@ -3606,7 +4853,7 @@ pub enum CanonStep {
 /// return area: how the adapter stores it on the way out and rebuilds
 /// the safe word on the way in. `offset` is relative to the value's
 /// base (the return-area base plus the case payload offset).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq)]
 pub enum CanonShape {
     /// A machine scalar stored in `size` bytes.
     Scalar { offset: u64, size: u64, signed: bool },
@@ -3810,9 +5057,165 @@ pub struct FnDef {
     pub repr: UnitRepr,
 }
 
+impl CPat {
+    #[crate::grows_stack]
+    pub fn shrink_to_fit(&mut self) {
+        if let CPat::Con { fields, classes, .. } = self {
+            fields.shrink_to_fit();
+            classes.shrink_to_fit();
+        }
+    }
+}
+
+impl Core {
+    /// Recursively release spare capacity in all inner `Vec`/`String`/`CompactVec` buffers.
+    #[crate::grows_stack]
+    pub fn shrink_to_fit(&mut self) {
+        match self {
+            Core::ConstBig { digits, .. } => digits.shrink_to_fit(),
+            Core::ConstBytes(bytes) => bytes.shrink_to_fit(),
+            Core::ConstString { bytes, .. } => bytes.shrink_to_fit(),
+            Core::ConstSym(s) | Core::Foreign(s) | Core::StrLit(s) => s.shrink_to_fit(),
+            Core::Global(_, classes) | Core::Ctor(_, classes) => classes.shrink_to_fit(),
+            Core::DictProj(e, _, site, _) => {
+                e.shrink_to_fit();
+                if let Some(s) = site.as_mut() {
+                    s.class.shrink_to_fit();
+                    s.own.shrink_to_fit();
+                }
+            }
+            Core::Proj(e, field) => {
+                e.shrink_to_fit();
+                field.before.shrink_to_fit();
+            }
+            Core::ClosureIs { closure, .. } | Core::ClosureEnv { closure, .. } => {
+                closure.shrink_to_fit();
+            }
+            Core::InstDict(_, args, classes) => {
+                for a in args.as_mut_slice() {
+                    a.shrink_to_fit();
+                }
+                args.shrink_to_fit();
+                classes.shrink_to_fit();
+            }
+            Core::App(head, args) => {
+                head.shrink_to_fit();
+                for a in args.iter_mut() {
+                    a.shrink_to_fit();
+                }
+                args.shrink_to_fit();
+            }
+            Core::Lam { env, classes, .. } => {
+                for a in env.as_mut_slice() {
+                    a.shrink_to_fit();
+                }
+                env.shrink_to_fit();
+                classes.shrink_to_fit();
+            }
+            Core::Let(_, _, v, b) => {
+                v.shrink_to_fit();
+                b.shrink_to_fit();
+            }
+            Core::Join { params, body, rest, .. } => {
+                params.shrink_to_fit();
+                body.shrink_to_fit();
+                rest.shrink_to_fit();
+            }
+            Core::Jump { args, .. } => {
+                for a in args.iter_mut() {
+                    a.shrink_to_fit();
+                }
+                args.shrink_to_fit();
+            }
+            Core::If(c, t, e) => {
+                c.shrink_to_fit();
+                t.body.shrink_to_fit();
+                e.body.shrink_to_fit();
+            }
+            Core::Case { scrut, alts } => {
+                scrut.shrink_to_fit();
+                for alt in alts.iter_mut() {
+                    alt.pat.shrink_to_fit();
+                    alt.body.shrink_to_fit();
+                }
+                alts.shrink_to_fit();
+            }
+            Core::Demand(e, _)
+            | Core::LazyInit(_, e)
+            | Core::BoxInit(_, e, _)
+            | Core::BoxGet(e, _)
+            | Core::BoxClear(e, _)
+            | Core::RefSet(_, e, _)
+            | Core::Dup(_, _, e)
+            | Core::Drop(_, _, e) => e.shrink_to_fit(),
+            Core::Release(r) => {
+                r.moved.shrink_to_fit();
+                r.rest.shrink_to_fit();
+                r.body.shrink_to_fit();
+            }
+            Core::Reuse { args, already_set, .. } => {
+                for a in args.as_mut_slice() {
+                    a.shrink_to_fit();
+                }
+                args.shrink_to_fit();
+                already_set.shrink_to_fit();
+            }
+            Core::Quote { holes, body, .. } => {
+                for h in holes.as_mut_slice() {
+                    h.shrink_to_fit();
+                }
+                holes.shrink_to_fit();
+                if let Some(b) = body.as_mut() {
+                    b.shrink_to_fit();
+                }
+            }
+            Core::DeclsQuote { template, holes, name_holes } => {
+                template.shrink_to_fit();
+                for h in holes.as_mut_slice() {
+                    h.shrink_to_fit();
+                }
+                holes.shrink_to_fit();
+                name_holes.shrink_to_fit();
+            }
+            Core::SyntaxLit(tokens, _) => tokens.shrink_to_fit(),
+            Core::Int(_)
+            | Core::Wide(_)
+            | Core::Bool(_)
+            | Core::Unit
+            | Core::Var(_)
+            | Core::SpliceVal(_)
+            | Core::Prim(_)
+            | Core::LazyAlloc
+            | Core::BoxAlloc
+            | Core::Fault
+            | Core::EvAllocEntry
+            | Core::Bubble
+            | Core::Zero(_) => {}
+        }
+    }
+}
+
 impl FnDef {
     pub fn arity(&self) -> usize {
         self.params.len()
+    }
+
+    /// Release spare heap capacity across the function's body and metadata vectors.
+    #[crate::grows_stack]
+    pub fn shrink_to_fit(&mut self) {
+        self.body.shrink_to_fit();
+        self.params.shrink_to_fit();
+        for p in &mut self.params {
+            p.shrink_to_fit();
+        }
+        self.repr.params.shrink_to_fit();
+        self.repr.fields.shrink_to_fit();
+        self.meta.linear.shrink_to_fit();
+        self.meta.unique_params.shrink_to_fit();
+        self.meta.immortal_params.shrink_to_fit();
+        self.meta.pure_arrows.shrink_to_fit();
+        self.meta.dicts.shrink_to_fit();
+        self.meta.contract.params.shrink_to_fit();
     }
 }
 
@@ -3834,6 +5237,9 @@ pub struct InstanceDef {
     /// the class's. A method unit's vector is the instance's followed by
     /// those.
     pub own: Vec<usize>,
+    /// (logical method, own parameter) positions of higher-kinded type
+    /// formers. These always use the object ABI, even across modules.
+    pub own_formers: Vec<(usize, usize)>,
 }
 
 /// Per-constructor plan inside a polymorphic pointer-tagged niche sum (Tier 1C).
@@ -3928,6 +5334,34 @@ pub struct Program {
     /// primitive may retain or return an alias, so this convention alone
     /// never proves that a caller's frame allocation is safe.
     pub borrowed: std::collections::BTreeMap<String, Vec<bool>>,
+    /// Non-escaping parameter summaries imported from precompiled dependency
+    /// `.cpk` package objects (`"non_escape"` per unit row), enabling callers
+    /// in open/package builds to stack-allocate (`RC_FRAME`) values passed to
+    /// proven non-escaping imported parameters.
+    pub imported_non_escape: std::collections::BTreeMap<String, Vec<bool>>,
+    /// Higher-order / lambda-set summaries imported from `.cpk` package
+    /// objects (`"lss"` per unit row), preserving closed target sets, param
+    /// forwarding, and non-called closure parameters across package boundaries.
+    pub imported_lss: std::collections::BTreeMap<String, ImportedLssSummary>,
+    /// Exported unit ABI signatures (`params`, `result`) imported from `.cpk`
+    /// package objects so devirtualization can emit direct external calls and
+    /// `ClosureIs` checks against imported targets.
+    pub imported_units: std::collections::BTreeMap<String, ImportedUnitAbi>,
+    /// Instance dictionaries a linked `.cpk` package object defines
+    /// (`"dictionaries"` in its ABI), for an instance this program knows
+    /// only by its header: code generation builds or reads the dictionary
+    /// from these rows instead of the method units' definitions.
+    pub imported_dictionaries: std::collections::BTreeMap<String, ImportedDictionaryAbi>,
+    /// Fixed dictionary prefixes read by separately compiled projections.
+    pub imported_families: std::collections::BTreeMap<String, crate::specialize::MethodFamily>,
+    /// Target-IR `prim` plans carried by linked `.cpk` package optimisations so
+    /// saturated direct calls can emit local `alwaysinline` target-IR workers
+    /// without polluting this build's own `prims` manifest.
+    pub imported_prims: Vec<PrimPlan>,
+    /// Module names owned by external `.cpk` package objects in this build:
+    /// `lambda_set` treats units in these modules as external boundaries fed by
+    /// `imported_lss` rather than peeking at their checked bodies.
+    pub external_modules: Vec<String>,
     /// The units of an open program whose lent convention lives in a
     /// worker rather than at their own symbol (`crate::rc::insert_open`):
     /// the symbol stays owned for callers in other artifacts, and the
@@ -3942,6 +5376,11 @@ pub struct Program {
     /// meet at link time. Empty for a whole program, where every module is
     /// simply emitted.
     pub private_modules: Vec<String>,
+    /// Units this artifact defines with weak-ODR linkage: an instantiation
+    /// object's copies of a package's polymorphic units (design/interface-
+    /// checking.md section 4.9). Every object that defines one of them
+    /// defines the same code, and the linker keeps one.
+    pub odr_units: Vec<String>,
     /// Interned POD unboxed value layouts (`#[repr(value)]`, `FixedArray`,
     /// and `withLocal` cells) referenced by `ValueLayoutId` (`u32`).
     pub value_layouts: Vec<ValueLayout>,
@@ -3950,10 +5389,137 @@ pub struct Program {
     /// generation emits branchless `Release` and unconditional `Reuse` for
     /// them (when not in `--rc-debug` mode and not receiving a frame block).
     pub unique_releases: std::collections::BTreeMap<String, std::collections::BTreeSet<usize>>,
+    /// Function unit names whose return type has `type_mult(τ) in {%1, %aff}`
+    /// (including imported external declarations), guaranteeing `rc == 1`.
+    pub type_returns_unique: std::collections::BTreeSet<String>,
+    /// Lifted `spawn` closure worker unit names whose counted captures are all
+    /// statically `DeepUnique` (`%1`/`%aff` with zero `%many` heap descendants),
+    /// allowing `@cinch_task_spawn_unique` to skip `cinch_mark_mt`.
+    pub deep_unique_spawn_closures: std::collections::BTreeSet<String>,
     /// Polymorphic pointer-tagged niche plans keyed by data nominal identity.
     pub poly_niche: std::collections::HashMap<String, PolyNichePlan>,
     /// Constructor unit name -> `(data_identity, PolyNicheCtor)`.
     pub poly_niche_ctors: std::collections::HashMap<String, (String, PolyNicheCtor)>,
+    /// Resolved process-wide global allocator configuration (`#[global-allocator]`).
+    pub global_allocator: GlobalAllocatorPlan,
+    /// Cited signature laws from `Represent` instance `justify` clauses
+    /// (merged into `assumptions.declared` in the build manifest).
+    pub repr_assumptions: Vec<String>,
+    /// Recorded `Represent` fast-path specialization firings (merged into
+    /// `specialization.sites` in the build manifest).
+    pub repr_sites: Vec<OptSite>,
+    /// Zero-initialized POD static and thread-local storage definitions.
+    pub statics: Vec<StaticDef>,
+    /// True once `crate::wide::insert_edges` has already run on this program.
+    pub(crate) wide_edges_inserted: bool,
+    /// Metadata for `world`-scoped `open data` constructors (unit id -> meta).
+    pub open_world_ctors: std::collections::BTreeMap<String, OpenWorldCtorMeta>,
+    /// Step-4 sealed `world` `open data` definitions emitted once in the root link unit.
+    pub open_world_sealed_defs: Vec<OpenWorldCtorMeta>,
+    /// Module whose `.o` emits `open_world_sealed_defs` (None = whole-program / entry module).
+    pub open_world_seal_module: Option<String>,
+    /// Per-function effect labels (`"Mod.fn"` -> set of effect names) for `RequireCond::EffectDisjoint`.
+    pub fn_effects: HashMap<String, std::collections::BTreeSet<String>>,
+}
+
+/// Separate-compilation metadata for a `world`-scoped `open data` constructor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenWorldCtorMeta {
+    pub open_type: String,
+    pub owner_module: String,
+    pub ctor_name: String,
+    pub placeholder_tag: usize,
+    pub sealed_tag: Option<usize>,
+    pub tag_sym: String,
+    pub desc_sym: String,
+    pub fields: usize,
+    pub counted_mask: u64,
+}
+
+pub fn mangle_open_symbol_part(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+pub fn open_world_tag_symbol(open_type: &str, owner_module: &str, ctor_name: &str) -> String {
+    format!(
+        "__cinch_open_tag_{}_{}_{}",
+        mangle_open_symbol_part(open_type),
+        mangle_open_symbol_part(owner_module),
+        mangle_open_symbol_part(ctor_name),
+    )
+}
+
+pub fn open_world_desc_symbol(open_type: &str, owner_module: &str, ctor_name: &str) -> String {
+    format!(
+        "__cinch_open_desc_{}_{}_{}",
+        mangle_open_symbol_part(open_type),
+        mangle_open_symbol_part(owner_module),
+        mangle_open_symbol_part(ctor_name),
+    )
+}
+
+/// Resolved process-wide global allocator configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum GlobalAllocatorPlan {
+    /// Default runtime allocator (small-class slab + OS fallback).
+    #[default]
+    Default,
+    /// Bypass the small-class slab and delegate directly to the system allocator.
+    System,
+    /// Pre-claim a fixed-capacity pool at startup before `main` runs, locking
+    /// out OS allocation for the duration of `main`.
+    StartupPool {
+        bytes: u64,
+        /// Human-readable provenance for manifest reporting (e.g. `"pool(64K)"` or `"bounded(4)"`).
+        provenance: String,
+    },
+    /// Custom global allocator hooks installed at process startup.
+    Custom {
+        /// Qualified unit name of the `alloc :: U64 -> U64 -> U64` hook.
+        alloc_fn: String,
+        /// Qualified unit name of the `free :: U64 -> U64 -> U64 -> Unit` hook.
+        free_fn: String,
+        /// Optional qualified unit name of `realloc :: U64 -> U64 -> U64 -> U64 -> U64`.
+        realloc_fn: Option<String>,
+    },
+}
+
+/// Higher-order lambda-set summary published per unit row (`"lss"`) in `.cpk`
+/// package object ABI metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportedLssSummary {
+    pub ret_closed: bool,
+    pub ret_params: Vec<usize>,
+    pub ret_targets: Vec<(String, usize, usize)>,
+    pub called_params: Vec<bool>,
+}
+
+/// Physical unit ABI signature published per unit row in `.cpk` metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportedUnitAbi {
+    /// Optional direct-call companion. None for objects built before this ABI.
+    pub result_niche: Option<(String, String, usize, i64)>,
+    pub params: Vec<Class>,
+    pub result: Option<Class>,
+}
+
+/// An instance dictionary published per `"dictionaries"` row in `.cpk`
+/// metadata: each method unit with its arity, the stored word classes, and
+/// the value slots captured ahead of the factory context.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportedDictionaryAbi {
+    pub context_arity: usize,
+    pub methods: Vec<(String, usize)>,
+    pub fields: Vec<Class>,
+    pub values: Vec<Vec<usize>>,
 }
 
 /// Where a unit with lent parameters takes them ([`Program::lent_entries`]).
@@ -3987,12 +5553,31 @@ impl Program {
             stack: Default::default(),
             inline: Default::default(),
             borrowed: Default::default(),
+            imported_non_escape: Default::default(),
+            imported_lss: Default::default(),
+            imported_units: Default::default(),
+            imported_dictionaries: Default::default(),
+            imported_families: Default::default(),
+            imported_prims: Vec::new(),
+            external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),
+            odr_units: Vec::new(),
             value_layouts: Vec::new(),
             unique_releases: Default::default(),
+            type_returns_unique: Default::default(),
+            deep_unique_spawn_closures: Default::default(),
             poly_niche: Default::default(),
             poly_niche_ctors: Default::default(),
+            global_allocator: GlobalAllocatorPlan::Default,
+            repr_assumptions: Vec::new(),
+            repr_sites: Vec::new(),
+            statics: Vec::new(),
+            wide_edges_inserted: false,
+            open_world_ctors: Default::default(),
+            open_world_sealed_defs: Vec::new(),
+            open_world_seal_module: None,
+            fn_effects: Default::default(),
         }
     }
 
@@ -4030,12 +5615,31 @@ impl Program {
             stack: self.stack.clone(),
             inline: self.inline.clone(),
             borrowed: self.borrowed.clone(),
+            imported_non_escape: self.imported_non_escape.clone(),
+            imported_lss: self.imported_lss.clone(),
+            imported_units: self.imported_units.clone(),
+            imported_dictionaries: self.imported_dictionaries.clone(),
+            imported_families: self.imported_families.clone(),
+            imported_prims: self.imported_prims.clone(),
+            external_modules: self.external_modules.clone(),
             lent_entries: self.lent_entries.clone(),
             private_modules: self.private_modules.clone(),
+            odr_units: self.odr_units.clone(),
             value_layouts: self.value_layouts.clone(),
             unique_releases: self.unique_releases.clone(),
+            type_returns_unique: self.type_returns_unique.clone(),
+            deep_unique_spawn_closures: self.deep_unique_spawn_closures.clone(),
             poly_niche: self.poly_niche.clone(),
             poly_niche_ctors: self.poly_niche_ctors.clone(),
+            global_allocator: self.global_allocator.clone(),
+            repr_assumptions: self.repr_assumptions.clone(),
+            repr_sites: self.repr_sites.clone(),
+            statics: self.statics.clone(),
+            wide_edges_inserted: self.wide_edges_inserted,
+            open_world_ctors: self.open_world_ctors.clone(),
+            open_world_sealed_defs: self.open_world_sealed_defs.clone(),
+            open_world_seal_module: self.open_world_seal_module.clone(),
+            fn_effects: self.fn_effects.clone(),
         }
     }
 }
@@ -4086,18 +5690,44 @@ pub struct RewriteRule {
 /// where its condition holds (platform proofs and SIMD specification
 /// section 3: a target rule applies only in a region where the required
 /// capability is valid).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq)]
 pub enum RequireCond {
     /// No `require` clause (or one that is statically true).
     Always,
+    /// Conjunction of multiple conditions (e.g., multiple `%0` preconditions).
+    All(Vec<RequireCond>),
     /// `Available v` over the rule's `using` binder `hole` of class
     /// `class`: the rule applies only where that capability is in the
     /// enclosing function's validity scope.
     CapabilityInScope { hole: LocalId, class: String },
+    /// `%0` side condition discharged via dominating `meta/core-guards` + `DomTree`
+    /// or active branch guard in scope, matching guarded argument holes.
+    GuardDominated {
+        cond_fn: String,
+        arg_holes: Vec<Option<LocalId>>,
+        sense: bool,
+    },
+    /// A refinement comparison over rule holes and integer literals. The
+    /// optimizer discharges it only when both operands are integer literals
+    /// at the match site; every other firing is refused.
+    RefinementCmp {
+        op: CmpOp,
+        lhs: CondOperand,
+        rhs: CondOperand,
+    },
+    /// Effect-aware commutation / pure hole / disjoint effect check via `meta/fn-effects`.
+    EffectDisjoint { holes: Vec<LocalId> },
     /// Statically false: the rule never applies.
     Never,
     /// Not statically decidable at the match site: refused there.
     Unknown,
+}
+
+/// One operand of a [`RequireCond::RefinementCmp`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CondOperand {
+    Hole(LocalId),
+    Int(i128),
 }
 
 /// A `prim` declaration's tier (primitive operations and inline target
@@ -4144,6 +5774,10 @@ pub struct PrimBodyPlan {
     pub trust_id: String,
     /// The containment validation result (specification section 4).
     pub validation: String,
+    /// Produced by actual register-only LLVM containment, or the same
+    /// fully-verified typed NoUF scalar/vector lowering. Neither an effect
+    /// row nor an opaque/imported/synthesized body's metadata grants it.
+    pub(crate) guard_memory_free: bool,
     /// Formal verification receipts emitted when `justify verify*` discharges
     /// this body's obligations through `prim_verify`.
     pub receipts: Vec<crate::prim_verify::TrustReceipt>,
@@ -4220,6 +5854,8 @@ pub struct PrimPlan {
     /// The law identities the contract is stated over (the justified
     /// tier's contract identity).
     pub laws: Vec<String>,
+    /// Checked proof of the selected body, not a law or solver certificate.
+    pub proof: Option<String>,
     /// Optional resolved specification identity (`Module.spec#<hash>`) from
     /// a `prim ... spec <expr> where` declaration.
     pub spec: Option<String>,
@@ -4267,9 +5903,9 @@ fn scan_unit_of(
 ) -> Option<(String, usize)> {
     match e {
         Core::Global(id, _) | Core::Ctor(id, _) => fns
-            .get(&id.0)
-            .or_else(|| insts.get(&id.0))
-            .map(|a| (id.0.clone(), *a)),
+            .get(id.as_str())
+            .or_else(|| insts.get(id.as_str()))
+            .map(|a| (id.to_string(), *a)),
         Core::Prim(op) => Some((op.symbol(), op.arity())),
         Core::Foreign(n) => foreigns.get(n).map(|p| (n.clone(), p.arity())),
         _ => None,
@@ -4328,7 +5964,7 @@ pub(crate) fn tail_widths_for_groups(
     groups: &[(TailGroup, Option<usize>)],
 ) -> HashMap<String, usize> {
     let arities: HashMap<&str, usize> =
-        program.fns.iter().map(|f| (f.id.0.as_str(), f.arity())).collect();
+        program.fns.iter().map(|f| (f.id.as_str(), f.arity())).collect();
     let mut widths = HashMap::new();
     for (group, width) in groups {
         let Some(width) = *width else {
@@ -4418,18 +6054,19 @@ pub(crate) fn tail_groups(program: &Program) -> Vec<(TailGroup, Option<usize>)> 
     // symbolic names once at the call edge and use dense IDs thereafter.
     let bodies = program.fns.iter()
         .filter(|f| f.prim.is_none() && f.ctor.is_none())
-        .map(|f| (f.id.0.as_str(), f))
+        .map(|f| (f.id.as_str(), f))
         .collect::<HashMap<_, _>>();
     let mut functions: Vec<_> = bodies.into_values().collect();
-    functions.sort_unstable_by(|a, b| a.id.0.cmp(&b.id.0));
+    functions.sort_unstable_by(|a, b| a.id.symbol().cmp(&b.id.symbol()));
     let index: HashMap<_, _> = functions.iter().enumerate()
-        .map(|(id, f)| (f.id.0.as_str(), id)).collect();
+        .map(|(id, f)| (f.id.as_str(), id)).collect();
 
+    #[crate::grows_stack]
     fn collect_edges(e: &Core, index: &HashMap<&str, usize>, out: &mut Vec<usize>) {
         match e {
             Core::App(head, _) => {
                 if let Core::Global(name, _) = &**head {
-                    if let Some(&id) = index.get(name.0.as_str()) {
+                    if let Some(&id) = index.get(name.as_str()) {
                         out.push(id);
                     }
                 }
@@ -4449,6 +6086,7 @@ pub(crate) fn tail_groups(program: &Program) -> Vec<(TailGroup, Option<usize>)> 
         out
     }).collect();
 
+    #[crate::grows_stack]
     fn visit_tail_calls(e: &Core, apply: &mut impl FnMut(&str, usize)) {
         match e {
             Core::Let(_, _, _, body) => visit_tail_calls(body, apply),
@@ -4463,7 +6101,7 @@ pub(crate) fn tail_groups(program: &Program) -> Vec<(TailGroup, Option<usize>)> 
             }
             Core::App(head, args) => {
                 if let Core::Global(name, _) = &**head {
-                    apply(&name.0, args.len());
+                    apply(&name.symbol(), args.len());
                 }
             }
             _ => {}
@@ -4497,18 +6135,18 @@ pub(crate) fn tail_groups(program: &Program) -> Vec<(TailGroup, Option<usize>)> 
                 let caller_arity = caller.arity();
                 if args != callee_arity {
                     fallback.get_or_insert_with(|| format!(
-                        "tail call {} -> {name}: applied to {args} arguments, unit arity {callee_arity}", caller.id.0
+                        "tail call {} -> {name}: applied to {args} arguments, unit arity {callee_arity}", caller.id.symbol()
                     ));
                 } else if callee_arity != caller_arity && !widenable {
                     fallback.get_or_insert_with(|| format!(
-                        "tail call {} -> {name}: arity {callee_arity} differs from caller arity {caller_arity}", caller.id.0
+                        "tail call {} -> {name}: arity {callee_arity} differs from caller arity {caller_arity}", caller.id.symbol()
                     ));
                 } else {
                     widen |= callee_arity != caller_arity;
                 }
             });
         }
-        let names = members.iter().map(|&member| functions[member].id.0.clone()).collect();
+        let names = members.iter().map(|&member| functions[member].id.to_string()).collect();
         let mark = fallback.map_or_else(|| "marked".into(), |reason| format!("fallback ({reason})"));
         groups.push((TailGroup { members: names, mark }, widen.then_some(width)));
     }
@@ -4539,15 +6177,15 @@ pub fn calls_to(
     let mut fns: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut insts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for f in &program.fns {
-        fns.insert(f.id.0.clone(), f.arity());
+        fns.insert(f.id.to_string(), f.arity());
     }
     for i in &program.instances {
-        insts.insert(format!("{}.mk", i.id.0), i.subdict_count);
+        insts.insert(format!("{}.mk", i.id.symbol()), i.subdict_count);
     }
     let body = program
         .fns
         .iter()
-        .find(|f| f.id.0 == unit && f.prim.is_none() && f.ctor.is_none())
+        .find(|f| f.id.symbol() == unit && f.prim.is_none() && f.ctor.is_none())
         .map(|f| &f.body);
     let Some(body) = body else {
         return Vec::new();
@@ -4562,6 +6200,7 @@ pub fn calls_to(
 /// an application), and every other subterm is scanned in non-tail
 /// position. A hoisted lambda's body is another unit's body, so only
 /// its captured environment is scanned here.
+#[crate::grows_stack]
 fn calls_walk(
     e: &Core,
     tail: bool,
@@ -4577,8 +6216,8 @@ fn calls_walk(
         | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc
         | Core::SyntaxLit(..) | Core::StrLit(_) => {}
         Core::Reuse { ctor, args, .. } => {
-            if callees.contains(&ctor.0) {
-                out.push(CallSite { callee: ctor.0.clone(), tail: false });
+            if callees.contains(ctor.as_str()) {
+                out.push(CallSite { callee: ctor.to_string(), tail: false });
             }
             for a in args {
                 calls_walk(a, false, fns, insts, foreigns, callees, out);
@@ -4597,7 +6236,7 @@ fn calls_walk(
                 calls_walk(h, false, fns, insts, foreigns, callees, out);
             }
         }
-        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => {
+        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => {
             calls_walk(d, false, fns, insts, foreigns, callees, out)
         }
         Core::InstDict(_, args, _) => {
@@ -4639,8 +6278,11 @@ fn calls_walk(
         Core::BoxInit(_, v, _) | Core::LazyInit(_, v) | Core::RefSet(_, v, _) => {
             calls_walk(v, false, fns, insts, foreigns, callees, out)
         }
-        Core::Dup(_, _, body) | Core::Drop(_, _, body) | Core::Release { body, .. } => {
+        Core::Dup(_, _, body) | Core::Drop(_, _, body) => {
             calls_walk(body, tail, fns, insts, foreigns, callees, out)
+        }
+        Core::Release(r) => {
+            calls_walk(&r.body, tail, fns, insts, foreigns, callees, out)
         }
         Core::If(c, t, fe) => {
             calls_walk(c, false, fns, insts, foreigns, callees, out);
@@ -4820,19 +6462,26 @@ fn host_target_components() -> (&'static str, &'static str, &'static str) {
         "linux" => "linux",
         "windows" => "windows",
         "freebsd" => "freebsd",
+        "openbsd" => "openbsd",
+        "netbsd" => "netbsd",
+        "dragonfly" => "dragonfly",
+        "illumos" => "illumos",
+        "solaris" => "solaris",
+        "aix" => "aix",
         other => other,
     };
-    // Kept in the triple spelling (`aarch64`, `x86_64`) so `--target`
+    // Kept in the triple spelling (`aarch64`, `x86_64`, ...) so `--target`
     // compares against a real triple; manifest conditions normalise the
     // friendly `arm64` to it.
     let arch = match std::env::consts::ARCH {
-        "x86" => "x86_64",
+        "x86" => "i686",
         other => other,
     };
     let libc = match os {
         "darwin" => "libSystem",
         "linux" => "glibc",
         "windows" => "msvcrt",
+        "freebsd" | "openbsd" | "netbsd" | "dragonfly" | "illumos" | "solaris" | "aix" => "libc",
         _ => "none",
     };
     (os, arch, libc)
@@ -4842,7 +6491,8 @@ fn host_target_components() -> (&'static str, &'static str, &'static str) {
 fn host_vendor(os: &str) -> &'static str {
     match os {
         "darwin" => "apple",
-        "windows" => "pc",
+        "windows" | "solaris" => "pc",
+        "aix" => "ibm",
         _ => "unknown",
     }
 }
@@ -4880,7 +6530,11 @@ impl TargetProfile {
             libc: libc.to_string(),
             os_version: None,
             word_size: 64,
-            endian: "little".to_string(),
+            endian: if cfg!(target_endian = "big") {
+                "big".to_string()
+            } else {
+                "little".to_string()
+            },
             vector_shape: VectorShape::Fixed(8),
             features: vec!["u32.wrappingAdd".to_string()],
             fuel: 8,
@@ -4960,6 +6614,18 @@ impl TargetProfile {
             deny_todo: false,
             runtime_dispatch: false,
         }
+    }
+
+    /// A wasm64 target (WebAssembly Memory64): `Usize`/`Isize` and pointers
+    /// are 64 bits, with the same freestanding/component artifact shapes as
+    /// `wasm32`.
+    pub fn wasm64(artifact: ArtifactProfile) -> Self {
+        let mut profile = Self::wasm32(artifact);
+        profile.name = format!("wasm64-{}", artifact.spelling());
+        profile.triple = format!("wasm64-unknown-{}", wasm_os(artifact));
+        profile.arch = "wasm64".to_string();
+        profile.word_size = 64;
+        profile
     }
 }
 
@@ -5120,6 +6786,47 @@ pub struct SimplifyReport {
     /// lands in exactly one bucket, so this is the rule's whole verdict on
     /// the program rather than the difference between two IR line counts.
     pub benefit: crate::simplify::BenefitTally,
+    /// Lambda-set specialization (LSS) and web-lowering counters.
+    pub lss: LssStats,
+}
+
+/// Telemetry counters recorded by closed lambda-set flow analysis and
+/// defunctionalization (`crate::lambda_set`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LssStats {
+    pub devirtualized_calls: usize,
+    pub guarded_devirt_calls: usize,
+    pub poly_clones: usize,
+    pub factory_clones: usize,
+    pub dicts_concretized: usize,
+    pub webs_obj: usize,
+    pub webs_raw: usize,
+    pub webs_enum: usize,
+    pub webs_adt: usize,
+    pub pruned_slots: usize,
+    pub deduped_slots: usize,
+    pub flattened_slots: usize,
+    pub contified_webs: usize,
+    pub remaining_indirect_apply: usize,
+}
+
+impl LssStats {
+    pub fn merge_from(&mut self, other: &LssStats) {
+        self.devirtualized_calls += other.devirtualized_calls;
+        self.guarded_devirt_calls += other.guarded_devirt_calls;
+        self.poly_clones += other.poly_clones;
+        self.factory_clones += other.factory_clones;
+        self.dicts_concretized += other.dicts_concretized;
+        self.webs_obj += other.webs_obj;
+        self.webs_raw += other.webs_raw;
+        self.webs_enum += other.webs_enum;
+        self.webs_adt += other.webs_adt;
+        self.pruned_slots += other.pruned_slots;
+        self.deduped_slots += other.deduped_slots;
+        self.flattened_slots += other.flattened_slots;
+        self.contified_webs += other.contified_webs;
+        self.remaining_indirect_apply = other.remaining_indirect_apply;
+    }
 }
 
 // -------------------------------------------------- target conditions (`when`)
@@ -5195,14 +6902,19 @@ impl WhenKind {
     /// Does the atom name what the target profile is?
     pub(crate) fn holds(&self, target: &TargetProfile) -> bool {
         match self {
+            // The profile's components are the toolchain's canonical
+            // spellings (`darwin`, `aarch64`, `libSystem`); the surface
+            // writes them as type-like names (`Darwin`, `Aarch64`). The
+            // comparison is therefore case-insensitive, which is what
+            // makes `target/os == Darwin` select the Darwin profile.
             WhenKind::Capability(c) => target.required.iter().any(|x| x == c)
                 || target.features.iter().any(|x| x == c),
-            WhenKind::Arch(a) => *a == target.arch,
-            WhenKind::Os(o) => *o == target.os,
-            WhenKind::Libc(l) => *l == target.libc,
-            WhenKind::Endian(e) => *e == target.endian,
+            WhenKind::Arch(a) => a.eq_ignore_ascii_case(&target.arch),
+            WhenKind::Os(o) => o.eq_ignore_ascii_case(&target.os),
+            WhenKind::Libc(l) => l.eq_ignore_ascii_case(&target.libc),
+            WhenKind::Endian(e) => e.eq_ignore_ascii_case(&target.endian),
             WhenKind::WordSize(b) => *b == target.word_size,
-            WhenKind::Target(t) => *t == target.triple,
+            WhenKind::Target(t) => t.eq_ignore_ascii_case(&target.triple),
         }
     }
 
@@ -5246,6 +6958,7 @@ pub(crate) struct WhenAtom {
 impl WhenAtom {
     /// One clause, read off its surface term: `<atom> <name>`, or
     /// `not (<atom>)` for the negation.
+    #[crate::grows_stack]
     pub(crate) fn lower(t: &crate::ast::Term) -> Result<WhenAtom> {
         let bad = |span: crate::ast::Span| Error::at(span, WHEN_VOCABULARY.to_string());
         let (head, args, span) = match t {
@@ -5280,7 +6993,7 @@ impl WhenAtom {
         let name = || -> Result<String> {
             match arg {
                 crate::ast::Term::Var(p) if p.quals.is_empty() => Ok(p.name.text.clone()),
-                crate::ast::Term::Con(p) => Ok(p.parts().join(".")),
+                crate::ast::Term::Con(p) => Ok(p.parts().join("/")),
                 other => Err(bad(other.span())),
             }
         };
@@ -5317,6 +7030,7 @@ impl WhenAtom {
         Ok(WhenAtom { negated: false, kind })
     }
 
+    #[crate::grows_stack]
     pub(crate) fn render(&self) -> String {
         if self.negated {
             format!("not ({})", self.kind.render())
@@ -5325,6 +7039,7 @@ impl WhenAtom {
         }
     }
 
+    #[crate::grows_stack]
     pub(crate) fn holds(&self, target: &TargetProfile) -> bool {
         self.kind.holds(target) != self.negated
     }
@@ -5356,6 +7071,191 @@ impl WhenAtom {
     }
 }
 
+/// Does one `#[when(...)]` clause hold in the profile?
+///
+/// Draft 0.3 spells a target condition as an attribute over the Step-1
+/// `meta/target` components (surface syntax v2 sections 4 and 14):
+/// `target/os == Linux`, `target/arch == Aarch64`, `target/endian ==
+/// Little`, `target/libc == Glibc`, `target/word-size == 64`,
+/// `target/triple == ...`, and `Available <cap>`; atoms combine with
+/// `&&`, `||` and `!`. The reader is a small recursive descent over the
+/// clause text so both the import scanner (which decides the file set)
+/// and the checker (which prunes declarations) read the same grammar.
+pub fn when_clause_holds(text: &str, profile: &TargetProfile) -> Result<bool> {
+    Ok(when_clause_atoms(text)?.iter().all(|atom| atom.holds(profile)))
+}
+
+/// The atoms one `#[when(...)]` clause names, for a caller that also needs
+/// them structurally (the disjointness rule compares conditions).
+pub(crate) fn when_clause_atoms(text: &str) -> Result<Vec<WhenAtom>> {
+    let tokens = crate::lexer::lex(text)?;
+    let mut reader = WhenClauseReader { tokens: &tokens, pos: 0, text };
+    let atoms = reader.read_disjunction()?;
+    reader.expect_end()?;
+    if atoms.is_empty() {
+        return Err(Error::plain(format!(
+            "`#[when({text})]` names no atom: {WHEN_VOCABULARY}"
+        )));
+    }
+    let _ = reader.position();
+    Ok(atoms)
+}
+
+/// The token cursor of one `#[when(...)]` clause.
+struct WhenClauseReader<'a> {
+    tokens: &'a [crate::lexer::Token],
+    pos: usize,
+    text: &'a str,
+}
+
+impl WhenClauseReader<'_> {
+    fn peek(&self) -> Option<&crate::lexer::Tok> {
+        self.tokens.get(self.pos).map(|t| &t.tok)
+    }
+
+    fn bump(&mut self) -> Option<&crate::lexer::Tok> {
+        let t = self.tokens.get(self.pos).map(|t| &t.tok);
+        if t.is_some() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn err(&self, what: &str) -> Error {
+        Error::plain(format!(
+            "`#[when({})]`: {what}: {WHEN_VOCABULARY}",
+            self.text
+        ))
+    }
+
+    fn at_op(&self, op: &str) -> bool {
+        matches!(self.peek(), Some(crate::lexer::Tok::Op(s)) if s == op)
+    }
+
+    fn expect_end(&self) -> Result<()> {
+        match self.peek() {
+            None | Some(crate::lexer::Tok::Eof) => Ok(()),
+            Some(_) => Err(self.err("trailing tokens after the clause")),
+        }
+    }
+
+    /// The number of atoms read, for the caller's non-vacuity check: a
+    /// clause that consumed only part of its text would otherwise report
+    /// a condition the source never stated.
+    fn position(&self) -> usize {
+        self.pos
+    }
+
+    fn read_disjunction(&mut self) -> Result<Vec<WhenAtom>> {
+        let out = self.read_conjunction()?;
+        if self.at_op("||") {
+            return Err(self.err(
+                "a `#[when]` clause is a conjunction of atoms; write the alternatives as separate declarations, one per condition",
+            ));
+        }
+        Ok(out)
+    }
+
+    #[crate::grows_stack]
+    fn read_conjunction(&mut self) -> Result<Vec<WhenAtom>> {
+        let mut out = self.read_unary()?;
+        while self.at_op("&&") {
+            let _ = self.bump();
+            out.extend(self.read_unary()?);
+        }
+        Ok(out)
+    }
+
+    #[crate::grows_stack]
+    fn read_unary(&mut self) -> Result<Vec<WhenAtom>> {
+        if matches!(self.peek(), Some(crate::lexer::Tok::Bang)) {
+            let _ = self.bump();
+            let mut inner = self.read_unary()?;
+            if inner.len() != 1 {
+                return Err(self.err("`!` applies to one atom, not to a conjunction"));
+            }
+            let mut atom = inner.pop().expect("one atom");
+            atom.negated = !atom.negated;
+            return Ok(vec![atom]);
+        }
+        if matches!(self.peek(), Some(crate::lexer::Tok::LParen)) {
+            let _ = self.bump();
+            let inner = self.read_conjunction()?;
+            match self.bump() {
+                Some(crate::lexer::Tok::RParen) => {}
+                _ => return Err(self.err("expected `)`")),
+            }
+            return Ok(inner);
+        }
+        Ok(vec![self.read_atom()?])
+    }
+
+    fn read_atom(&mut self) -> Result<WhenAtom> {
+        if let Some(crate::lexer::Tok::ConId(word) | crate::lexer::Tok::VarId(word)) = self.peek() {
+            if word == "Available" {
+                let _ = self.bump();
+                let cap = self.read_name("a capability name")?;
+                return Ok(WhenAtom {
+                    negated: false,
+                    kind: WhenKind::Capability(cap),
+                });
+            }
+        }
+        let head = self.read_name("`target/<component>`")?;
+        if head != "target" {
+            return Err(self.err("an atom is `target/<component> == <value>` or `Available <cap>`"));
+        }
+        if !matches!(self.peek(), Some(crate::lexer::Tok::QualSlash)) {
+            return Err(self.err("an atom is `target/<component> == <value>`"));
+        }
+        let _ = self.bump();
+        let component = self.read_name("a target component")?;
+        if !self.at_op("==") {
+            return Err(self.err("expected `==` between the target component and its value"));
+        }
+        let _ = self.bump();
+        let value = self.read_value()?;
+        let kind = match component.as_str() {
+            "os" => WhenKind::Os(value),
+            "arch" => WhenKind::Arch(value),
+            "libc" => WhenKind::Libc(value),
+            "endian" => {
+                if value != "Little" && value != "Big" {
+                    return Err(self.err("`target/endian` is `Little` or `Big`"));
+                }
+                WhenKind::Endian(value)
+            }
+            "word-size" => match value.parse::<u32>() {
+                Ok(bits) => WhenKind::WordSize(bits),
+                Err(_) => return Err(self.err("`target/word-size` is a bit width")),
+            },
+            "triple" => WhenKind::Target(value),
+            other => {
+                return Err(self.err(&format!(
+                    "`{other}` is not a target component (os, arch, libc, endian, word-size, triple)"
+                )))
+            }
+        };
+        Ok(WhenAtom { negated: false, kind })
+    }
+
+    fn read_name(&mut self, what: &str) -> Result<String> {
+        match self.bump() {
+            Some(crate::lexer::Tok::VarId(s) | crate::lexer::Tok::ConId(s)) => Ok(s.clone()),
+            _ => Err(self.err(&format!("expected {what}"))),
+        }
+    }
+
+    fn read_value(&mut self) -> Result<String> {
+        match self.bump() {
+            Some(crate::lexer::Tok::VarId(s) | crate::lexer::Tok::ConId(s)) => Ok(s.clone()),
+            Some(crate::lexer::Tok::Int(digits)) => Ok(digits.clone()),
+            Some(crate::lexer::Tok::StrLit(s)) => Ok(s.clone()),
+            _ => Err(self.err("expected a value")),
+        }
+    }
+}
+
 /// A `when` condition: the conjunction of its clauses (primitive
 /// operations and inline target IR specification sections 2 and 13;
 /// modules specification section 11). An empty condition holds
@@ -5368,6 +7268,7 @@ pub(crate) struct WhenCond {
 impl WhenCond {
     /// The condition a clause list spells. Repeated clauses are a
     /// conjunction, so one clause list is one condition.
+    #[crate::grows_stack]
     pub(crate) fn lower(clauses: &[crate::ast::Term]) -> Result<WhenCond> {
         let mut cond = WhenCond::default();
         for clause in clauses {
@@ -5376,6 +7277,7 @@ impl WhenCond {
         Ok(cond)
     }
 
+    #[crate::grows_stack]
     pub(crate) fn is_empty(&self) -> bool {
         self.atoms.is_empty()
     }
@@ -5401,6 +7303,7 @@ impl WhenCond {
     }
 
     /// Does every atom hold in the target profile?
+    #[crate::grows_stack]
     pub(crate) fn holds(&self, target: &TargetProfile) -> bool {
         self.atoms.iter().all(|a| a.holds(target))
     }
@@ -5519,6 +7422,7 @@ pub struct BuildProfiles {
 impl BuildProfiles {
     /// The build this compiler runs by default: host and target are the
     /// machine's own profile.
+    #[crate::grows_stack]
     pub fn native() -> Self {
         let host = TargetProfile::native();
         BuildProfiles { target: host.clone(), host }
@@ -5577,7 +7481,8 @@ pub fn condition_context(build: &BuildProfiles, context: BuildContext) -> &Targe
 
 /// Structural equality of core terms (pattern matching needs it for a
 /// repeated pattern variable).
-fn core_eq(a: &Core, b: &Core) -> bool {
+#[crate::grows_stack]
+pub(crate) fn core_eq(a: &Core, b: &Core) -> bool {
     match (a, b) {
         (Core::Int(x), Core::Int(y)) => x == y,
         (Core::Wide(x), Core::Wide(y)) => x == y,
@@ -5597,6 +7502,12 @@ fn core_eq(a: &Core, b: &Core) -> bool {
         (Core::Foreign(x), Core::Foreign(y)) => x == y,
         (Core::DictProj(d1, i1, s1, c1), Core::DictProj(d2, i2, s2, c2)) => {
             i1 == i2 && s1 == s2 && c1 == c2 && core_eq(d1, d2)
+        }
+        (Core::ClosureIs { closure: d1, fn_id: f1, env_len: n1, check_env_len: k1 }, Core::ClosureIs { closure: d2, fn_id: f2, env_len: n2, check_env_len: k2 }) => {
+            f1 == f2 && n1 == n2 && k1 == k2 && core_eq(d1, d2)
+        }
+        (Core::ClosureEnv { closure: d1, index: i1, class: c1, borrowed: b1 }, Core::ClosureEnv { closure: d2, index: i2, class: c2, borrowed: b2 }) => {
+            i1 == i2 && c1 == c2 && b1 == b2 && core_eq(d1, d2)
         }
         (Core::Proj(d1, i1), Core::Proj(d2, i2)) => i1 == i2 && core_eq(d1, d2),
         (Core::InstDict(g1, a1, v1), Core::InstDict(g2, a2, v2)) => {
@@ -5653,81 +7564,99 @@ pub(crate) fn max_local(e: &Core) -> usize {
     m
 }
 
+/// One past every local or continuation identity in an existing residual.
+fn fresh_identity_bound(e: &Core) -> usize {
+    let (mut local, mut join) = (0, 0);
+    walk_identities(e, &mut |id| local = local.max(id.0 + 1), &mut |id| join = join.max(id.0 + 1));
+    local.max(join)
+}
+
 pub fn walk_locals(e: &Core, f: &mut impl FnMut(LocalId)) {
+    walk_identities(e, f, &mut |_| {});
+}
+
+#[crate::grows_stack]
+fn walk_identities(e: &Core, f: &mut impl FnMut(LocalId), join: &mut impl FnMut(JoinId)) {
     match e {
         Core::Var(l) => f(*l),
         Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
         | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc | Core::SyntaxLit(..)
         | Core::StrLit(_) => {}
-        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::Demand(d, _) => walk_locals(d, f),
-        Core::InstDict(_, args, _) | Core::App(_, args) => {
-            if let Core::App(h, _) = e {
-                walk_locals(h, f);
-            }
+        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } | Core::Demand(d, _) => walk_identities(d, f, join),
+        Core::InstDict(_, args, _) => {
             for a in args {
-                walk_locals(a, f);
+                walk_identities(a, f, join);
+            }
+        }
+        Core::App(h, args) => {
+            walk_identities(h, f, join);
+            for a in args {
+                walk_identities(a, f, join);
             }
         }
         Core::Lam { env, .. } => {
             for a in env {
-                walk_locals(a, f);
+                walk_identities(a, f, join);
             }
         }
         Core::Let(l, _, v, body) => {
             f(*l);
-            walk_locals(v, f);
-            walk_locals(body, f);
+            walk_identities(v, f, join);
+            walk_identities(body, f, join);
         }
-        Core::Join { params, body, rest, .. } => {
+        Core::Join { id, params, body, rest } => {
+            join(*id);
             for (l, _) in params {
                 f(*l);
             }
-            walk_locals(body, f);
-            walk_locals(rest, f);
+            walk_identities(body, f, join);
+            walk_identities(rest, f, join);
         }
-        Core::Jump { args, .. } => {
+        Core::Jump { id, args } => {
+            join(*id);
             for a in args {
-                walk_locals(a, f);
+                walk_identities(a, f, join);
             }
         }
         Core::LazyInit(l, t) => {
             f(*l);
-            walk_locals(t, f);
+            walk_identities(t, f, join);
         }
         Core::BoxInit(l, v, _) => {
             f(*l);
-            walk_locals(v, f);
+            walk_identities(v, f, join);
         }
         Core::RefSet(l, v, _) => {
             f(*l);
-            walk_locals(v, f);
+            walk_identities(v, f, join);
         }
-        Core::BoxGet(v, _) | Core::BoxClear(v, _) => walk_locals(v, f),
+        Core::BoxGet(v, _) | Core::BoxClear(v, _) => walk_identities(v, f, join),
         Core::Dup(l, _, body) | Core::Drop(l, _, body) => {
             f(*l);
-            walk_locals(body, f);
+            walk_identities(body, f, join);
         }
-        Core::Release { block, moved, rest, token, body } => {
+        Core::Release(rel) => {
+            let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
             f(*block);
             moved.iter().chain(rest).for_each(|(l, _)| f(*l));
             if let Some(t) = token {
                 f(*t);
             }
-            walk_locals(body, f);
+            walk_identities(body, f, join);
         }
         Core::Reuse { token, args, .. } => {
             f(*token);
             for a in args {
-                walk_locals(a, f);
+                walk_identities(a, f, join);
             }
         }
         Core::If(c, t, fe) => {
-            walk_locals(c, f);
-            walk_locals(&t.body, f);
-            walk_locals(&fe.body, f);
+            walk_identities(c, f, join);
+            walk_identities(&t.body, f, join);
+            walk_identities(&fe.body, f, join);
         }
         Core::Case { scrut, alts } => {
-            walk_locals(scrut, f);
+            walk_identities(scrut, f, join);
             for a in alts {
                 match &a.pat {
                     CPat::Var(l, _) => f(*l),
@@ -5738,12 +7667,17 @@ pub fn walk_locals(e: &Core, f: &mut impl FnMut(LocalId)) {
                     }
                     CPat::Wild => {}
                 }
-                walk_locals(&a.body, f);
+                walk_identities(&a.body, f, join);
             }
         }
-        Core::Quote { holes, .. } | Core::DeclsQuote { holes, .. } => {
+        Core::Quote { holes, .. } => {
             for h in holes {
-                walk_locals(h, f);
+                walk_identities(h, f, join);
+            }
+        }
+        Core::DeclsQuote { holes, .. } => {
+            for h in holes {
+                walk_identities(h, f, join);
             }
         }
     }
@@ -5751,6 +7685,7 @@ pub fn walk_locals(e: &Core, f: &mut impl FnMut(LocalId)) {
 
 /// Per-path use counts of one local: `(min, max)` over the evaluation
 /// paths (a branch contributes the sum across its taken side only).
+#[crate::grows_stack]
 fn use_range(e: &Core, l: LocalId) -> (usize, usize) {
     let seq = |parts: &[(usize, usize)]| {
         (
@@ -5769,7 +7704,7 @@ fn use_range(e: &Core, l: LocalId) -> (usize, usize) {
         Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
         | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc | Core::SyntaxLit(..)
         | Core::StrLit(_) => (0, 0),
-        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::Demand(d, _) => use_range(d, l),
+        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } | Core::Demand(d, _) => use_range(d, l),
         Core::Reuse { token, args, .. } => {
             let mut parts: Vec<(usize, usize)> = Vec::new();
             if *token == l {
@@ -5780,11 +7715,16 @@ fn use_range(e: &Core, l: LocalId) -> (usize, usize) {
             }
             seq(&parts)
         }
-        Core::InstDict(_, args, _) | Core::App(_, args) => {
+        Core::InstDict(_, args, _) => {
             let mut parts: Vec<(usize, usize)> = Vec::new();
-            if let Core::App(h, _) = e {
-                parts.push(use_range(h, l));
+            for a in args {
+                parts.push(use_range(a, l));
             }
+            seq(&parts)
+        }
+        Core::App(h, args) => {
+            let mut parts: Vec<(usize, usize)> = Vec::new();
+            parts.push(use_range(h, l));
             for a in args {
                 parts.push(use_range(a, l));
             }
@@ -5837,9 +7777,14 @@ fn use_range(e: &Core, l: LocalId) -> (usize, usize) {
             }
         }
         Core::BoxGet(v, _) | Core::BoxClear(v, _) => use_range(v, l),
-        Core::Dup(x, _, body) | Core::Drop(x, _, body) | Core::Release { block: x, body, .. } => {
+        Core::Dup(x, _, body) | Core::Drop(x, _, body) => {
             let (bmin, bmax) = use_range(body, l);
             let k = usize::from(*x == l);
+            (bmin + k, bmax + k)
+        }
+        Core::Release(r) => {
+            let (bmin, bmax) = use_range(&r.body, l);
+            let k = usize::from(r.block == l);
             (bmin + k, bmax + k)
         }
         Core::If(c, t, fe) => {
@@ -5869,7 +7814,11 @@ fn use_range(e: &Core, l: LocalId) -> (usize, usize) {
             };
             (smin + bmin, smax + bmax)
         }
-        Core::Quote { holes, .. } | Core::DeclsQuote { holes, .. } => {
+        Core::Quote { holes, .. } => {
+            let parts: Vec<(usize, usize)> = holes.iter().map(|h| use_range(h, l)).collect();
+            seq(&parts)
+        }
+        Core::DeclsQuote { holes, .. } => {
             let parts: Vec<(usize, usize)> = holes.iter().map(|h| use_range(h, l)).collect();
             seq(&parts)
         }
@@ -5879,6 +7828,10 @@ fn use_range(e: &Core, l: LocalId) -> (usize, usize) {
 /// Alpha-rename every binder of `e` densely, parameters first (mirroring
 /// the checker's `renumber_fn` for lowered core).
 fn renumber_core(e: &Core, nparams: usize) -> Core {
+    renumber_core_projected(e, nparams, None)
+}
+
+fn renumber_core_projected(e: &Core, nparams: usize, actual_map: Option<&mut HashMap<LocalId, LocalId>>) -> Core {
     let mut map: HashMap<LocalId, LocalId> = HashMap::new();
     for i in 0..nparams {
         map.insert(LocalId(i), LocalId(i));
@@ -5893,8 +7846,9 @@ fn renumber_core(e: &Core, nparams: usize) -> Core {
     };
     // First assign, then rewrite (a body use may precede its binder's
     // textual position in the id order).
+    #[crate::grows_stack]
     fn assign(e: &Core, map: &mut HashMap<LocalId, LocalId>, next: &mut usize) {
-        let mut note = |l: LocalId, map: &mut HashMap<LocalId, LocalId>, next: &mut usize| {
+        let note = |l: LocalId, map: &mut HashMap<LocalId, LocalId>, next: &mut usize| {
             map.entry(l).or_insert_with(|| {
                 let id = LocalId(*next);
                 *next += 1;
@@ -5906,11 +7860,14 @@ fn renumber_core(e: &Core, nparams: usize) -> Core {
             Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
             | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc | Core::SyntaxLit(..)
             | Core::StrLit(_) => {}
-            Core::DictProj(d, ..) | Core::Proj(d, _) | Core::Demand(d, _) => assign(d, map, next),
-            Core::InstDict(_, args, _) | Core::App(_, args) => {
-                if let Core::App(h, _) = e {
-                    assign(h, map, next);
+            Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } | Core::Demand(d, _) => assign(d, map, next),
+            Core::InstDict(_, args, _) => {
+                for a in args {
+                    assign(a, map, next);
                 }
+            }
+            Core::App(h, args) => {
+                assign(h, map, next);
                 for a in args {
                     assign(a, map, next);
                 }
@@ -5954,7 +7911,8 @@ fn renumber_core(e: &Core, nparams: usize) -> Core {
                 note(*l, map, next);
                 assign(body, map, next);
             }
-            Core::Release { block, moved, rest, token, body } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
                 note(*block, map, next);
                 moved.iter().chain(rest).for_each(|(l, _)| note(*l, map, next));
                 if let Some(t) = token {
@@ -5988,7 +7946,12 @@ fn renumber_core(e: &Core, nparams: usize) -> Core {
                     assign(&a.body, map, next);
                 }
             }
-            Core::Quote { holes, .. } | Core::DeclsQuote { holes, .. } => {
+            Core::Quote { holes, .. } => {
+                for h in holes {
+                    assign(h, map, next);
+                }
+            }
+            Core::DeclsQuote { holes, .. } => {
                 for h in holes {
                     assign(h, map, next);
                 }
@@ -5997,16 +7960,19 @@ fn renumber_core(e: &Core, nparams: usize) -> Core {
     }
     let _ = &mut note;
     assign(e, &mut map, &mut next);
-    rename_core_locals(e, &map)
+    let body = rename_core_locals(e, &map);
+    if let Some(actual_map) = actual_map { *actual_map = map; }
+    body
 }
 
+#[crate::grows_stack]
 pub(crate) fn rename_core_locals(e: &Core, map: &HashMap<LocalId, LocalId>) -> Core {
     let rw = |x: &Core| rename_core_locals(x, map);
     match e {
         Core::Var(l) => Core::Var(*map.get(l).unwrap_or(l)),
         Core::SpliceVal(i) => Core::SpliceVal(*i),
         Core::Int(v) => Core::Int(*v),
-        Core::Wide(v) => Core::Wide(*v),
+        Core::Wide(v) => Core::Wide(v.clone()),
         Core::ConstBig { nat, digits } => Core::ConstBig { nat: *nat, digits: digits.clone() },
         Core::ConstBytes(b) => Core::ConstBytes(b.clone()),
         Core::ConstString { ctor, bytes } => Core::ConstString {
@@ -6029,6 +7995,8 @@ pub(crate) fn rename_core_locals(e: &Core, map: &HashMap<LocalId, LocalId>) -> C
         Core::SyntaxLit(t, scope) => Core::SyntaxLit(t.clone(), scope.clone()),
         Core::StrLit(s) => Core::StrLit(s.clone()),
         Core::DictProj(d, i, s, c) => Core::DictProj(Box::new(rw(d)), *i, s.clone(), *c),
+        Core::ClosureIs { closure, fn_id, env_len, check_env_len } => Core::ClosureIs { closure: Box::new(rw(closure)), fn_id: fn_id.clone(), env_len: *env_len, check_env_len: *check_env_len },
+        Core::ClosureEnv { closure, index, class, borrowed } => Core::ClosureEnv { closure: Box::new(rw(closure)), index: *index, class: *class, borrowed: *borrowed },
         Core::Proj(d, f) => Core::Proj(Box::new(rw(d)), f.clone()),
         Core::Demand(d, c) => Core::Demand(Box::new(rw(d)), *c),
         Core::InstDict(g, args, v) => Core::InstDict(g.clone(), args.iter().map(rw).collect(), v.clone()),
@@ -6070,15 +8038,16 @@ pub(crate) fn rename_core_locals(e: &Core, map: &HashMap<LocalId, LocalId>) -> C
         Core::BoxClear(v, c) => Core::BoxClear(Box::new(rw(v)), *c),
         Core::Dup(l, c, body) => Core::Dup(*map.get(l).unwrap_or(l), *c, Box::new(rw(body))),
         Core::Drop(l, c, body) => Core::Drop(*map.get(l).unwrap_or(l), *c, Box::new(rw(body))),
-        Core::Release { block, moved, rest, token, body } => {
+        Core::Release(rel) => {
+            let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
             let m = |fields: &[(LocalId, Class)]| fields.iter().map(|(l, c)| (*map.get(l).unwrap_or(l), *c)).collect();
-            Core::Release {
+            Core::Release(Box::new(crate::core::CoreRelease {
                 block: *map.get(block).unwrap_or(block),
                 moved: m(moved),
                 rest: m(rest),
                 token: token.map(|t| *map.get(&t).unwrap_or(&t)),
                 body: Box::new(rw(body)),
-            }
+            }))
         }
         Core::Reuse { token, ctor, args, already_set } => Core::Reuse {
             token: *map.get(token).unwrap_or(token),
@@ -6088,8 +8057,8 @@ pub(crate) fn rename_core_locals(e: &Core, map: &HashMap<LocalId, LocalId>) -> C
         },
         Core::If(c, t, fe) => Core::If(
             Box::new(rw(c)),
-            CBranch { weight: t.weight, body: Box::new(rw(&t.body)) },
-            CBranch { weight: fe.weight, body: Box::new(rw(&fe.body)) },
+            CBranch(Box::new(crate::core::CBranchInner { weight: t.weight, body: Box::new(rw(&t.body)) })),
+            CBranch(Box::new(crate::core::CBranchInner { weight: fe.weight, body: Box::new(rw(&fe.body)) })),
         ),
         Core::Case { scrut, alts } => Core::Case {
             scrut: Box::new(rw(scrut)),
@@ -6138,6 +8107,17 @@ fn instantiate(
     next: &mut usize,
     cv: &[Class],
 ) -> Core {
+    instantiate_projected(tmpl, holes, binds, next, cv, None)
+}
+
+fn instantiate_projected(
+    tmpl: &Core,
+    holes: &std::collections::HashSet<LocalId>,
+    binds: &HashMap<LocalId, Core>,
+    next: &mut usize,
+    cv: &[Class],
+    mut trace: Option<&mut HashMap<LocalId, LocalId>>,
+) -> Core {
     let substituted;
     let tmpl = if cv.is_empty() {
         tmpl
@@ -6148,31 +8128,49 @@ fn instantiate(
         &substituted
     };
     let mut ren: HashMap<LocalId, LocalId> = HashMap::new();
+    #[crate::grows_stack]
     fn go(
         e: &Core,
         holes: &std::collections::HashSet<LocalId>,
         binds: &HashMap<LocalId, Core>,
         ren: &mut HashMap<LocalId, LocalId>,
         next: &mut usize,
+        joins: &mut Vec<(JoinId, JoinId)>,
+        trace: &mut Option<&mut HashMap<LocalId, LocalId>>,
     ) -> Core {
-        let fresh = |l: LocalId, ren: &mut HashMap<LocalId, LocalId>, next: &mut usize| {
-            *ren.entry(l).or_insert_with(|| {
+        let fresh = |l: LocalId, ren: &mut HashMap<LocalId, LocalId>, next: &mut usize, trace: &mut Option<&mut HashMap<LocalId, LocalId>>| {
+            let copied = *ren.entry(l).or_insert_with(|| {
                 let id = LocalId(*next);
                 *next += 1;
                 id
-            })
+            });
+            if let Some(trace) = trace.as_deref_mut() { trace.insert(l, copied); }
+            copied
         };
         match e {
             Core::Var(l) => {
                 if holes.contains(l) {
-                    binds.get(l).cloned().unwrap_or(Core::Fault)
+                    match binds.get(l) {
+                        Some(value @ (Core::Var(_) | Core::SpliceVal(_) | Core::Int(_) | Core::Wide(_)
+                            | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. }
+                            | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
+                            | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::Fault
+                            | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc
+                            | Core::BoxAlloc | Core::SyntaxLit(..) | Core::StrLit(_))) => value.clone(),
+                        // A substituted expression belongs to the caller, not
+                        // the template's renaming environment. Each insertion
+                        // owns its binders; free caller targets stay unchanged.
+                        Some(value) => go(value, &Default::default(), &Default::default(),
+                            &mut HashMap::new(), next, &mut Vec::new(), &mut None),
+                        None => Core::Fault,
+                    }
                 } else {
                     Core::Var(*ren.get(l).unwrap_or(l))
                 }
             }
             Core::SpliceVal(i) => Core::SpliceVal(*i),
             Core::Int(v) => Core::Int(*v),
-            Core::Wide(v) => Core::Wide(*v),
+            Core::Wide(v) => Core::Wide(v.clone()),
             Core::ConstBig { nat, digits } => Core::ConstBig { nat: *nat, digits: digits.clone() },
             Core::ConstBytes(b) => Core::ConstBytes(b.clone()),
             Core::ConstString { ctor, bytes } => Core::ConstString {
@@ -6195,129 +8193,140 @@ fn instantiate(
             Core::SyntaxLit(t, scope) => Core::SyntaxLit(t.clone(), scope.clone()),
             Core::StrLit(s) => Core::StrLit(s.clone()),
             Core::DictProj(d, i, s, c) => {
-                Core::DictProj(Box::new(go(d, holes, binds, ren, next)), *i, s.clone(), *c)
+                Core::DictProj(Box::new(go(d, holes, binds, ren, next, joins, trace)), *i, s.clone(), *c)
             }
-            Core::Proj(d, f) => Core::Proj(Box::new(go(d, holes, binds, ren, next)), f.clone()),
-            Core::Demand(d, c) => Core::Demand(Box::new(go(d, holes, binds, ren, next)), *c),
+            Core::ClosureIs { closure, fn_id, env_len, check_env_len } => {
+                Core::ClosureIs { closure: Box::new(go(closure, holes, binds, ren, next, joins, trace)), fn_id: fn_id.clone(), env_len: *env_len, check_env_len: *check_env_len }
+            }
+            Core::ClosureEnv { closure, index, class, borrowed } => {
+                Core::ClosureEnv { closure: Box::new(go(closure, holes, binds, ren, next, joins, trace)), index: *index, class: *class, borrowed: *borrowed }
+            }
+            Core::Proj(d, f) => Core::Proj(Box::new(go(d, holes, binds, ren, next, joins, trace)), f.clone()),
+            Core::Demand(d, c) => Core::Demand(Box::new(go(d, holes, binds, ren, next, joins, trace)), *c),
             Core::InstDict(g, args, v) => Core::InstDict(
                 g.clone(),
-                args.iter().map(|a| go(a, holes, binds, ren, next)).collect(),
+                args.iter().map(|a| go(a, holes, binds, ren, next, joins, trace)).collect(),
                 v.clone(),
             ),
             Core::App(f, args) => Core::App(
-                Box::new(go(f, holes, binds, ren, next)),
-                args.iter().map(|a| go(a, holes, binds, ren, next)).collect(),
+                Box::new(go(f, holes, binds, ren, next, joins, trace)),
+                args.iter().map(|a| go(a, holes, binds, ren, next, joins, trace)).collect(),
             ),
             Core::Lam { fn_id, env, classes } => Core::Lam {
                 fn_id: fn_id.clone(),
-                env: env.iter().map(|a| go(a, holes, binds, ren, next)).collect(),
+                env: env.iter().map(|a| go(a, holes, binds, ren, next, joins, trace)).collect(),
                 classes: classes.clone(),
             },
             Core::Let(l, c, v, body) => {
-                let v = go(v, holes, binds, ren, next);
-                let nl = fresh(*l, ren, next);
-                let body = go(body, holes, binds, ren, next);
+                let v = go(v, holes, binds, ren, next, joins, trace);
+                let nl = fresh(*l, ren, next, trace);
+                let body = go(body, holes, binds, ren, next, joins, trace);
                 ren.remove(l);
                 Core::Let(nl, *c, Box::new(v), Box::new(body))
             }
             Core::Join { id, params, body, rest } => {
-                // The join's parameters are binders of the copied code, so
-                // they are renamed away from the residual program's locals
-                // exactly as a `let` binder is.
-                let params = params
-                    .iter()
-                    .map(|(l, c)| (fresh(*l, ren, next), *c))
-                    .collect();
-                let body = go(body, holes, binds, ren, next);
-                let rest = go(rest, holes, binds, ren, next);
-                Core::Join { id: *id, params, body: Box::new(body), rest: Box::new(rest) }
+                let copied_id = JoinId(*next);
+                *next += 1;
+                let copied_params = params.iter()
+                    .map(|(l, c)| (fresh(*l, ren, next, trace), *c)).collect();
+                // Parameters bind only the target's body; the target itself
+                // binds only its rest. Enclosing and free targets retain
+                // their actual lexical authority.
+                let body = go(body, holes, binds, ren, next, joins, trace);
+                for (local, _) in params { ren.remove(local); }
+                joins.push((*id, copied_id));
+                let rest = go(rest, holes, binds, ren, next, joins, trace);
+                joins.pop();
+                Core::Join { id: copied_id, params: copied_params, body: Box::new(body), rest: Box::new(rest) }
             }
             Core::Jump { id, args } => Core::Jump {
-                id: *id,
-                args: args.iter().map(|a| go(a, holes, binds, ren, next)).collect(),
+                id: joins.iter().rev().find(|(original, _)| original == id)
+                    .map(|(_, copied)| *copied).unwrap_or(*id),
+                args: args.iter().map(|a| go(a, holes, binds, ren, next, joins, trace)).collect(),
             },
             Core::LazyInit(l, t) => {
-                let nl = fresh(*l, ren, next);
-                let t = go(t, holes, binds, ren, next);
+                let nl = fresh(*l, ren, next, trace);
+                let t = go(t, holes, binds, ren, next, joins, trace);
                 ren.remove(l);
                 Core::LazyInit(nl, Box::new(t))
             }
             Core::BoxInit(l, v, c) => {
-                let nl = fresh(*l, ren, next);
-                let v = go(v, holes, binds, ren, next);
+                let nl = fresh(*l, ren, next, trace);
+                let v = go(v, holes, binds, ren, next, joins, trace);
                 ren.remove(l);
                 Core::BoxInit(nl, Box::new(v), *c)
             }
             Core::RefSet(l, v, class) => {
-                Core::RefSet(*ren.get(l).unwrap_or(l), Box::new(go(v, holes, binds, ren, next)), *class)
+                Core::RefSet(*ren.get(l).unwrap_or(l), Box::new(go(v, holes, binds, ren, next, joins, trace)), *class)
             }
-            Core::BoxGet(v, c) => Core::BoxGet(Box::new(go(v, holes, binds, ren, next)), *c),
-            Core::BoxClear(v, c) => Core::BoxClear(Box::new(go(v, holes, binds, ren, next)), *c),
+            Core::BoxGet(v, c) => Core::BoxGet(Box::new(go(v, holes, binds, ren, next, joins, trace)), *c),
+            Core::BoxClear(v, c) => Core::BoxClear(Box::new(go(v, holes, binds, ren, next, joins, trace)), *c),
             Core::Dup(l, c, body) => {
-                Core::Dup(*ren.get(l).unwrap_or(l), *c, Box::new(go(body, holes, binds, ren, next)))
+                Core::Dup(*ren.get(l).unwrap_or(l), *c, Box::new(go(body, holes, binds, ren, next, joins, trace)))
             }
             Core::Drop(l, c, body) => {
-                Core::Drop(*ren.get(l).unwrap_or(l), *c, Box::new(go(body, holes, binds, ren, next)))
+                Core::Drop(*ren.get(l).unwrap_or(l), *c, Box::new(go(body, holes, binds, ren, next, joins, trace)))
             }
-            Core::Release { block, moved, rest, token, body } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
                 let m = |fields: &[(LocalId, Class)]| fields.iter().map(|(l, c)| (*ren.get(l).unwrap_or(l), *c)).collect();
                 let (moved, rest) = (m(moved), m(rest));
                 // The token is the node's own binder, so it is fresh in the
                 // copied code exactly as a `let` binder is.
-                let token = token.map(|t| (t, fresh(t, ren, next)));
-                let body = go(body, holes, binds, ren, next);
+                let token = token.map(|t| (t, fresh(t, ren, next, trace)));
+                let body = go(body, holes, binds, ren, next, joins, trace);
                 if let Some((original, _)) = token {
                     ren.remove(&original);
                 }
-                Core::Release {
+                Core::Release(Box::new(crate::core::CoreRelease {
                     block: *ren.get(block).unwrap_or(block),
                     moved,
                     rest,
                     token: token.map(|(_, fresh)| fresh),
                     body: Box::new(body),
-                }
+                }))
             }
             Core::Reuse { token, ctor, args, already_set } => Core::Reuse {
                 token: *ren.get(token).unwrap_or(token),
                 ctor: ctor.clone(),
-                args: args.iter().map(|a| go(a, holes, binds, ren, next)).collect(),
+                args: args.iter().map(|a| go(a, holes, binds, ren, next, joins, trace)).collect(),
                 already_set: already_set.clone(),
             },
             Core::If(c, t, fe) => Core::If(
-                Box::new(go(c, holes, binds, ren, next)),
-                CBranch {
+                Box::new(go(c, holes, binds, ren, next, joins, trace)),
+                CBranch(Box::new(crate::core::CBranchInner {
                     weight: t.weight,
-                    body: Box::new(go(&t.body, holes, binds, ren, next)),
-                },
-                CBranch {
+                    body: Box::new(go(&t.body, holes, binds, ren, next, joins, trace)),
+                })),
+                CBranch(Box::new(crate::core::CBranchInner {
                     weight: fe.weight,
-                    body: Box::new(go(&fe.body, holes, binds, ren, next)),
-                },
+                    body: Box::new(go(&fe.body, holes, binds, ren, next, joins, trace)),
+                })),
             ),
             Core::Case { scrut, alts } => Core::Case {
-                scrut: Box::new(go(scrut, holes, binds, ren, next)),
+                scrut: Box::new(go(scrut, holes, binds, ren, next, joins, trace)),
                 alts: alts
                     .iter()
                     .map(|a| {
                         let mut locals: Vec<LocalId> = Vec::new();
                         let pat = match &a.pat {
                             CPat::Var(l, c) => {
-                                let nl = fresh(*l, ren, next);
+                                let nl = fresh(*l, ren, next, trace);
                                 locals.push(*l);
                                 CPat::Var(nl, *c)
                             }
                             CPat::Con { tag, fields, classes } => {
                                 let mut out = Vec::new();
                                 for l in fields {
-                                    let nl = fresh(*l, ren, next);
+                                    let nl = fresh(*l, ren, next, trace);
                                     locals.push(*l);
                                     out.push(nl);
                                 }
-                                CPat::Con { tag: *tag, fields: out, classes: classes.clone() }
+                                CPat::Con { tag: *tag, fields: (out).into(), classes: classes.clone() }
                             }
                             CPat::Wild => CPat::Wild,
                         };
-                        let body = go(&a.body, holes, binds, ren, next);
+                        let body = go(&a.body, holes, binds, ren, next, joins, trace);
                         for l in locals {
                             ren.remove(&l);
                         }
@@ -6327,17 +8336,17 @@ fn instantiate(
             },
             Core::Quote { template, holes: hs, body } => Core::Quote {
                 template: template.clone(),
-                holes: hs.iter().map(|h| go(h, holes, binds, ren, next)).collect(),
-                body: body.as_ref().map(|b| Box::new(go(b, holes, binds, ren, next))),
+                holes: hs.iter().map(|h| go(h, holes, binds, ren, next, joins, trace)).collect(),
+                body: body.as_ref().map(|b| Box::new(go(b, holes, binds, ren, next, &mut Vec::new(), trace))),
             },
             Core::DeclsQuote { template, holes: hs, name_holes } => Core::DeclsQuote {
                 template: template.clone(),
-                holes: hs.iter().map(|h| go(h, holes, binds, ren, next)).collect(),
+                holes: hs.iter().map(|h| go(h, holes, binds, ren, next, joins, trace)).collect(),
                 name_holes: name_holes.clone(),
             },
         }
     }
-    go(tmpl, holes, binds, &mut ren, next)
+    go(tmpl, holes, binds, &mut ren, next, &mut Vec::new(), &mut trace)
 }
 
 /// First-order matching of a rule's pattern against a core subterm: a
@@ -6345,6 +8354,7 @@ fn instantiate(
 /// structurally equal subterms. The pattern's classes are in the rule's
 /// own parameter space: a parameter class binds to the subterm's class
 /// (into `cb`), and a concrete one must be equal.
+#[crate::grows_stack]
 fn match_pat(
     pat: &Core,
     holes: &std::collections::HashSet<LocalId>,
@@ -6396,6 +8406,12 @@ fn match_pat(
         }
         (Core::Proj(d1, i1), Core::Proj(d2, i2)) => {
             i1 == i2 && match_pat(d1, holes, d2, binds, cb)
+        }
+        (Core::ClosureIs { closure: d1, fn_id: f1, env_len: n1, check_env_len: k1 }, Core::ClosureIs { closure: d2, fn_id: f2, env_len: n2, check_env_len: k2 }) => {
+            f1 == f2 && n1 == n2 && k1 == k2 && match_pat(d1, holes, d2, binds, cb)
+        }
+        (Core::ClosureEnv { closure: d1, index: i1, class: c1, borrowed: b1 }, Core::ClosureEnv { closure: d2, index: i2, class: c2, borrowed: b2 }) => {
+            i1 == i2 && b1 == b2 && match_class(*c1, *c2, cb) && match_pat(d1, holes, d2, binds, cb)
         }
         (Core::InstDict(g1, a1, v1), Core::InstDict(g2, a2, v2)) => {
             g1 == g2
@@ -6647,6 +8663,7 @@ fn fold_sym(op: SymOp, args: &[Core]) -> Option<Core> {
 /// primitives, with the defined fault behavior for out-of-domain results:
 /// a folded `checkedDiv` on zero folds to `None` and a division that
 /// faults is never silently dropped).
+#[crate::grows_stack]
 fn fold_prim(op: PrimOp, args: &[Core], ctors: &FoldCtors) -> Option<Core> {
     use self::big::Big;
     if let PrimOp::Sym(sop) = op {
@@ -6868,6 +8885,7 @@ fn fold_prim(op: PrimOp, args: &[Core], ctors: &FoldCtors) -> Option<Core> {
             let bs = bigs?;
             match nop {
                 NatOp::FromU128 | NatOp::ToU128 => unreachable!("a wide conversion is not folded (`prim_touches_wide`)"),
+                NatOp::WordCount | NatOp::WordAt => None,
                 NatOp::Add => {
                     let v = bs[0].1.add(&bs[1].1);
                     Some(Core::ConstBig { nat: true, digits: v.to_dec() })
@@ -6910,6 +8928,7 @@ fn fold_prim(op: PrimOp, args: &[Core], ctors: &FoldCtors) -> Option<Core> {
             let bs = bigs?;
             match iop {
                 IntOp::FromI128 | IntOp::ToI128 => unreachable!("a wide conversion is not folded (`prim_touches_wide`)"),
+                IntOp::WordCount | IntOp::WordAt => None,
                 IntOp::Add => {
                     let v = bs[0].1.add(&bs[1].1);
                     Some(Core::ConstBig { nat: false, digits: v.to_dec() })
@@ -7001,7 +9020,7 @@ fn prim_is_pure(op: PrimOp) -> bool {
     // A zero-word application runs a closure with its own effect row.
     // The platform ops mutate the filesystem, consume entropy and
     // deliver signals, so they are effects too.
-    !matches!(op, PrimOp::Bytes(_) | PrimOp::Eval | PrimOp::ApplyErased | PrimOp::Platform(_) | PrimOp::MVar { .. } | PrimOp::Atomic(_) | PrimOp::RwLock { .. } | PrimOp::Ev { .. })
+    !matches!(op, PrimOp::Bytes(_) | PrimOp::Eval | PrimOp::ApplyErased | PrimOp::Platform(_) | PrimOp::Alloc { .. } | PrimOp::MVar { .. } | PrimOp::Atomic(_) | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Select(_) | PrimOp::Ev { .. } | PrimOp::ViewProxyNew { .. } | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. })
 }
 
 /// A term's allocation and demand structure (supercompilation section 3:
@@ -7009,6 +9028,7 @@ fn prim_is_pure(op: PrimOp) -> bool {
 /// fusion barrier when it appears inside a callback.
 fn has_alloc(e: &Core) -> bool {
     let mut found = false;
+    #[crate::grows_stack]
     fn go(e: &Core, found: &mut bool) {
         if *found {
             return;
@@ -7020,12 +9040,12 @@ fn has_alloc(e: &Core) -> bool {
             | Core::DeclsQuote { .. } | Core::EvAllocEntry | Core::Bubble => *found = true,
             Core::Prim(PrimOp::Delay | PrimOp::Ev { .. }) => *found = true,
             Core::Reuse { .. } => *found = true,
-            Core::App(head, _) if matches!(&**head, Core::Ctor(id, _) if id.0 == MUTABLE_CELL) => *found = true,
+            Core::App(head, _) if matches!(&**head, Core::Ctor(id, _) if id.symbol() == MUTABLE_CELL) => *found = true,
             Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
             | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_)
             | Core::Fault | Core::Zero(_) | Core::SyntaxLit(..) | Core::StrLit(_)
             | Core::Var(_) => {}
-            Core::DictProj(d, ..) | Core::Proj(d, _) => go(d, found),
+            Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } => go(d, found),
             Core::Join { body, rest, .. } => {
                 go(body, found);
                 go(rest, found);
@@ -7035,7 +9055,12 @@ fn has_alloc(e: &Core) -> bool {
                     go(a, found);
                 }
             }
-            Core::InstDict(_, args, _) | Core::App(_, args) | Core::Lam { env: args, .. } => {
+            Core::InstDict(_, args, _) | Core::Lam { env: args, .. } => {
+                for a in args {
+                    go(a, found);
+                }
+            }
+            Core::App(_, args) => {
                 for a in args {
                     go(a, found);
                 }
@@ -7044,9 +9069,8 @@ fn has_alloc(e: &Core) -> bool {
                 go(v, found);
                 go(body, found);
             }
-            Core::LazyInit(_, t) => go(t, found),
-            Core::BoxInit(_, v, _) => go(v, found),
-            Core::Dup(_, _, body) | Core::Drop(_, _, body) | Core::Release { body, .. } => go(body, found),
+            Core::Dup(_, _, body) | Core::Drop(_, _, body) => go(body, found),
+            Core::Release(rel) => { let body = &rel.body; go(body, found) },
             Core::If(c, t, fe) => {
                 go(c, found);
                 go(&t.body, found);
@@ -7078,26 +9102,29 @@ struct OptCx {
     /// retain their selection ability (platform proofs and SIMD
     /// specification section 7).
     opaque: std::collections::HashSet<String>,
-    measure: u32,
-    fuel: u32,
+    fn_effects: HashMap<String, std::collections::BTreeSet<String>>,
 }
 
+#[crate::grows_stack]
 fn scan_calls(e: &Core, f: &mut impl FnMut(&GlobalId)) {
     match e {
         Core::Global(g, _) => f(g),
         Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Ctor(..)
         | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc | Core::SyntaxLit(..) | Core::StrLit(_)
         | Core::Var(_) => {}
-        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::Demand(d, _) => scan_calls(d, f),
+        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } | Core::Demand(d, _) => scan_calls(d, f),
         Core::Reuse { args, .. } => {
             for a in args {
                 scan_calls(a, f);
             }
         }
-        Core::InstDict(_, args, _) | Core::App(_, args) => {
-            if let Core::App(h, _) = e {
-                scan_calls(h, f);
+        Core::InstDict(_, args, _) => {
+            for a in args {
+                scan_calls(a, f);
             }
+        }
+        Core::App(h, args) => {
+            scan_calls(h, f);
             for a in args {
                 scan_calls(a, f);
             }
@@ -7121,7 +9148,8 @@ fn scan_calls(e: &Core, f: &mut impl FnMut(&GlobalId)) {
                 scan_calls(a, f);
             }
         }
-        Core::Dup(_, _, body) | Core::Drop(_, _, body) | Core::Release { body, .. } => scan_calls(body, f),
+        Core::Dup(_, _, body) | Core::Drop(_, _, body) => scan_calls(body, f),
+        Core::Release(rel) => { let body = &rel.body; scan_calls(body, f) },
         Core::LazyInit(_, t) => scan_calls(t, f),
         Core::BoxInit(_, v, _) => scan_calls(v, f),
         Core::RefSet(_, v, _) => scan_calls(v, f),
@@ -7137,7 +9165,12 @@ fn scan_calls(e: &Core, f: &mut impl FnMut(&GlobalId)) {
                 scan_calls(&a.body, f);
             }
         }
-        Core::Quote { holes, .. } | Core::DeclsQuote { holes, .. } => {
+        Core::Quote { holes, .. } => {
+            for h in holes {
+                scan_calls(h, f);
+            }
+        }
+        Core::DeclsQuote { holes, .. } => {
             for h in holes {
                 scan_calls(h, f);
             }
@@ -7153,23 +9186,37 @@ fn memo_count(e: &Core) -> usize {
     n
 }
 
+#[crate::grows_stack]
 fn scan_memo(e: &Core, n: &mut usize) {
     match e {
-        Core::LazyAlloc | Core::LazyInit(_, _) | Core::BoxAlloc | Core::BoxInit(..)
-        | Core::RefSet(_, _, _)
-        | Core::BoxGet(..) | Core::BoxClear(..) | Core::Demand(..) => *n += 1,
+        Core::LazyAlloc | Core::BoxAlloc => *n += 1,
+        Core::LazyInit(_, t)
+        | Core::BoxInit(_, t, _)
+        | Core::RefSet(_, t, _)
+        | Core::BoxGet(t, _)
+        | Core::BoxClear(t, _)
+        | Core::Demand(t, _) => {
+            *n += 1;
+            scan_memo(t, n);
+        }
         Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
         | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_)
         | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::SyntaxLit(..) | Core::StrLit(_)
         | Core::Var(_) => {}
-        Core::DictProj(d, ..) | Core::Proj(d, _) => scan_memo(d, n),
-        Core::Dup(_, _, body) | Core::Drop(_, _, body) | Core::Release { body, .. } => scan_memo(body, n),
+        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } => scan_memo(d, n),
+        Core::Dup(_, _, body) | Core::Drop(_, _, body) => scan_memo(body, n),
+        Core::Release(rel) => { let body = &rel.body; scan_memo(body, n) },
         Core::Reuse { args, .. } => {
             for a in args {
                 scan_memo(a, n);
             }
         }
-        Core::InstDict(_, args, _) | Core::App(_, args) | Core::Lam { env: args, .. } => {
+        Core::InstDict(_, args, _) | Core::Lam { env: args, .. } => {
+            for a in args {
+                scan_memo(a, n);
+            }
+        }
+        Core::App(_, args) => {
             for a in args {
                 scan_memo(a, n);
             }
@@ -7187,7 +9234,6 @@ fn scan_memo(e: &Core, n: &mut usize) {
                 scan_memo(a, n);
             }
         }
-        Core::LazyInit(_, t) => scan_memo(t, n),
         Core::If(c, t, fe) => {
             scan_memo(c, n);
             scan_memo(&t.body, n);
@@ -7199,7 +9245,12 @@ fn scan_memo(e: &Core, n: &mut usize) {
                 scan_memo(&a.body, n);
             }
         }
-        Core::Quote { holes, .. } | Core::DeclsQuote { holes, .. } => {
+        Core::Quote { holes, .. } => {
+            for h in holes {
+                scan_memo(h, n);
+            }
+        }
+        Core::DeclsQuote { holes, .. } => {
             for h in holes {
                 scan_memo(h, n);
             }
@@ -7211,6 +9262,7 @@ fn scan_memo(e: &Core, n: &mut usize) {
 /// all-or-nothing rule (attribute annotations specification section 2.1).
 fn weights_ok(e: &Core) -> bool {
     let mut ok = true;
+    #[crate::grows_stack]
     fn go(e: &Core, ok: &mut bool) {
         match e {
             Core::Reuse { args, .. } => {
@@ -7240,13 +9292,19 @@ fn weights_ok(e: &Core) -> bool {
             Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
             | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc | Core::SyntaxLit(..)
             | Core::StrLit(_) | Core::Var(_) => {}
-            Core::DictProj(d, ..) | Core::Proj(d, _) | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => {
+            Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => {
                 go(d, ok)
             }
             Core::BoxInit(_, v, _) => go(v, ok),
-            Core::Dup(_, _, body) | Core::Drop(_, _, body) | Core::Release { body, .. } => go(body, ok),
+            Core::Dup(_, _, body) | Core::Drop(_, _, body) => go(body, ok),
+            Core::Release(rel) => { let body = &rel.body; go(body, ok) },
             Core::RefSet(_, v, _) => go(v, ok),
-            Core::InstDict(_, args, _) | Core::App(_, args) | Core::Lam { env: args, .. } => {
+            Core::InstDict(_, args, _) | Core::Lam { env: args, .. } => {
+                for a in args {
+                    go(a, ok);
+                }
+            }
+            Core::App(_, args) => {
                 for a in args {
                     go(a, ok);
                 }
@@ -7265,7 +9323,12 @@ fn weights_ok(e: &Core) -> bool {
                 }
             }
             Core::LazyInit(_, t) => go(t, ok),
-            Core::Quote { holes, .. } | Core::DeclsQuote { holes, .. } => {
+            Core::Quote { holes, .. } => {
+                for h in holes {
+                    go(h, ok);
+                }
+            }
+            Core::DeclsQuote { holes, .. } => {
                 for h in holes {
                     go(h, ok);
                 }
@@ -7279,13 +9342,14 @@ fn weights_ok(e: &Core) -> bool {
 /// Scope well-formedness of a residual body (every local bound).
 fn scope_ok(e: &Core, nparams: usize) -> bool {
     let mut bound: std::collections::HashSet<LocalId> = (0..nparams).map(LocalId).collect();
+    #[crate::grows_stack]
     fn go(e: &Core, bound: &mut std::collections::HashSet<LocalId>) -> bool {
         match e {
             Core::Var(l) => bound.contains(l),
             Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
             | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc | Core::SyntaxLit(..)
             | Core::StrLit(_) => true,
-            Core::DictProj(d, ..) | Core::Proj(d, _) | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => {
+            Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => {
                 go(d, bound)
             }
             Core::BoxInit(l, v, _) => {
@@ -7295,7 +9359,8 @@ fn scope_ok(e: &Core, nparams: usize) -> bool {
                 ok
             }
             Core::Dup(l, _, body) | Core::Drop(l, _, body) => bound.contains(l) && go(body, bound),
-            Core::Release { block, moved, rest, token, body } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
                 if !(bound.contains(block) && moved.iter().chain(rest).all(|(l, _)| bound.contains(l))) {
                     return false;
                 }
@@ -7310,7 +9375,10 @@ fn scope_ok(e: &Core, nparams: usize) -> bool {
             }
             Core::Reuse { token, args, .. } => bound.contains(token) && args.iter().all(|a| go(a, bound)),
             Core::RefSet(l, v, _) => bound.contains(l) && go(v, bound),
-            Core::InstDict(_, args, _) | Core::App(_, args) | Core::Lam { env: args, .. } => {
+            Core::InstDict(_, args, _) | Core::Lam { env: args, .. } => {
+                args.iter().all(|a| go(a, bound))
+            }
+            Core::App(_, args) => {
                 args.iter().all(|a| go(a, bound))
             }
             Core::Let(l, _, v, body) => {
@@ -7373,7 +9441,10 @@ fn scope_ok(e: &Core, nparams: usize) -> bool {
                 }
                 true
             }
-            Core::Quote { holes, .. } | Core::DeclsQuote { holes, .. } => {
+            Core::Quote { holes, .. } => {
+                holes.iter().all(|h| go(h, bound))
+            }
+            Core::DeclsQuote { holes, .. } => {
                 holes.iter().all(|h| go(h, bound))
             }
         }
@@ -7394,22 +9465,22 @@ fn build_purity(program: &Program) -> HashMap<String, bool> {
         } else {
             f.meta.pure && !body_impure(&f.body)
         };
-        pure.insert(f.id.0.clone(), own);
+        pure.insert(f.id.to_string(), own);
     }
     loop {
         let mut changed = false;
         for f in &program.fns {
-            if !pure.get(&f.id.0).copied().unwrap_or(false) {
+            if !pure.get(f.id.as_str()).copied().unwrap_or(false) {
                 continue;
             }
             let mut impure = false;
             scan_calls(&f.body, &mut |g: &GlobalId| {
-                if !pure.get(&g.0).copied().unwrap_or(false) {
+                if !pure.get(g.as_str()).copied().unwrap_or(false) {
                     impure = true;
                 }
             });
             if impure {
-                pure.insert(f.id.0.clone(), false);
+                pure.insert(f.id.to_string(), false);
                 changed = true;
             }
         }
@@ -7422,6 +9493,7 @@ fn build_purity(program: &Program) -> HashMap<String, bool> {
 
 fn body_impure(e: &Core) -> bool {
     let mut bad = false;
+    #[crate::grows_stack]
     fn go(e: &Core, bad: &mut bool) {
         if *bad {
             return;
@@ -7434,8 +9506,9 @@ fn body_impure(e: &Core) -> bool {
             Core::Foreign(_) => *bad = true,
             // Reads and writes observe one mutable location. Treat them
             // as opaque to prevent motion or duplication across a write.
-            Core::RefSet(..) | Core::Proj(_, ProjField { mutable: true, .. }) => *bad = true,
-            Core::Ctor(id, _) if id.0 == MUTABLE_CELL => *bad = true,
+            Core::RefSet(..) => *bad = true,
+            Core::Proj(_, pf) if pf.mutable => *bad = true,
+            Core::Ctor(id, _) if id.symbol() == MUTABLE_CELL => *bad = true,
             Core::Reuse { .. } => {}
             Core::Prim(op) => {
                 if !prim_is_pure(*op) {
@@ -7445,12 +9518,18 @@ fn body_impure(e: &Core) -> bool {
             Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
             | Core::Ctor(..) | Core::SpliceVal(_) | Core::LazyAlloc | Core::BoxAlloc
             | Core::SyntaxLit(..) | Core::StrLit(_) | Core::Var(_) => {}
-            Core::DictProj(d, ..) | Core::Proj(d, _) | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => {
+            Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => {
                 go(d, bad)
             }
             Core::BoxInit(_, v, _) => go(v, bad),
-            Core::Dup(_, _, body) | Core::Drop(_, _, body) | Core::Release { body, .. } => go(body, bad),
-            Core::InstDict(_, args, _) | Core::App(_, args) | Core::Lam { env: args, .. } => {
+            Core::Dup(_, _, body) | Core::Drop(_, _, body) => go(body, bad),
+            Core::Release(rel) => { let body = &rel.body; go(body, bad) },
+            Core::InstDict(_, args, _) | Core::Lam { env: args, .. } => {
+                for a in args {
+                    go(a, bad);
+                }
+            }
+            Core::App(_, args) => {
                 for a in args {
                     go(a, bad);
                 }
@@ -7480,7 +9559,12 @@ fn body_impure(e: &Core) -> bool {
                     go(&a.body, bad);
                 }
             }
-            Core::Quote { holes, .. } | Core::DeclsQuote { holes, .. } => {
+            Core::Quote { holes, .. } => {
+                for h in holes {
+                    go(h, bad);
+                }
+            }
+            Core::DeclsQuote { holes, .. } => {
                 for h in holes {
                     go(h, bad);
                 }
@@ -7491,21 +9575,35 @@ fn body_impure(e: &Core) -> bool {
     bad
 }
 
+#[derive(Clone, Copy)]
+struct DefTable<'a> {
+    fns: &'a [FnDef],
+    index: &'a HashMap<String, usize>,
+}
+
+impl<'a> DefTable<'a> {
+    #[crate::grows_stack]
+    fn get(self, name: &str) -> Option<&'a FnDef> {
+        self.index.get(name).and_then(|&i| self.fns.get(i))
+    }
+}
+
 /// A callback argument is usable in a fused or rewritten position when it
 /// is an honest pure function and allocates no memo cells (modules and
 /// compilation specification section 5; supercompilation section 3).
+#[crate::grows_stack]
 fn pure_value(
     v: &Core,
     cx: &OptCx,
-    defs: &HashMap<String, FnDef>,
+    defs: DefTable<'_>,
     caller: &FnDef,
 ) -> Result<(), String> {
     match v {
         Core::Global(g, _) => {
-            if !cx.pure.get(&g.0).copied().unwrap_or(false) {
+            if !cx.pure.get(g.as_str()).copied().unwrap_or(false) {
                 return Err("effect barrier: the callback performs effects".to_string());
             }
-            if let Some(f) = defs.get(&g.0) {
+            if let Some(f) = defs.get(&g.symbol()) {
                 if has_alloc(&f.body) {
                     return Err("allocation barrier: the callback allocates a memo cell".to_string());
                 }
@@ -7513,10 +9611,10 @@ fn pure_value(
             Ok(())
         }
         Core::Lam { fn_id, env, .. } => {
-            if !cx.pure.get(&fn_id.0).copied().unwrap_or(false) {
+            if !cx.pure.get(fn_id.as_str()).copied().unwrap_or(false) {
                 return Err("effect barrier: the callback performs effects".to_string());
             }
-            if let Some(f) = defs.get(&fn_id.0) {
+            if let Some(f) = defs.get(&fn_id.symbol()) {
                 if has_alloc(&f.body) {
                     return Err("allocation barrier: the callback allocates a memo cell".to_string());
                 }
@@ -7537,6 +9635,30 @@ fn pure_value(
     }
 }
 
+/// A hole bound to one of these cannot observe, duplicate or drop an
+/// effect: the value is a leaf with no evaluation order of its own.
+fn is_atomic_core(v: &Core) -> bool {
+    matches!(
+        v,
+        Core::Var(_)
+            | Core::Int(_)
+            | Core::Wide(_)
+            | Core::ConstBig { .. }
+            | Core::ConstBytes(_)
+            | Core::ConstString { .. }
+            | Core::ConstSym(_)
+            | Core::Bool(_)
+            | Core::Unit
+            | Core::Global(..)
+            | Core::Ctor(..)
+            | Core::Prim(_)
+            | Core::Foreign(_)
+            | Core::StrLit(_)
+            | Core::SyntaxLit(..)
+            | Core::Bubble
+    )
+}
+
 /// Split a producer pipeline into its stages and base producer
 /// (`prodMap`/`prodTake` are the prelude's step-form producer library).
 /// Each stage keeps its head (name and class vector) beside its argument.
@@ -7546,10 +9668,10 @@ fn split_chain(e: &Core) -> (Vec<ChainStage>, Core) {
     loop {
         let stage = match &cur {
             Core::App(h, args) if args.len() == 2 => match &**h {
-                Core::Global(g, v) if is_unit(g, ".prod-map") => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-map") => {
                     Some(ChainStage { map: true, arg: args[0].clone(), head: g.clone(), classes: v.clone() })
                 }
-                Core::Global(g, v) if is_unit(g, ".prod-take") => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-take-step") => {
                     Some(ChainStage { map: false, arg: args[0].clone(), head: g.clone(), classes: v.clone() })
                 }
                 _ => None,
@@ -7574,10 +9696,10 @@ struct ChainStage {
     classes: Vec<Class>,
 }
 
-/// Whether a unit is the prelude unit named by `suffix`, in any
+/// Whether a unit is the library definition `identity`, in any
 /// representation copy.
-fn is_unit(g: &GlobalId, suffix: &str) -> bool {
-    crate::repr::base_unit(&g.0).ends_with(suffix)
+fn is_unit(g: &GlobalId, identity: &str) -> bool {
+    crate::repr::base_unit(&g.symbol()) == identity
 }
 
 /// The class at `i` of a producer library unit's vector: `prod-map` and
@@ -7586,19 +9708,33 @@ fn stage_class(v: &[Class], i: usize) -> Class {
     v.get(i).copied().unwrap_or(Class::Raw)
 }
 
+#[derive(Clone, Debug)]
+struct ActiveGuard {
+    cond_fn: String,
+    args: Vec<Core>,
+    sense: bool,
+}
+
 /// The transformation set of supercompilation section 2 and the weight
 /// reconciliation of attribute annotations section 2.4, driven over one
 /// residual unit with the profile's fuel and whistle bounds.
 struct Driver<'a> {
+    projection: Option<&'a mut crate::production_provenance::ProductionSourceProjection>,
     cx: &'a OptCx,
     // A driver only reads this table. Borrow the current definitions so
     // optimizing each unit does not deep-clone every other function body.
-    defs: &'a HashMap<String, FnDef>,
+    defs: DefTable<'a>,
     /// `size_of` of every body in `defs`, kept in step with it, so an
     /// unfolding decision does not walk the callee's whole body per call.
     def_sizes: &'a HashMap<String, usize>,
     instances: &'a [InstanceDef],
-    rules: &'a [(&'a RewriteRule, HashSet<LocalId>)],
+    imported_units: &'a std::collections::BTreeMap<String, ImportedUnitAbi>,
+    imported_dictionaries: &'a std::collections::BTreeMap<String, ImportedDictionaryAbi>,
+    rules: &'a [(&'a RewriteRule, std::collections::HashSet<LocalId>)],
+    rule_tree: &'a crate::discr_tree::DiscrTree,
+    rule_interner: &'a mut crate::meta_eval::TwoTierInterner,
+    active_guards: Vec<ActiveGuard>,
+    let_aliases: HashMap<LocalId, Core>,
     caller: &'a FnDef,
     stack: Vec<String>,
     sites: Vec<OptSite>,
@@ -7615,7 +9751,7 @@ struct Driver<'a> {
 impl<'a> Driver<'a> {
     fn site(&mut self, kind: &str, stop: Option<String>) {
         self.sites.push(OptSite {
-            fn_id: self.caller.id.0.clone(),
+            fn_id: self.caller.id.to_string(),
             kind: kind.to_string(),
             stop,
         });
@@ -7628,10 +9764,10 @@ impl<'a> Driver<'a> {
     fn fuse(&mut self, e: &Core) -> Option<Core> {
         let (is_fold, head, head_classes, args) = match e {
             Core::App(h, args) => match &**h {
-                Core::Global(g, v) if is_unit(g, ".prod-fold") && args.len() == 3 => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-fold") && args.len() == 3 => {
                     (true, g.clone(), v.clone(), args.clone())
                 }
-                Core::Global(g, v) if is_unit(g, ".prod-map") && args.len() == 2 => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-map") && args.len() == 2 => {
                     (false, g.clone(), v.clone(), args.clone())
                 }
                 _ => return None,
@@ -7665,12 +9801,12 @@ impl<'a> Driver<'a> {
             let blocked = match c {
                 Core::Global(g, _) => self
                     .defs
-                    .get(&g.0)
+                    .get(&g.symbol())
                     .map(|f| has_alloc(&f.body))
                     .unwrap_or(false),
                 Core::Lam { fn_id, env, .. } => {
                     self.defs
-                        .get(&fn_id.0)
+                        .get(&fn_id.symbol())
                         .map(|f| has_alloc(&f.body))
                         .unwrap_or(false)
                         || env.iter().any(has_alloc)
@@ -7692,7 +9828,7 @@ impl<'a> Driver<'a> {
         let mut env: Vec<Core> = vec![if is_fold { args[1].clone() } else { args[0].clone() }];
         env.extend(maps.iter().cloned());
         let nmaps = maps.len();
-        let gid = GlobalId(format!("$fuse.{}", self.fuse_counter));
+        let gid = GlobalId::from_interned(format!("$fuse.{}", self.fuse_counter).into());
         self.fuse_counter += 1;
         let (params, body) = if is_fold {
             let acc = LocalId(nmaps + 1);
@@ -7735,6 +9871,30 @@ impl<'a> Driver<'a> {
         param_classes.push(elem);
         let nparams = params.len();
         let body = renumber_core(&body, nparams);
+        if let Some(projection) = self.projection.as_deref_mut() {
+            projection.generated(&gid, nparams);
+            for (slot, expression) in env.iter().enumerate() {
+                projection.meet_capture(&gid, LocalId(slot), &self.caller.id, expression);
+            }
+            fn callback_parameter(callback: &Core, own: usize) -> Option<(&GlobalId, LocalId)> {
+                match callback {
+                    Core::Global(unit, _) => Some((unit, LocalId(own))),
+                    Core::Lam { fn_id, env, .. } => Some((fn_id, LocalId(env.len() + own))),
+                    _ => None,
+                }
+            }
+            if is_fold {
+                if let Some((unit, local)) = callback_parameter(&env[0], 0) {
+                    projection.copy_local(unit, local, &gid, LocalId(env.len()));
+                }
+            }
+            if let Some(callback) = env.last() {
+                let own = if is_fold && nmaps == 0 { 1 } else { 0 };
+                if let Some((unit, local)) = callback_parameter(callback, own) {
+                    projection.copy_local(unit, local, &gid, LocalId(nparams - 1));
+                }
+            }
+        }
         self.new_fns.push(FnDef {
             id: gid.clone(),
             params,
@@ -7772,12 +9932,12 @@ impl<'a> Driver<'a> {
         self.fuel_left -= 1;
         self.fused.push(format!(
             "{}: fused {} map stage(s) into the {} state machine (Done/Skip/Yield); eliminated the intermediate step allocation",
-            self.caller.id.0,
+            self.caller.id.symbol(),
             nmaps,
             if is_fold { "fold loop" } else { "map" }
         ));
         self.site("fusion", None);
-        let lam = Core::Lam { fn_id: gid, env, classes: crate::repr::identity(self.caller.repr.tparams) };
+        let lam = Core::Lam { fn_id: gid, env: env.into(), classes: crate::repr::identity(self.caller.repr.tparams).into() };
         let head = Core::Global(head, vec![state, elem, out]);
         Some(if is_fold {
             Core::App(Box::new(head), vec![args[0].clone(), lam, producer])
@@ -7796,6 +9956,7 @@ impl<'a> Driver<'a> {
         self.dead_alts_in(e, &mut syn);
     }
 
+    #[crate::grows_stack]
     fn dead_alts_in(&mut self, e: &mut Core, syn: &mut HashMap<LocalId, LocalId>) {
         match e {
             Core::Let(l, _, v, _) => {
@@ -7847,6 +10008,7 @@ impl<'a> Driver<'a> {
         self.merge_cases_in(e, &mut syn);
     }
 
+    #[crate::grows_stack]
     fn merge_cases_in(&mut self, e: &mut Core, syn: &mut HashMap<LocalId, LocalId>) {
         if let Core::Let(l, _, v, _) = e {
             if let Core::Var(src) = &**v {
@@ -7869,6 +10031,7 @@ impl<'a> Driver<'a> {
     /// Decision-of-decision independence: a decision on a value produced
     /// by another decision is pushed inward; every duplicated decision
     /// keeps its original weights.
+    #[crate::grows_stack]
     fn push_cases(&mut self, e: &mut Core) {
         if let Core::Case { scrut, alts } = e {
             if let Core::If(c, t, fe) = &**scrut {
@@ -7887,8 +10050,8 @@ impl<'a> Driver<'a> {
                 self.fresh = next;
                 let new = Core::If(
                     c.clone(),
-                    CBranch { weight: t.weight, body: Box::new(then_case) },
-                    CBranch { weight: fe.weight, body: Box::new(else_case) },
+                    CBranch(Box::new(crate::core::CBranchInner { weight: t.weight, body: Box::new(then_case) })),
+                    CBranch(Box::new(crate::core::CBranchInner { weight: fe.weight, body: Box::new(else_case) })),
                 );
                 *e = new;
                 self.changed = true;
@@ -7902,9 +10065,124 @@ impl<'a> Driver<'a> {
         let _ = &mut kids;
     }
 
+    fn resolve_alias<'b>(mut e: &'b Core, aliases: &'b HashMap<LocalId, Core>) -> &'b Core {
+        for _ in 0..8 {
+            if let Core::Var(l) = e {
+                if let Some(rhs) = aliases.get(l) {
+                    e = rhs;
+                    continue;
+                }
+            }
+            break;
+        }
+        e
+    }
+
+    #[crate::grows_stack]
+    fn decompose_guard(
+        cond: &Core,
+        aliases: &HashMap<LocalId, Core>,
+        out: &mut Vec<ActiveGuard>,
+    ) {
+        let c = Self::resolve_alias(cond, aliases);
+        match c {
+            Core::App(h, args) => match &**h {
+                Core::Global(g, _) if g.as_str() == "data/bool.not" && args.len() == 1 => {
+                    let mut inner = Vec::new();
+                    Self::decompose_guard(&args[0], aliases, &mut inner);
+                    for mut g in inner {
+                        g.sense = !g.sense;
+                        out.push(g);
+                    }
+                }
+                Core::Global(g, _) if g.as_str().ends_with(".&&") && args.len() == 2 => {
+                    Self::decompose_guard(&args[0], aliases, out);
+                    Self::decompose_guard(&args[1], aliases, out);
+                }
+                Core::Global(g, _) if g.as_str().ends_with(".==") && args.len() == 2 => {
+                    let lhs = Self::resolve_alias(&args[0], aliases);
+                    let rhs = Self::resolve_alias(&args[1], aliases);
+                    if let Core::Bool(b) = rhs {
+                        let mut inner = Vec::new();
+                        Self::decompose_guard(lhs, aliases, &mut inner);
+                        for mut ig in inner {
+                            if !*b {
+                                ig.sense = !ig.sense;
+                            }
+                            out.push(ig);
+                        }
+                    } else if let Core::Bool(b) = lhs {
+                        let mut inner = Vec::new();
+                        Self::decompose_guard(rhs, aliases, &mut inner);
+                        for mut ig in inner {
+                            if !*b {
+                                ig.sense = !ig.sense;
+                            }
+                            out.push(ig);
+                        }
+                    }
+                    out.push(ActiveGuard {
+                        cond_fn: g.to_string(),
+                        args: args
+                            .iter()
+                            .map(|a| Self::resolve_alias(a, aliases).clone())
+                            .collect(),
+                        sense: true,
+                    });
+                }
+                Core::Global(g, _) => {
+                    out.push(ActiveGuard {
+                        cond_fn: g.to_string(),
+                        args: args
+                            .iter()
+                            .map(|a| Self::resolve_alias(a, aliases).clone())
+                            .collect(),
+                        sense: true,
+                    });
+                }
+                Core::Prim(op) => {
+                    if let PrimOp::Cmp { op: CmpOp::Eq, .. } = op {
+                        if args.len() == 2 {
+                            let lhs = Self::resolve_alias(&args[0], aliases);
+                            let rhs = Self::resolve_alias(&args[1], aliases);
+                            if let Core::Bool(b) = rhs {
+                                let mut inner = Vec::new();
+                                Self::decompose_guard(lhs, aliases, &mut inner);
+                                for mut ig in inner {
+                                    if !*b {
+                                        ig.sense = !ig.sense;
+                                    }
+                                    out.push(ig);
+                                }
+                            }
+                        }
+                    }
+                    out.push(ActiveGuard {
+                        cond_fn: format!("prim:{op:?}"),
+                        args: args
+                            .iter()
+                            .map(|a| Self::resolve_alias(a, aliases).clone())
+                            .collect(),
+                        sense: true,
+                    });
+                }
+                _ => {}
+            },
+            Core::Global(g, _) => {
+                out.push(ActiveGuard {
+                    cond_fn: g.to_string(),
+                    args: Vec::new(),
+                    sense: true,
+                });
+            }
+            _ => {}
+        }
+    }
+
     /// One driving pass over a term: rewrite rules and fusion see the
     /// pipeline as written (before its children are driven), then the
     /// children, then the local managed transformations.
+    #[crate::grows_stack]
     fn drive(&mut self, e: &mut Core) {
         if self.try_rules(e) {
             let mut kids = child_slots(e);
@@ -7916,6 +10194,57 @@ impl<'a> Driver<'a> {
         if let Some(fused) = self.fuse(e) {
             *e = fused;
             self.drive(e);
+            return;
+        }
+        if let Core::Let(lid, _, rhs, body) = e {
+            self.drive(rhs);
+            let prev = self.let_aliases.insert(*lid, (**rhs).clone());
+            self.drive(body);
+            if let Some(old) = prev {
+                self.let_aliases.insert(*lid, old);
+            } else {
+                self.let_aliases.remove(lid);
+            }
+            self.node(e);
+            return;
+        }
+        if let Core::If(cond, then_br, else_br) = e {
+            let mut guards = Vec::new();
+            Self::decompose_guard(cond, &self.let_aliases, &mut guards);
+            self.drive(cond);
+            let saved_guards = self.active_guards.len();
+            self.active_guards.extend(guards.iter().cloned());
+            self.drive(&mut then_br.body);
+            self.active_guards.truncate(saved_guards);
+            for mut g in guards {
+                g.sense = !g.sense;
+                self.active_guards.push(g);
+            }
+            self.drive(&mut else_br.body);
+            self.active_guards.truncate(saved_guards);
+            self.node(e);
+            return;
+        }
+        if let Core::Case { scrut, alts } = e {
+            let mut guards = Vec::new();
+            Self::decompose_guard(scrut, &self.let_aliases, &mut guards);
+            self.drive(scrut);
+            let saved_guards = self.active_guards.len();
+            for alt in alts.iter_mut() {
+                if let CPat::Con { tag, fields, .. } = &alt.pat {
+                    if fields.is_empty() && !guards.is_empty() && (*tag == 0 || *tag == 1) {
+                        for mut g in guards.clone() {
+                            if *tag == 0 {
+                                g.sense = !g.sense;
+                            }
+                            self.active_guards.push(g);
+                        }
+                    }
+                }
+                self.drive(&mut alt.body);
+                self.active_guards.truncate(saved_guards);
+            }
+            self.node(e);
             return;
         }
         let mut kids = child_slots(e);
@@ -7939,7 +10268,17 @@ impl<'a> Driver<'a> {
     /// and its barriers hold; the template's weights replace the target's
     /// entirely (attribute annotations specification section 2.4).
     fn try_rules(&mut self, e: &mut Core) -> bool {
-        for &(rule, ref holes) in self.rules {
+        let rules = self.rules;
+        if rules.is_empty() {
+            return false;
+        }
+        let empty_holes = std::collections::HashSet::new();
+        let qkeys = crate::discr_tree::flatten_core(e, &empty_holes, self.rule_interner);
+        let candidates = self.rule_tree.query(&qkeys);
+        for cand_id in candidates {
+            let Some(&(rule, ref holes)) = rules.get(cand_id as usize) else {
+                continue;
+            };
             let mut binds: HashMap<LocalId, Core> = HashMap::new();
             let mut cb: Vec<Option<Class>> = Vec::new();
             if !match_pat(&rule.pattern, holes, e, &mut binds, &mut cb) {
@@ -7956,7 +10295,7 @@ impl<'a> Driver<'a> {
                 if binds.contains_key(hole) {
                     continue;
                 }
-                match self.caller.meta.dicts.iter().find(|(i, c)| c == class) {
+                match self.caller.meta.dicts.iter().find(|(_, c)| c == class) {
                     Some((i, _)) => {
                         binds.insert(*hole, Core::Var(LocalId(*i)));
                     }
@@ -7992,11 +10331,16 @@ impl<'a> Driver<'a> {
         false
     }
 
+    #[crate::grows_stack]
     fn node(&mut self, e: &mut Core) {
         // Constant folding of total primitives on known arguments.
         if let Core::App(h, args) = e {
             if let Core::Prim(op) = &**h {
-                if let Some(v) = fold_prim(op.resolve_widths(self.cx.usize_bits), args, &self.cx.ctors) {
+                let ctors = FoldCtors {
+                    none: self.cx.ctors.none.clone(),
+                    some: self.cx.ctors.some.clone(),
+                };
+                if let Some(v) = fold_prim(op.resolve_widths(self.cx.usize_bits), args, &ctors) {
                     if !self.spend_fuel() {
                         return;
                     }
@@ -8010,7 +10354,7 @@ impl<'a> Driver<'a> {
         // Case of a known constructor (its weights are discarded: the
         // decision point is eliminated).
         if let Core::Case { scrut, alts } = e {
-            let (tag, fields) = ctor_shape(&**scrut, &self.defs);
+            let (tag, fields) = ctor_shape(&**scrut, self.defs);
             if let Some(tag) = tag {
                 let mut pick: Option<usize> = None;
                 let mut fallback: Option<usize> = None;
@@ -8061,15 +10405,43 @@ impl<'a> Driver<'a> {
                 if let Core::InstDict(id, subs, iv) = &**d {
                     if let Some(inst_def) = self.caller_program_instance(id) {
                         if let Some(mid) = inst_def.methods.get(*idx) {
-                            let want = self.defs.get(&mid.0).map(|f| f.params.len());
-                            let strict_values = inst_def.methods.iter().any(|method| self.defs.get(&method.0)
-                                .is_some_and(|f| f.arity() == inst_def.subdict_count + f.repr.dictionary_values.len()));
+                            let want = self
+                                .defs
+                                .get(&mid.symbol())
+                                .map(|f| f.params.len())
+                                .or_else(|| {
+                                    self.imported_dictionaries
+                                        .get(id.as_str())
+                                        .and_then(|d| d.methods.get(*idx))
+                                        .map(|(_, arity)| *arity)
+                                })
+                                .or_else(|| self.imported_units.get(mid.as_str()).map(|u| u.params.len()));
+                            let strict_values = self
+                                .imported_dictionaries
+                                .get(id.as_str())
+                                .map_or_else(
+                                    || {
+                                        inst_def.methods.iter().any(|method| {
+                                            self.defs.get(&method.symbol()).is_some_and(|f| {
+                                                f.arity()
+                                                    == inst_def.subdict_count
+                                                        + f.repr.dictionary_values.len()
+                                            })
+                                        })
+                                    },
+                                    |dict| {
+                                        dict.methods
+                                            .iter()
+                                            .zip(&dict.values)
+                                            .any(|((_, arity), vals)| *arity == dict.context_arity + vals.len())
+                                    },
+                                );
                             if !strict_values && want == Some(subs.len() + args.len()) && self.spend_fuel() {
-                                let mut new_args = subs.clone();
+                                let mut new_args = subs.to_vec();
                                 new_args.extend(args.iter().cloned());
                                 // The method unit's vector: the instance's,
                                 // then the method's own parameters'.
-                                let mut mv = iv.clone();
+                                let mut mv = iv.to_vec();
                                 if let Some(s) = site {
                                     mv.extend(s.own.iter().copied());
                                 }
@@ -8107,8 +10479,218 @@ impl<'a> Driver<'a> {
     fn caller_program_instance(&self, id: &GlobalId) -> Option<InstanceDef> {
         self.instances
             .iter()
-            .find(|i| i.id.0 == id.0)
+            .find(|i| i.id.symbol() == id.symbol())
             .cloned()
+    }
+
+    #[crate::grows_stack]
+    fn expr_effects(
+        v: &Core,
+        cx: &OptCx,
+        caller: &FnDef,
+        aliases: &HashMap<LocalId, Core>,
+    ) -> Option<std::collections::BTreeSet<String>> {
+        let mut out = std::collections::BTreeSet::new();
+        let resolved = Self::resolve_alias(v, aliases);
+        match resolved {
+            Core::Int(_)
+            | Core::Wide(_)
+            | Core::ConstBig { .. }
+            | Core::ConstBytes(_)
+            | Core::ConstString { .. }
+            | Core::ConstSym(_)
+            | Core::Bool(_)
+            | Core::Unit
+            | Core::Ctor(..) => Some(out),
+            Core::Var(l) => {
+                if caller.meta.pure_arrows.iter().any(|i| *i == l.0) || caller.meta.pure {
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            Core::Global(g, _) => {
+                if cx.pure.get(g.as_str()).copied() == Some(true) {
+                    Some(out)
+                } else {
+                    cx.fn_effects.get(g.as_str()).cloned()
+                }
+            }
+            Core::Lam { fn_id, env, .. } => {
+                if cx.pure.get(fn_id.as_str()).copied() == Some(true) {
+                    // pure closure body; still check captured env
+                } else if let Some(effs) = cx.fn_effects.get(fn_id.as_str()) {
+                    out.extend(effs.iter().cloned());
+                } else {
+                    return None;
+                }
+                for a in env {
+                    out.extend(Self::expr_effects(a, cx, caller, aliases)?);
+                }
+                Some(out)
+            }
+            Core::App(h, args) => {
+                match &**h {
+                    Core::Global(g, _) => {
+                        if cx.pure.get(g.as_str()).copied() != Some(true) {
+                            let effs = cx.fn_effects.get(g.as_str())?;
+                            out.extend(effs.iter().cloned());
+                        }
+                    }
+                    Core::Ctor(..) => {}
+                    Core::Prim(op) => {
+                        if !prim_is_pure(*op) {
+                            out.insert(format!("prim:{op:?}"));
+                        }
+                    }
+                    _ => return None,
+                }
+                for a in args {
+                    out.extend(Self::expr_effects(a, cx, caller, aliases)?);
+                }
+                Some(out)
+            }
+            Core::Proj(inner, _) | Core::Demand(inner, _) => {
+                Self::expr_effects(inner, cx, caller, aliases)
+            }
+            _ => None,
+        }
+    }
+
+    #[crate::grows_stack]
+    fn check_cond(&self, cond: &RequireCond, binds: &HashMap<LocalId, Core>) -> Result<(), String> {
+        match cond {
+            RequireCond::Always => Ok(()),
+            RequireCond::All(cs) => {
+                for c in cs {
+                    self.check_cond(c, binds)?;
+                }
+                Ok(())
+            }
+            RequireCond::Never => {
+                Err("applicability condition: the `require` clause is false here".to_string())
+            }
+            RequireCond::Unknown => Err(
+                "applicability condition: the `require` clause is not statically decidable here"
+                    .to_string(),
+            ),
+            RequireCond::CapabilityInScope { hole, class } => {
+                let v = binds
+                    .get(hole)
+                    .ok_or_else(|| "capability scope: the capability is not in scope".to_string())?;
+                match v {
+                    Core::Var(l)
+                        if self
+                            .caller
+                            .meta
+                            .dicts
+                            .iter()
+                            .any(|(i, c)| *i == l.0 && c == class) =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err(format!(
+                        "capability scope: the rule applies only where a `{class}` capability is valid"
+                    )),
+                }
+            }
+            RequireCond::GuardDominated {
+                cond_fn,
+                arg_holes,
+                sense,
+            } => {
+                // The guard must be the same qualified function applied to the
+                // same arguments. An argument the rule does not bind to a hole
+                // cannot be compared here, so it refuses the firing.
+                let ok = self.active_guards.iter().any(|ag| {
+                    ag.sense == *sense
+                        && ag.cond_fn == *cond_fn
+                        && ag.args.len() == arg_holes.len()
+                        && arg_holes.iter().zip(&ag.args).all(|(opt_hole, guard_arg)| {
+                            let Some(bound_val) = opt_hole.and_then(|h| binds.get(&h)) else {
+                                return false;
+                            };
+                            core_eq(
+                                Self::resolve_alias(guard_arg, &self.let_aliases),
+                                Self::resolve_alias(bound_val, &self.let_aliases),
+                            )
+                        })
+                });
+                if !ok {
+                    return Err(format!(
+                        "guard condition: `{cond_fn}` ({sense}) does not dominate this call site with matching argument"
+                    ));
+                }
+                Ok(())
+            }
+            RequireCond::RefinementCmp { op, lhs, rhs } => {
+                let value = |o: &CondOperand| match o {
+                    CondOperand::Int(k) => Some(*k),
+                    CondOperand::Hole(h) => match binds
+                        .get(h)
+                        .map(|v| Self::resolve_alias(v, &self.let_aliases))
+                    {
+                        Some(Core::Int(k)) => Some(i128::from(*k)),
+                        _ => None,
+                    },
+                };
+                let (Some(a), Some(b)) = (value(lhs), value(rhs)) else {
+                    return Err(
+                        "refinement condition: its operands are not integer literals at this match site"
+                            .to_string(),
+                    );
+                };
+                // A `Core::Int` literal of an unsigned type may carry a
+                // wrapped (negative) payload, so only literals on which the
+                // signed and unsigned readings agree are compared.
+                if a < 0 || b < 0 {
+                    return Err(
+                        "refinement condition: negative literals are not decided at the match site"
+                            .to_string(),
+                    );
+                }
+                let holds = match op {
+                    CmpOp::Eq => a == b,
+                    CmpOp::Ne => a != b,
+                    CmpOp::Lt => a < b,
+                    CmpOp::Le => a <= b,
+                    CmpOp::Gt => a > b,
+                    CmpOp::Ge => a >= b,
+                };
+                if holds {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "refinement condition: `{a} {} {b}` is false at this match site",
+                        op.name()
+                    ))
+                }
+            }
+            RequireCond::EffectDisjoint { holes } => {
+                let mut eff_sets: Vec<std::collections::BTreeSet<String>> =
+                    Vec::with_capacity(holes.len());
+                for h in holes {
+                    if let Some(v) = binds.get(h) {
+                        let effs = Self::expr_effects(v, self.cx, &self.caller, &self.let_aliases)
+                            .ok_or_else(|| {
+                                "effect barrier: rewrite argument has unknown effects".to_string()
+                            })?;
+                        eff_sets.push(effs);
+                    }
+                }
+                for i in 0..eff_sets.len() {
+                    for j in (i + 1)..eff_sets.len() {
+                        if !eff_sets[i].is_disjoint(&eff_sets[j]) {
+                            return Err(format!(
+                                "effect barrier: rewrite holes share overlapping effects ({:?} vs {:?})",
+                                eff_sets[i], eff_sets[j]
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     /// The barriers of supercompilation section 3 for one rule firing.
@@ -8127,40 +10709,29 @@ impl<'a> Driver<'a> {
                 }
             }
         }
-        match &rule.cond {
-            RequireCond::Always => {}
-            RequireCond::Never => {
-                return Err("applicability condition: the `require` clause is false here".to_string())
-            }
-            RequireCond::Unknown => {
-                return Err(
-                    "applicability condition: the `require` clause is not statically decidable here"
-                        .to_string(),
-                )
-            }
-            RequireCond::CapabilityInScope { hole, class } => {
-                let v = binds
-                    .get(hole)
-                    .ok_or_else(|| "capability scope: the capability is not in scope".to_string())?;
-                match v {
-                    Core::Var(l)
-                        if self
-                            .caller
-                            .meta
-                            .dicts
-                            .iter()
-                            .any(|(i, c)| *i == l.0 && c == class) => {}
-                    _ => {
-                        return Err(format!(
-                            "capability scope: the rule applies only where a `{class}` capability is valid"
-                        ))
-                    }
-                }
-            }
-        }
+        self.check_cond(&rule.cond, binds)?;
         for hole in &rule.pure_holes {
             if let Some(v) = binds.get(hole) {
-                pure_value(v, self.cx, &self.defs, &self.caller)?;
+                pure_value(v, self.cx, self.defs, &self.caller)?;
+            }
+        }
+        // A lemma proved over values does not license deleting, duplicating
+        // or reordering an effectful subterm: a hole bound to a non-atomic
+        // expression must be effect-free at the match site (the module and
+        // compilation specification section 5 barrier on `RewriteRule`).
+        for hole in &rule.holes {
+            let Some(v) = binds.get(hole) else { continue };
+            if is_atomic_core(v) {
+                continue;
+            }
+            match Self::expr_effects(v, self.cx, &self.caller, &self.let_aliases) {
+                Some(effs) if effs.is_empty() => {}
+                _ => {
+                    return Err(format!(
+                        "effect barrier: rewrite hole `{}` is bound to a non-atomic, non-pure subexpression",
+                        hole.0
+                    ))
+                }
             }
         }
         Ok(())
@@ -8168,8 +10739,9 @@ impl<'a> Driver<'a> {
 
     /// Unfold a saturated call of `g` at instantiation vector `v`: the
     /// callee's body is copied into the caller's parameter space.
+    #[crate::grows_stack]
     fn try_unfold(&mut self, g: &GlobalId, v: &[Class], args: &[Core]) -> Option<Core> {
-        if self.cx.opaque.contains(&g.0) {
+        if self.cx.opaque.contains(g.as_str()) {
             self.site("unfold", Some("opaque boundary: a replaceable dispatch boundary residualizes".to_string()));
             return None;
         }
@@ -8177,7 +10749,7 @@ impl<'a> Driver<'a> {
         // Copy its reference out so updating driver state does not require
         // cloning the callee and its entire Core body before unfolding.
         let definitions = self.defs;
-        let f = definitions.get(&g.0)?;
+        let f = definitions.get(&g.symbol())?;
         if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body || args.len() != f.params.len() {
             return None;
         }
@@ -8190,11 +10762,13 @@ impl<'a> Driver<'a> {
         // Do not even copy a previously optimized callee that exceeds
         // this caller's entire residual allowance. Otherwise expansion
         // can multiply across units before the round-level whistle runs.
-        if self.def_sizes.get(&g.0).copied().unwrap_or_else(|| size_of(&f.body)) > self.residual_limit {
+        if self.def_sizes.get(g.as_str()).copied().unwrap_or_else(|| size_of(&f.body)) > self.residual_limit {
             self.site("unfold", Some("whistle: the callee exceeds the residual measure bound".to_string()));
             return None;
         }
-        if self.stack.iter().any(|s| s == &g.0) {
+        // The caller is already active. Keep its constructor-tail recursion
+        // residual without allocating an initial stack entry for every unit.
+        if self.caller.id.symbol() == g.symbol() || self.stack.iter().any(|s| s == &g.symbol()) {
             self.site("unfold", Some("whistle: a repeated configuration folds to a residual call".to_string()));
             return None;
         }
@@ -8242,7 +10816,11 @@ impl<'a> Driver<'a> {
         }
         let holes: std::collections::HashSet<LocalId> = (0..args.len()).map(LocalId).collect();
         let mut next = self.fresh;
-        let mut body = instantiate(&f.body, &holes, &binds, &mut next, v);
+        let mut copied = self.projection.as_ref().map(|_| HashMap::new());
+        let mut body = instantiate_projected(&f.body, &holes, &binds, &mut next, v, copied.as_mut());
+        if let (Some(projection), Some(copied)) = (self.projection.as_deref_mut(), copied.as_ref()) {
+            projection.copy_locals(g, &self.caller.id, copied);
+        }
         self.fresh = next;
         for i in (0..args.len()).rev() {
             let fresh_v = LocalId(0x8000_0000 + i);
@@ -8250,11 +10828,14 @@ impl<'a> Driver<'a> {
             if let (Some(Core::Var(x)), Some(a)) = (binds.get(&fresh_v), binds.get(&arg)) {
                 let c = f.repr.params.get(i).copied().unwrap_or(Class::Raw).subst(v);
                 body = Core::Let(*x, c, Box::new(a.clone()), Box::new(body));
+                if let Some(projection) = self.projection.as_deref_mut() {
+                    projection.copy_local(g, LocalId(i), &self.caller.id, *x);
+                }
             }
         }
         self.fuel_left -= 1;
         self.changed = true;
-        self.stack.push(g.0.clone());
+        self.stack.push(g.to_string());
         self.node(&mut body);
         self.stack.pop();
         self.site("unfold", None);
@@ -8269,6 +10850,7 @@ impl<'a> Driver<'a> {
 /// Dead-alternative pruning inside `e`: the nested decision on `v` drops
 /// the alternatives the enclosing decision excluded (`impossible`),
 /// conditioning on their negation without rescaling the survivors.
+#[crate::grows_stack]
 fn drop_dead(
     e: &mut Core,
     v: LocalId,
@@ -8315,14 +10897,20 @@ pub(crate) fn child_slots(e: &mut Core) -> Vec<&mut Core> {
         Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
         | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc | Core::SyntaxLit(..)
         | Core::StrLit(_) | Core::Var(_) => {}
-        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => {
+        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => {
             out.push(&mut **d)
         }
         Core::BoxInit(_, v, _) => out.push(&mut **v),
-        Core::Dup(_, _, body) | Core::Drop(_, _, body) | Core::Release { body, .. } => out.push(&mut **body),
+        Core::Dup(_, _, body) | Core::Drop(_, _, body) => out.push(&mut **body),
+        Core::Release(rel) => out.push(&mut *rel.body),
         Core::Reuse { args, .. } => out.extend(args.iter_mut()),
         Core::RefSet(_, v, _) => out.push(&mut **v),
-        Core::InstDict(_, args, _) | Core::App(_, args) | Core::Lam { env: args, .. } => {
+        Core::InstDict(_, args, _) | Core::Lam { env: args, .. } => {
+            for a in args {
+                out.push(a);
+            }
+        }
+        Core::App(_, args) => {
             for a in args {
                 out.push(a);
             }
@@ -8352,7 +10940,12 @@ pub(crate) fn child_slots(e: &mut Core) -> Vec<&mut Core> {
                 out.push(&mut *a.body);
             }
         }
-        Core::Quote { holes, .. } | Core::DeclsQuote { holes, .. } => {
+        Core::Quote { holes, .. } => {
+            for h in holes {
+                out.push(h);
+            }
+        }
+        Core::DeclsQuote { holes, .. } => {
             for h in holes {
                 out.push(h);
             }
@@ -8363,14 +10956,16 @@ pub(crate) fn child_slots(e: &mut Core) -> Vec<&mut Core> {
 
 /// Resolve every parameter class in `e` (binders, pattern fields,
 /// instantiation vectors, method sites) against `cv`.
+#[crate::grows_stack]
 pub fn subst_classes(e: &mut Core, cv: &[Class]) {
-    let sub = |cs: &mut Vec<Class>| {
+    let sub = |cs: &mut [Class]| {
         for c in cs.iter_mut() {
             *c = c.subst(cv);
         }
     };
     match e {
-        Core::Global(_, v) | Core::Ctor(_, v) | Core::InstDict(_, _, v) | Core::Lam { classes: v, .. } => sub(v),
+        Core::Global(_, v) | Core::Ctor(_, v) => sub(v),
+        Core::InstDict(_, _, v) | Core::Lam { classes: v, .. } => sub(v),
         Core::DictProj(_, _, site, c) => {
             if let Some(s) = site {
                 sub(&mut s.own);
@@ -8381,7 +10976,7 @@ pub fn subst_classes(e: &mut Core, cv: &[Class]) {
             f.class = f.class.subst(cv);
             sub(&mut f.before);
         }
-        Core::Demand(_, c) | Core::BoxGet(_, c) | Core::BoxClear(_, c) | Core::BoxInit(_, _, c) | Core::RefSet(_, _, c) => *c = c.subst(cv),
+        Core::ClosureEnv { class: c, .. } | Core::Demand(_, c) | Core::BoxGet(_, c) | Core::BoxClear(_, c) | Core::BoxInit(_, _, c) | Core::RefSet(_, _, c) => *c = c.subst(cv),
         Core::Dup(_, c, _) | Core::Drop(_, c, _) => *c = c.subst(cv),
         Core::Let(_, c, _, _) => *c = c.subst(cv),
         Core::Prim(PrimOp::Par { op, classes }) => {
@@ -8390,6 +10985,9 @@ pub fn subst_classes(e: &mut Core, cv: &[Class]) {
             }
         }
         Core::Prim(PrimOp::Ev { op, class }) if op.uses_class() => *class = class.subst(cv),
+        Core::Prim(PrimOp::ViewProxyNew { carrier_class } | PrimOp::ViewProxyCarrier { carrier_class }) => {
+            *carrier_class = carrier_class.subst(cv);
+        }
         Core::Zero(c) => *c = c.subst(cv),
         Core::Case { alts, .. } => {
             for a in alts.iter_mut() {
@@ -8413,10 +11011,12 @@ pub fn subst_classes(e: &mut Core, cv: &[Class]) {
 /// Every representation class written in `e`, at exactly the sites
 /// [`subst_classes`] rewrites: the read-only twin, so a check over the
 /// classes a body uses cannot miss a site the collector substitutes.
+#[crate::grows_stack]
 pub fn for_each_class(e: &Core, f: &mut impl FnMut(Class)) {
-    let mut all = |cs: &[Class], f: &mut dyn FnMut(Class)| cs.iter().for_each(|c| f(*c));
+    let all = |cs: &[Class], f: &mut dyn FnMut(Class)| cs.iter().for_each(|c| f(*c));
     match e {
-        Core::Global(_, v) | Core::Ctor(_, v) | Core::InstDict(_, _, v) | Core::Lam { classes: v, .. } => all(v, f),
+        Core::Global(_, v) | Core::Ctor(_, v) => all(v, f),
+        Core::InstDict(_, _, v) | Core::Lam { classes: v, .. } => all(v, f),
         Core::DictProj(_, _, site, c) => {
             if let Some(s) = site {
                 all(&s.own, f);
@@ -8427,7 +11027,7 @@ pub fn for_each_class(e: &Core, f: &mut impl FnMut(Class)) {
             f(p.class);
             all(&p.before, f);
         }
-        Core::Demand(_, c) | Core::BoxGet(_, c) | Core::BoxClear(_, c) | Core::BoxInit(_, _, c) | Core::RefSet(_, _, c) => f(*c),
+        Core::ClosureEnv { class: c, .. } | Core::Demand(_, c) | Core::BoxGet(_, c) | Core::BoxClear(_, c) | Core::BoxInit(_, _, c) | Core::RefSet(_, _, c) => f(*c),
         Core::Dup(_, c, _) | Core::Drop(_, c, _) => f(*c),
         Core::Let(_, c, _, _) => f(*c),
         // Joins are made after the collector runs, so their classes are
@@ -8457,26 +11057,29 @@ impl PrimOp {
     /// Whether the operation's signature mentions a wide scalar anywhere,
     /// including generic cell/slot payloads and `Option` results (`design/wide-scalars.md`).
     pub fn touches_wide(self) -> bool {
-        if let PrimOp::MVar { classes, .. } | PrimOp::RwLock { classes, .. } = self {
+        if let PrimOp::MVar { classes, .. } | PrimOp::RwLock { classes, .. } | PrimOp::Channel { classes, .. } = self {
             return classes[0] == Class::Wide;
         }
         if let PrimOp::Slots { op, classes } = self {
             return op != crate::slots::SlotOp::FoldNat && classes[0] == Class::Wide;
+        }
+        if let PrimOp::Managed { op, classes } = self {
+            return op.params().iter().enumerate().any(|(i, _)| classes.get(i) == Some(&Class::Wide));
         }
         prim_touches_wide(self)
     }
 }
 
 /// The constructor a scrutinee applies, if it is a known one.
-fn ctor_shape(e: &Core, defs: &HashMap<String, FnDef>) -> (Option<usize>, Vec<Core>) {
+fn ctor_shape(e: &Core, defs: DefTable<'_>) -> (Option<usize>, Vec<Core>) {
     match e {
         Core::Ctor(g, _) => {
-            let tag = defs.get(&g.0).and_then(|f| f.ctor).map(|(t, _)| t);
+            let tag = defs.get(&g.symbol()).and_then(|f| f.ctor).map(|(t, _)| t);
             (tag, Vec::new())
         }
         Core::App(h, args) => match &**h {
             Core::Ctor(g, _) => {
-                let tag = defs.get(&g.0).and_then(|f| f.ctor).map(|(t, _)| t);
+                let tag = defs.get(&g.symbol()).and_then(|f| f.ctor).map(|(t, _)| t);
                 (tag, args.clone())
             }
             _ => (None, Vec::new()),
@@ -8489,6 +11092,7 @@ fn ctor_shape(e: &Core, defs: &HashMap<String, FnDef>) -> (Option<usize>, Vec<Co
 /// alternative's body once per uncovered constructor, renaming its local
 /// binders.
 pub(crate) fn alpha_eq(a: &Core, b: &Core) -> bool {
+    #[crate::grows_stack]
     fn go(a: &Core, b: &Core, map: &mut HashMap<LocalId, LocalId>) -> bool {
         match (a, b) {
             (Core::Var(x), Core::Var(y)) => match map.get(x) {
@@ -8509,6 +11113,12 @@ pub(crate) fn alpha_eq(a: &Core, b: &Core) -> bool {
             (Core::Foreign(x), Core::Foreign(y)) => x == y,
             (Core::DictProj(d1, i1, s1, c1), Core::DictProj(d2, i2, s2, c2)) => {
                 i1 == i2 && s1 == s2 && c1 == c2 && go(d1, d2, map)
+            }
+            (Core::ClosureIs { closure: d1, fn_id: f1, env_len: n1, check_env_len: k1 }, Core::ClosureIs { closure: d2, fn_id: f2, env_len: n2, check_env_len: k2 }) => {
+                f1 == f2 && n1 == n2 && k1 == k2 && go(d1, d2, map)
+            }
+            (Core::ClosureEnv { closure: d1, index: i1, class: c1, borrowed: b1 }, Core::ClosureEnv { closure: d2, index: i2, class: c2, borrowed: b2 }) => {
+                i1 == i2 && c1 == c2 && b1 == b2 && go(d1, d2, map)
             }
             (Core::Proj(d1, i1), Core::Proj(d2, i2)) => i1 == i2 && go(d1, d2, map),
             (Core::InstDict(g1, a1, v1), Core::InstDict(g2, a2, v2)) => {
@@ -8628,6 +11238,7 @@ fn shared_inner_case<'a>(
 fn contains_case_on(e: &Core, syn: &HashMap<LocalId, LocalId>, root: LocalId) -> bool {
     let mut syn = syn.clone();
     let mut found = false;
+    #[crate::grows_stack]
     fn go(e: &Core, syn: &mut HashMap<LocalId, LocalId>, root: LocalId, found: &mut bool) {
         if *found {
             return;
@@ -8800,6 +11411,7 @@ fn try_merge_case(e: &Core, syn: &HashMap<LocalId, LocalId>) -> Option<Core> {
     Some(Core::Case { scrut: scrut.clone(), alts: out })
 }
 
+#[crate::grows_stack]
 fn gcd(a: u128, b: u128) -> u128 {
     if b == 0 {
         a
@@ -8815,6 +11427,7 @@ fn subst_var(e: &Core, from: LocalId, to: &Core) -> Core {
     out
 }
 
+#[crate::grows_stack]
 fn subst_in_place(e: &mut Core, from: LocalId, to: &Core) {
     for slot in child_slots(e) {
         subst_in_place(slot, from, to);
@@ -8855,23 +11468,34 @@ fn verify_residual(orig: &FnDef, body: &Core) -> Result<(), String> {
 /// sections 2-5 and 8-9). Returns the residual program and the compiler
 /// report; the residual's contract identity is the generic form's.
 pub fn optimize(program: &Program, profile: &TargetProfile) -> Result<(Program, OptReport)> {
+    optimize_with_projection(program, profile, None)
+}
+
+pub(crate) fn optimize_with_projection(program: &Program, profile: &TargetProfile,
+    projection: Option<&mut crate::production_provenance::ProductionSourceProjection>) -> Result<(Program, OptReport)> {
+    optimize_with_projection_owned(program.clone(), profile, projection)
+}
+
+pub(crate) fn optimize_with_projection_owned(mut program: Program, profile: &TargetProfile,
+    mut projection: Option<&mut crate::production_provenance::ProductionSourceProjection>) -> Result<(Program, OptReport)> {
     // Public hand-built Core enters without checker provenance. Validate it
     // before driving can erase a malformed, unreferenced constructor.
-    let checked_builtin_constructors = crate::codegen::check_builtin_constructors(program)?;
-    let pure = build_purity(program);
-    let mut defs: HashMap<String, FnDef> = HashMap::new();
-    let mut def_sizes: HashMap<String, usize> = HashMap::new();
-    for f in &program.fns {
-        defs.insert(f.id.0.clone(), f.clone());
-        def_sizes.insert(f.id.0.clone(), size_of(&f.body));
+    let checked_builtin_constructors = crate::codegen::check_builtin_constructors(&program)?;
+    crate::simplify::pipeline::prepare(&mut program, projection.as_deref_mut());
+    let pure = build_purity(&program);
+    let mut def_index: HashMap<String, usize> = HashMap::with_capacity(program.fns.len());
+    let mut def_sizes: HashMap<String, usize> = HashMap::with_capacity(program.fns.len());
+    for (i, f) in program.fns.iter().enumerate() {
+        def_index.insert(f.id.to_string(), i);
+        def_sizes.insert(f.id.to_string(), size_of(&f.body));
     }
     let mut ctor_none = None;
     let mut ctor_some = None;
     for f in &program.fns {
-        if f.ctor == Some((0, 0)) && f.id.0.ends_with(".None") {
+        if f.ctor == Some((0, 0)) && f.id.as_str().ends_with(".None") {
             ctor_none = Some(f.id.clone());
         }
-        if f.ctor == Some((1, 1)) && f.id.0.ends_with(".Some") {
+        if f.ctor == Some((1, 1)) && f.id.as_str().ends_with(".Some") {
             ctor_some = Some(f.id.clone());
         }
     }
@@ -8880,121 +11504,146 @@ pub fn optimize(program: &Program, profile: &TargetProfile) -> Result<(Program, 
         ctors: FoldCtors { none: ctor_none, some: ctor_some },
         usize_bits: profile.word_size,
         opaque: std::collections::HashSet::new(),
-        measure: profile.measure,
-        fuel: profile.fuel,
+        fn_effects: program.fn_effects.clone(),
     };
-    // Hole membership is invariant across all nodes and all driving rounds.
-    // Keep source order so the first applicable rewrite still wins.
-    let rules: Vec<_> = program.rewrites.iter()
-        .map(|rule| (rule, rule.holes.iter().copied().collect()))
-        .collect();
-    let mut out = program.skeleton();
-    out.checked_builtin_constructors = Some(checked_builtin_constructors);
-    out.instances = program.instances.clone();
+    program.checked_builtin_constructors = Some(checked_builtin_constructors);
+    let mut rule_interner = crate::meta_eval::TwoTierInterner::new();
+    let mut rules = Vec::with_capacity(program.rewrites.len());
+    let rule_tree = {
+        let mut b = crate::discr_tree::DiscrTreeBuilder::new();
+        for (idx, r) in program.rewrites.iter().enumerate() {
+            let holes: std::collections::HashSet<LocalId> = r.holes.iter().copied().collect();
+            let keys = crate::discr_tree::flatten_core(&r.pattern, &holes, &mut rule_interner);
+            b.insert(&keys, idx as u32);
+            rules.push((r, holes));
+        }
+        b.freeze()
+    };
     let mut report = OptReport::default();
     let mut new_fns: Vec<FnDef> = Vec::new();
-    for fi in 0..program.fns.len() {
-        let orig = &program.fns[fi];
-        if orig.prim.is_some() || orig.ctor.is_some() {
-            out.fns.push(orig.clone());
-            continue;
-        }
-        let base_size = size_of(&orig.body).max(1);
-        let residual_limit = base_size.saturating_mul(profile.measure.max(1) as usize);
-        let mut drv = Driver {
-            cx: &cx,
-            defs: &defs,
-            def_sizes: &def_sizes,
-            instances: &program.instances,
-            rules: &rules,
-            caller: orig,
-            stack: Vec::new(),
-            sites: Vec::new(),
-            fused: Vec::new(),
-            new_fns: Vec::new(),
-            fuse_counter: 0,
-            // Fresh ids exceed every parameter as well as every local the
-            // body mentions: an unused parameter appears nowhere in the
-            // body, and an unfolded binder reusing its id would take over
-            // its class (a `Raw` parameter counted as an object).
-            fresh: (max_local(&orig.body) + 1).max(orig.params.len()),
-            changed: false,
-            fuel_left: profile.fuel,
-            fuel_reported: false,
-            residual_limit,
+    let orig_len = program.fns.len();
+    for fi in 0..orig_len {
+        let (kept, sites, fused, drv_new_fns) = {
+            let orig = &program.fns[fi];
+            if orig.prim.is_some() || orig.ctor.is_some() {
+                continue;
+            }
+            let base_size = size_of(&orig.body).max(1);
+            let residual_limit = base_size.saturating_mul(profile.measure.max(1) as usize);
+            let original_projection = projection.as_deref().and_then(|p| p.checkpoint(&orig.id));
+            let mut drv = Driver {
+                projection: projection.as_deref_mut(),
+                cx: &cx,
+                defs: DefTable { fns: &program.fns, index: &def_index },
+                def_sizes: &def_sizes,
+                instances: &program.instances,
+                imported_units: &program.imported_units,
+                imported_dictionaries: &program.imported_dictionaries,
+                rules: &rules,
+                rule_tree: &rule_tree,
+                rule_interner: &mut rule_interner,
+                active_guards: Vec::new(),
+                let_aliases: HashMap::new(),
+                caller: orig,
+                stack: Vec::new(),
+                sites: Vec::new(),
+                fused: Vec::new(),
+                new_fns: Vec::new(),
+                fuse_counter: 0,
+                // Copies own both local and continuation identities. Reserve
+                // above every existing definition and use in one shared walk;
+                // an unused parameter is also part of the caller's namespace.
+                fresh: fresh_identity_bound(&orig.body).max(orig.params.len()),
+                changed: false,
+                fuel_left: profile.fuel,
+                fuel_reported: false,
+                residual_limit,
+            };
+            let mut body = orig.body.clone();
+            let mut rounds = 0;
+            loop {
+                let previous = if rounds == 0 { None } else { Some(body.clone()) };
+                let previous_projection = drv.projection.as_deref().and_then(|p| p.checkpoint(&orig.id));
+                let previous_fns = drv.new_fns.len();
+                let previous_fusions = drv.fused.len();
+                let previous_sites = drv.sites.len();
+                drv.changed = false;
+                drv.drive(&mut body);
+                drv.merge_cases(&mut body);
+                drv.push_cases(&mut body);
+                drv.dead_alts(&mut body);
+                rounds += 1;
+                if size_of(&body) > residual_limit {
+                    // A whistle must residualize the bounded configuration,
+                    // not install the expansion that triggered it. Helpers
+                    // created only by the rejected round are discarded too.
+                    body = previous.unwrap_or_else(|| orig.body.clone());
+                    if let Some(projection) = drv.projection.as_deref_mut() {
+                        projection.restore(&orig.id, previous_projection);
+                        for f in &drv.new_fns[previous_fns..] { projection.remove(&f.id); }
+                    }
+                    drv.new_fns.truncate(previous_fns);
+                    drv.fused.truncate(previous_fusions);
+                    drv.sites.truncate(previous_sites);
+                    drv.site("unfold", Some("whistle: the residual grew past the measure bound; retained the preceding residual".to_string()));
+                    break;
+                }
+                if !drv.changed || rounds >= 8 {
+                    break;
+                }
+            }
+            let mut renumbered = drv.projection.as_ref().map(|_| HashMap::new());
+            body = renumber_core_projected(&body, orig.params.len(), renumbered.as_mut());
+            // A rejected residual leaves the unit's checked body in place, as
+            // the pre-specialization program had it.
+            let kept = match verify_residual(orig, &body) {
+                Ok(()) => {
+                    report.rechecked.push(orig.id.to_string());
+                    if let (Some(projection), Some(renumbered)) = (drv.projection.as_deref_mut(), renumbered.as_ref()) {
+                        projection.rename_unit(&orig.id, renumbered, orig.params.len());
+                    }
+                    body.shrink_to_fit();
+                    Some(body)
+                }
+                Err(why) => {
+                    report.discarded.push(format!("{}: {why}", orig.id.symbol()));
+                    if let Some(projection) = drv.projection.as_deref_mut() {
+                        projection.restore(&orig.id, original_projection);
+                        for f in &drv.new_fns { projection.remove(&f.id); }
+                    }
+                    drv.new_fns.clear();
+                    drv.fused.clear();
+                    None
+                }
+            };
+            (kept, drv.sites, drv.fused, drv.new_fns)
         };
-        let mut body = orig.body.clone();
-        let mut rounds = 0;
-        loop {
-            let previous = body.clone();
-            let previous_fns = drv.new_fns.len();
-            let previous_fusions = drv.fused.len();
-            let previous_sites = drv.sites.len();
-            drv.changed = false;
-            drv.drive(&mut body);
-            drv.merge_cases(&mut body);
-            drv.push_cases(&mut body);
-            drv.dead_alts(&mut body);
-            rounds += 1;
-            if size_of(&body) > residual_limit {
-                // A whistle must residualize the bounded configuration,
-                // not install the expansion that triggered it. Helpers
-                // created only by the rejected round are discarded too.
-                body = previous;
-                drv.new_fns.truncate(previous_fns);
-                drv.fused.truncate(previous_fusions);
-                drv.sites.truncate(previous_sites);
-                drv.site("unfold", Some("whistle: the residual grew past the measure bound; retained the preceding residual".to_string()));
-                break;
-            }
-            if !drv.changed || rounds >= 8 {
-                break;
-            }
+        report.sites.extend(sites);
+        report.fused.extend(fused);
+        new_fns.extend(drv_new_fns);
+        if let Some(body) = kept {
+            let new_size = size_of(&body);
+            let id = program.fns[fi].id.to_string();
+            program.fns[fi].body = body;
+            def_sizes.insert(id.to_string(), new_size);
         }
-        body = renumber_core(&body, orig.params.len());
-        // A rejected residual leaves the unit's checked body in place, as
-        // the pre-specialization program had it.
-        let kept = match verify_residual(orig, &body) {
-            Ok(()) => {
-                report.rechecked.push(orig.id.0.clone());
-                body
-            }
-            Err(why) => {
-                report.discarded.push(format!("{}: {why}", orig.id.0));
-                orig.body.clone()
-            }
-        };
-        report.sites.extend(drv.sites);
-        report.fused.extend(drv.fused);
-        new_fns.extend(drv.new_fns);
-        let mut updated = orig.clone();
-        updated.body = kept;
-        defs.insert(updated.id.0.clone(), updated.clone());
-        def_sizes.insert(updated.id.0.clone(), size_of(&updated.body));
-        out.fns.push(updated);
     }
-    out.fns.extend(new_fns);
+    program.fns.extend(new_fns);
     // The justification identities the rules relied on (supercompilation
     // and JIT specification section 8; decision D55).
     report.assumptions = program
         .rewrites
         .iter()
         .flat_map(|r| r.assumptions.clone())
+        .chain(program.repr_assumptions.iter().cloned())
         .collect();
-    // Contract identity (supercompilation section 4): specialization is
-    // representation-only; the residual's exported units are unchanged.
-    for (a, b) in program.fns.iter().zip(out.fns.iter()) {
-        if a.id != b.id || a.params.len() != b.params.len() {
-            return Err(Error::plain(
-                "internal error: specialization changed a unit's identity",
-            ));
-        }
-    }
-    Ok((out, report))
+    report.sites.extend(program.repr_sites.iter().cloned());
+    Ok((program, report))
 }
 
 /// Node count for the whistle's measure bound.
-fn size_of(e: &Core) -> usize {
+pub(crate) fn size_of(e: &Core) -> usize {
+    #[crate::grows_stack]
     fn count(e: &Core, n: &mut usize) {
         *n += 1;
         each_child(e, &mut |slot| count(slot, n));
@@ -9017,16 +11666,22 @@ pub(crate) fn each_child<'a>(e: &'a Core, visit: &mut impl FnMut(&'a Core)) {
         Core::Int(_) | Core::Wide(_) | Core::ConstBig { .. } | Core::ConstBytes(_) | Core::ConstString { .. } | Core::ConstSym(_) | Core::Bool(_) | Core::Unit | Core::Global(..)
         | Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) | Core::SpliceVal(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc | Core::SyntaxLit(..)
         | Core::StrLit(_) | Core::Var(_) => {}
-        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => visit(d),
+        Core::DictProj(d, ..) | Core::Proj(d, _) | Core::ClosureIs { closure: d, .. } | Core::ClosureEnv { closure: d, .. } | Core::Demand(d, _) | Core::BoxGet(d, _) | Core::BoxClear(d, _) => visit(d),
         Core::BoxInit(_, v, _) => visit(v),
-        Core::Dup(_, _, body) | Core::Drop(_, _, body) | Core::Release { body, .. } => visit(body),
+        Core::Dup(_, _, body) | Core::Drop(_, _, body) => visit(body),
+        Core::Release(rel) => { let body = &rel.body; visit(body) },
         Core::Reuse { args, .. } => {
             for a in args {
                 visit(a);
             }
         }
         Core::RefSet(_, v, _) => visit(v),
-        Core::InstDict(_, args, _) | Core::App(_, args) | Core::Lam { env: args, .. } => {
+        Core::InstDict(_, args, _) | Core::Lam { env: args, .. } => {
+            for a in args {
+                visit(a);
+            }
+        }
+        Core::App(_, args) => {
             for a in args {
                 visit(a);
             }
@@ -9056,7 +11711,12 @@ pub(crate) fn each_child<'a>(e: &'a Core, visit: &mut impl FnMut(&'a Core)) {
                 visit(&a.body);
             }
         }
-        Core::Quote { holes, .. } | Core::DeclsQuote { holes, .. } => {
+        Core::Quote { holes, .. } => {
+            for h in holes {
+                visit(h);
+            }
+        }
+        Core::DeclsQuote { holes, .. } => {
             for h in holes {
                 visit(h);
             }
@@ -9086,10 +11746,15 @@ const SHARE_MAX_PARAMS: usize = 24;
 /// collector), and it runs before reference counting, which then balances
 /// each unit on its own.
 pub fn share_repeated_subterms(program: &mut Program) {
-    let mut taken: std::collections::HashSet<String> = program.fns.iter().map(|f| f.id.0.clone()).collect();
+    share_repeated_subterms_with_projection(program, None)
+}
+
+pub(crate) fn share_repeated_subterms_with_projection(program: &mut Program,
+    mut projection: Option<&mut crate::production_provenance::ProductionSourceProjection>) {
+    let mut taken: std::collections::HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
     let mut wide_results: HashMap<String, usize> = program.fns.iter()
         .filter(|f| f.repr.result == Some(Class::Wide))
-        .map(|f| (f.id.0.clone(), f.arity()))
+        .map(|f| (f.id.to_string(), f.arity()))
         .collect();
     // Shared units are appended and visited in turn: a shared body can
     // hold repeats of its own.
@@ -9105,11 +11770,11 @@ pub fn share_repeated_subterms(program: &mut Program) {
             && !f.meta.contract.no_alloc
             && f.repr.tparams == 0
         {
-            if let Some((body, shared)) = share_in_unit(f, &mut taken, &wide_results) {
+            if let Some((body, shared)) = share_in_unit(f, &mut taken, &wide_results, projection.as_deref_mut()) {
                 program.fns[index].body = body;
                 for unit in &shared {
                     if unit.repr.result == Some(Class::Wide) {
-                        wide_results.insert(unit.id.0.clone(), unit.arity());
+                        wide_results.insert(unit.id.to_string(), unit.arity());
                     }
                 }
                 program.fns.extend(shared);
@@ -9132,7 +11797,8 @@ struct ShareNode {
     shareable: bool,
 }
 
-fn share_in_unit(f: &FnDef, taken: &mut std::collections::HashSet<String>, wide_results: &HashMap<String, usize>) -> Option<(Core, Vec<FnDef>)> {
+fn share_in_unit(f: &FnDef, taken: &mut std::collections::HashSet<String>, wide_results: &HashMap<String, usize>,
+    mut projection: Option<&mut crate::production_provenance::ProductionSourceProjection>) -> Option<(Core, Vec<FnDef>)> {
     let mut classes: HashMap<usize, Class> = HashMap::new();
     for (i, c) in f.repr.params.iter().enumerate() {
         classes.insert(i, *c);
@@ -9180,7 +11846,7 @@ fn share_in_unit(f: &FnDef, taken: &mut std::collections::HashSet<String>, wide_
             }
         }
         for (rep, free, others) in buckets {
-            if others.is_empty() || free.is_empty() || free.len() > SHARE_MAX_PARAMS {
+            if others.is_empty() || free.is_empty() || free.len() > SHARE_MAX_PARAMS || has_free_joins(refs[rep]) {
                 continue;
             }
             // Do not outline a small repeated subterm that calls `f` itself:
@@ -9197,7 +11863,7 @@ fn share_in_unit(f: &FnDef, taken: &mut std::collections::HashSet<String>, wide_
                 continue;
             }
             let name = loop {
-                let candidate = format!("{}.shared{counter}", f.id.0);
+                let candidate = format!("{}.shared{counter}", f.id.symbol());
                 counter += 1;
                 if taken.insert(candidate.clone()) {
                     break candidate;
@@ -9207,11 +11873,11 @@ fn share_in_unit(f: &FnDef, taken: &mut std::collections::HashSet<String>, wide_
             // a word return would allocate boxes and break recursive tail calls.
             let result = share_returns_wide(refs[rep], &classes, wide_results).then_some(Class::Wide);
             let mut body = refs[rep].clone();
-            share_rename(&mut body, &free);
+            let actual_renames = share_rename(&mut body, &free);
             let mut shared_hints = FnHints::default();
             shared_hints.required_isa = f.hints.required_isa;
             shared.push(FnDef {
-                id: GlobalId(name.clone()),
+                id: GlobalId::from_interned(name.clone().into()),
                 params: (0..free.len()).map(|i| format!("shared{i}")).collect(),
                 body,
                 prim: None,
@@ -9220,11 +11886,27 @@ fn share_in_unit(f: &FnDef, taken: &mut std::collections::HashSet<String>, wide_
                 meta: FnMeta { pure: f.meta.pure, ..FnMeta::default() },
                 repr: UnitRepr { params: param_classes, result, ..UnitRepr::default() },
             });
+            if let Some(projection) = projection.as_deref_mut() {
+                let helper = shared.last().expect("the real shared helper was just emitted");
+                let renames = actual_renames.iter().map(|(old, new)| (LocalId(*old), LocalId(*new))).collect();
+                projection.project_unit(&f.id, &helper.id, helper.params.len(), &renames);
+                for args in std::iter::once(&free).chain(others.iter().map(|(_, args)| args)) {
+                    for (slot, local) in args.iter().enumerate() {
+                        projection.meet_capture(&helper.id, LocalId(slot), &f.id, &Core::Var(*local));
+                    }
+                }
+                // A representation-equivalent shared body can receive differently
+                // typed values. No local in that body inherits a single site's
+                // checked domain when its actual invocations disagree.
+                if (0..free.len()).any(|slot| projection.source_parameter(&helper.id, slot).is_err()) {
+                    projection.unavailable(helper);
+                }
+            }
             for (p, args) in std::iter::once((rep, free)).chain(others) {
                 covered[p..p + nodes[p].size].iter_mut().for_each(|c| *c = true);
                 plan.insert(
                     p,
-                    Core::App(Box::new(Core::Global(GlobalId(name.clone()), Vec::new())), args.into_iter().map(Core::Var).collect()),
+                    Core::App(Box::new(Core::Global(GlobalId::from_interned(name.clone().into()), Vec::new())), args.into_iter().map(Core::Var).collect()),
                 );
             }
         }
@@ -9240,27 +11922,30 @@ fn share_in_unit(f: &FnDef, taken: &mut std::collections::HashSet<String>, wide_
 
 /// Whether every returned path is an unboxed wide scalar. Unknown result
 /// shapes keep the existing word convention; only proved-wide paths specialize.
+#[crate::grows_stack]
 fn share_returns_wide(e: &Core, classes: &HashMap<usize, Class>, units: &HashMap<String, usize>) -> bool {
     let wide = |body: &Core| share_returns_wide(body, classes, units);
     match e {
         Core::Wide(_) => true,
         Core::Var(local) => classes.get(&local.0) == Some(&Class::Wide),
         Core::Proj(_, field) => field.class == Class::Wide,
-        Core::Let(_, _, _, body) | Core::Dup(_, _, body) | Core::Drop(_, _, body)
-            | Core::Release { body, .. } => wide(body),
+        Core::Let(_, _, _, body) | Core::Dup(_, _, body) | Core::Drop(_, _, body) => wide(body),
+        Core::Release(rel) => { let body = &rel.body; wide(body) },
         Core::If(_, yes, no) => wide(&yes.body) && wide(&no.body),
         Core::Case { alts, .. } => !alts.is_empty() && alts.iter().all(|alt| wide(&alt.body)),
+        Core::Join { body, rest, .. } => wide(body) && wide(rest),
         Core::App(head, args) => match &**head {
-            Core::Global(unit, _) => units.get(&unit.0) == Some(&args.len()),
+            Core::Global(unit, _) => units.get(unit.as_str()) == Some(&args.len()),
             Core::Prim(op) if op.touches_wide() && op.arity() == args.len() => matches!(op.sig().1, crate::types::Ty::Prim(s) if s.is_wide()),
             _ => false,
         },
-        Core::Global(unit, _) => units.get(&unit.0) == Some(&0),
+        Core::Global(unit, _) => units.get(unit.as_str()) == Some(&0),
         _ => false,
     }
 }
 
 /// Whether `e` contains a direct reference to unit `target`.
+#[crate::grows_stack]
 fn subterm_calls_unit(e: &Core, target: &GlobalId) -> bool {
     if matches!(e, Core::Global(id, _) if id == target) {
         return true;
@@ -9283,6 +11968,7 @@ fn each_operand<'a>(e: &'a Core, visit: &mut impl FnMut(&'a Core)) {
     each_child(e, visit);
 }
 
+#[crate::grows_stack]
 fn share_scan<'a>(e: &'a Core, nodes: &mut Vec<ShareNode>, refs: &mut Vec<&'a Core>, classes: &mut HashMap<usize, Class>) -> usize {
     use std::hash::{Hash, Hasher};
     let pre = nodes.len();
@@ -9291,6 +11977,11 @@ fn share_scan<'a>(e: &'a Core, nodes: &mut Vec<ShareNode>, refs: &mut Vec<&'a Co
     match e {
         Core::Let(x, c, ..) => {
             classes.insert(x.0, *c);
+        }
+        Core::Join { params, .. } => {
+            for (x, c) in params {
+                classes.insert(x.0, *c);
+            }
         }
         Core::Case { alts, .. } => {
             for a in alts {
@@ -9349,6 +12040,8 @@ fn share_head(e: &Core, h: &mut impl std::hash::Hasher) {
         Core::Global(id, cs) | Core::Ctor(id, cs) => (id, cs).hash(h),
         Core::Prim(op) => op.hash(h),
         Core::DictProj(_, i, site, c) => (i, format!("{site:?}"), c).hash(h),
+        Core::ClosureIs { fn_id, env_len, check_env_len, .. } => (fn_id, env_len, check_env_len).hash(h),
+        Core::ClosureEnv { index, class, borrowed, .. } => (index, class, borrowed).hash(h),
         Core::Proj(_, field) => format!("{field:?}").hash(h),
         Core::InstDict(id, args, cs) => (id, args.len(), cs).hash(h),
         Core::App(_, args) => args.len().hash(h),
@@ -9356,7 +12049,8 @@ fn share_head(e: &Core, h: &mut impl std::hash::Hasher) {
         Core::Lam { fn_id, env, classes } => (fn_id, env.len(), classes).hash(h),
         Core::Let(_, c, ..) | Core::Demand(_, c) | Core::BoxInit(_, _, c) | Core::BoxGet(_, c) | Core::BoxClear(_, c)
         | Core::RefSet(_, _, c) | Core::Dup(_, c, _) | Core::Drop(_, c, _) => c.hash(h),
-        Core::Release { moved, rest, token, .. } => {
+        Core::Release(rel) => {
+            let crate::core::CoreRelease { moved, rest, token, ..  } = &**rel;
             moved.iter().map(|(_, c)| c).collect::<Vec<_>>().hash(h);
             rest.iter().map(|(_, c)| c).collect::<Vec<_>>().hash(h);
             token.is_some().hash(h);
@@ -9373,12 +12067,15 @@ fn share_head(e: &Core, h: &mut impl std::hash::Hasher) {
                 }
             }
         }
-        Core::Join { id, params, .. } => {
-            id.hash(h);
-            params.iter().map(|(_, c)| c).collect::<Vec<_>>().hash(h);
+        Core::Join { params, .. } => {
+            for (_, c) in params {
+                c.hash(h);
+            }
+            params.len().hash(h);
         }
-        Core::Jump { id, args } => (id, args.len()).hash(h),
-        Core::Quote { holes, .. } | Core::DeclsQuote { holes, .. } => holes.len().hash(h),
+        Core::Jump { args, .. } => args.len().hash(h),
+        Core::Quote { holes, .. } => holes.len().hash(h),
+        Core::DeclsQuote { holes, .. } => holes.len().hash(h),
         Core::Unit | Core::Var(_) | Core::Fault | Core::EvAllocEntry | Core::Bubble | Core::Zero(_) | Core::LazyAlloc | Core::BoxAlloc | Core::LazyInit(..) | Core::SyntaxLit(..) => {}
     }
 }
@@ -9408,12 +12105,18 @@ impl ShareLocals {
         }
     }
 
+    #[crate::grows_stack]
     fn scan(&mut self, e: &Core) {
         match e {
             Core::Var(l) | Core::LazyInit(l, _) | Core::BoxInit(l, ..) | Core::RefSet(l, ..) | Core::Dup(l, ..) | Core::Drop(l, ..) => {
                 self.mention(*l, false)
             }
             Core::Let(l, ..) => self.mention(*l, true),
+            Core::Join { params, .. } => {
+                for (l, _) in params {
+                    self.mention(*l, true);
+                }
+            }
             Core::Case { alts, .. } => {
                 for a in alts {
                     match &a.pat {
@@ -9437,7 +12140,7 @@ fn share_free(e: &Core) -> Vec<LocalId> {
 /// Rename a shared body into its own unit's space: the free locals become
 /// the parameters `0..free.len()` and every binder follows, in order of
 /// first mention.
-fn share_rename(e: &mut Core, free: &[LocalId]) {
+fn share_rename(e: &mut Core, free: &[LocalId]) -> HashMap<usize, usize> {
     let mut map: HashMap<usize, usize> = free.iter().enumerate().map(|(i, l)| (l.0, i)).collect();
     for (l, bound) in ShareLocals::of(e).order {
         if bound {
@@ -9445,11 +12148,17 @@ fn share_rename(e: &mut Core, free: &[LocalId]) {
             map.insert(l, next);
         }
     }
+    #[crate::grows_stack]
     fn go(e: &mut Core, map: &HashMap<usize, usize>) {
         let m = |l: &mut LocalId| *l = LocalId(map[&l.0]);
         match e {
             Core::Var(l) | Core::LazyInit(l, _) | Core::BoxInit(l, ..) | Core::RefSet(l, ..) | Core::Dup(l, ..) | Core::Drop(l, ..)
             | Core::Let(l, ..) => m(l),
+            Core::Join { params, .. } => {
+                for (l, _) in params.iter_mut() {
+                    m(l);
+                }
+            }
             Core::Case { alts, .. } => {
                 for a in alts.iter_mut() {
                     match &mut a.pat {
@@ -9469,6 +12178,37 @@ fn share_rename(e: &mut Core, free: &[LocalId]) {
         }
     }
     go(e, &map);
+    map
+}
+
+fn has_free_joins(e: &Core) -> bool {
+    #[crate::grows_stack]
+    fn go(e: &Core, bound: &mut std::collections::HashSet<JoinId>) -> bool {
+        match e {
+            Core::Join { id, body, rest, .. } => {
+                if go(body, bound) {
+                    return true;
+                }
+                let inserted = bound.insert(*id);
+                let out = go(rest, bound);
+                if inserted {
+                    bound.remove(id);
+                }
+                out
+            }
+            Core::Jump { id, args } => !bound.contains(id) || args.iter().any(|a| go(a, bound)),
+            _ => {
+                let mut found = false;
+                each_operand(e, &mut |child| {
+                    if !found && go(child, bound) {
+                        found = true;
+                    }
+                });
+                found
+            }
+        }
+    }
+    go(e, &mut std::collections::HashSet::new())
 }
 
 /// Whether `b` is `a` up to a renaming of locals: binders correspond to
@@ -9478,6 +12218,8 @@ fn share_match(a: &Core, b: &Core, classes: &HashMap<usize, Class>) -> Option<Ha
     struct M<'c> {
         bound: HashMap<usize, usize>,
         bound_b: std::collections::HashSet<usize>,
+        bound_joins: HashMap<JoinId, JoinId>,
+        bound_joins_b: std::collections::HashSet<JoinId>,
         free: HashMap<usize, usize>,
         classes: &'c HashMap<usize, Class>,
     }
@@ -9509,9 +12251,20 @@ fn share_match(a: &Core, b: &Core, classes: &HashMap<usize, Class>) -> Option<Ha
             self.bound_b.insert(b.0);
             true
         }
+        fn jump(&self, a: JoinId, b: JoinId) -> bool {
+            if let Some(expected) = self.bound_joins.get(&a) {
+                return *expected == b;
+            }
+            if self.bound_joins_b.contains(&b) {
+                return false;
+            }
+            a == b
+        }
+        #[crate::grows_stack]
         fn all(&mut self, a: &[Core], b: &[Core]) -> bool {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| self.go(x, y))
         }
+        #[crate::grows_stack]
         fn go(&mut self, a: &Core, b: &Core) -> bool {
             match (a, b) {
                 (Core::Int(x), Core::Int(y)) => x == y,
@@ -9527,6 +12280,8 @@ fn share_match(a: &Core, b: &Core, classes: &HashMap<usize, Class>) -> Option<Ha
                 (Core::Global(i1, c1), Core::Global(i2, c2)) | (Core::Ctor(i1, c1), Core::Ctor(i2, c2)) => i1 == i2 && c1 == c2,
                 (Core::Prim(x), Core::Prim(y)) => x == y,
                 (Core::DictProj(d1, i1, s1, c1), Core::DictProj(d2, i2, s2, c2)) => i1 == i2 && s1 == s2 && c1 == c2 && self.go(d1, d2),
+                (Core::ClosureIs { closure: d1, fn_id: f1, env_len: n1, check_env_len: k1 }, Core::ClosureIs { closure: d2, fn_id: f2, env_len: n2, check_env_len: k2 }) => f1 == f2 && n1 == n2 && k1 == k2 && self.go(d1, d2),
+                (Core::ClosureEnv { closure: d1, index: i1, class: c1, borrowed: b1 }, Core::ClosureEnv { closure: d2, index: i2, class: c2, borrowed: b2 }) => i1 == i2 && c1 == c2 && b1 == b2 && self.go(d1, d2),
                 (Core::Proj(d1, f1), Core::Proj(d2, f2)) => f1 == f2 && self.go(d1, d2),
                 (Core::InstDict(i1, a1, c1), Core::InstDict(i2, a2, c2)) => i1 == i2 && c1 == c2 && self.all(a1, a2),
                 (Core::App(h1, a1), Core::App(h2, a2)) => self.go(h1, h2) && self.all(a1, a2),
@@ -9563,16 +12318,47 @@ fn share_match(a: &Core, b: &Core, classes: &HashMap<usize, Class>) -> Option<Ha
                 (Core::Dup(x, c1, b1), Core::Dup(y, c2, b2)) | (Core::Drop(x, c1, b1), Core::Drop(y, c2, b2)) => {
                     c1 == c2 && self.local(*x, *y) && self.go(b1, b2)
                 }
+                (
+                    Core::Join { id: j1, params: p1, body: b1, rest: r1 },
+                    Core::Join { id: j2, params: p2, body: b2, rest: r2 },
+                ) => {
+                    if p1.len() != p2.len()
+                        || !p1.iter().zip(p2).all(|((l1, c1), (l2, c2))| c1 == c2 && self.bind(*l1, *l2))
+                        || !self.go(b1, b2)
+                    {
+                        return false;
+                    }
+                    if self.bound_joins.contains_key(j1) || self.bound_joins_b.contains(j2) {
+                        return false;
+                    }
+                    self.bound_joins.insert(*j1, *j2);
+                    self.bound_joins_b.insert(*j2);
+                    let ok = self.go(r1, r2);
+                    self.bound_joins.remove(j1);
+                    self.bound_joins_b.remove(j2);
+                    ok
+                }
+                (Core::Jump { id: j1, args: a1 }, Core::Jump { id: j2, args: a2 }) => {
+                    self.jump(*j1, *j2) && self.all(a1, a2)
+                }
                 _ => false,
             }
         }
     }
-    let mut m = M { bound: HashMap::new(), bound_b: std::collections::HashSet::new(), free: HashMap::new(), classes };
+    let mut m = M {
+        bound: HashMap::new(),
+        bound_b: std::collections::HashSet::new(),
+        bound_joins: HashMap::new(),
+        bound_joins_b: std::collections::HashSet::new(),
+        free: HashMap::new(),
+        classes,
+    };
     m.go(a, b).then_some(m.free)
 }
 
 /// Replace the planned subterms by their shared calls, walking in the
 /// preorder [`share_scan`] numbered.
+#[crate::grows_stack]
 fn share_rewrite(e: &mut Core, pre: &mut usize, nodes: &[ShareNode], plan: &mut HashMap<usize, Core>) {
     let here = *pre;
     if let Some(call) = plan.remove(&here) {
@@ -9594,11 +12380,12 @@ mod word_folding_tests {
     use super::*;
 
     /// Fold raw scalar operands with explicit test-only Option identities.
+    #[crate::grows_stack]
     fn folded(op: PrimOp, values: &[i64]) -> Core {
         let args = values.iter().copied().map(Core::Int).collect::<Vec<_>>();
         fold_prim(op, &args, &FoldCtors {
-            none: Some(GlobalId("Fold.None".into())),
-            some: Some(GlobalId("Fold.Some".into())),
+            none: Some(GlobalId::new("Fold.None")),
+            some: Some(GlobalId::new("Fold.Some")),
         }).expect("constant scalar operation")
     }
 
@@ -9614,8 +12401,8 @@ mod word_folding_tests {
     fn checked(op: PrimOp, values: &[i64]) -> Option<i64> {
         match folded(op, values) {
             Core::App(head, args) => match (head.as_ref(), args.as_slice()) {
-                (Core::Ctor(id, _), []) if id.0 == "Fold.None" => None,
-                (Core::Ctor(id, _), [Core::Int(value)]) if id.0 == "Fold.Some" => Some(*value),
+                (Core::Ctor(id, _), []) if id.symbol() == "Fold.None" => None,
+                (Core::Ctor(id, _), [Core::Int(value)]) if id.symbol() == "Fold.Some" => Some(*value),
                 other => panic!("invalid checked result: {other:?}"),
             },
             other => panic!("expected checked result: {other:?}"),
@@ -9786,7 +12573,7 @@ mod word_folding_tests {
     #[test]
     fn pointer_width_folding_follows_the_compilation_target() {
         let source = Program::from_functions(vec![FnDef {
-            id: GlobalId("Fold.pointer".into()), params: vec![],
+            id: GlobalId::new("Fold.pointer"), params: vec![],
             body: Core::App(Box::new(Core::Prim(PrimOp::Shift {
                 ty: Scalar::Usize, op: ShiftOp::Shr, checked: false,
             })), vec![Core::Int(-1), Core::Int(1)]),
@@ -9808,16 +12595,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qualified_global_preserves_the_full_owner_and_member() {
+        let id = GlobalId::from_parts("unicode/λ.sub", "read-value");
+        assert_eq!(id.parts(), Some(("unicode/λ.sub", "read-value")));
+        assert_ne!(id, GlobalId::from_parts("other", "read-value"));
+        for bare in ["main", ".member", "module."] {
+            assert_eq!(GlobalId::new(bare).qualified(), None);
+        }
+    }
+
+    #[test]
     fn symbol_ownership_matches_at_module_boundaries() {
-        let modules = HashSet::from(["Data", "Other.Nested", "Unicode.λ"]);
-        for name in ["Data.f", "Data.Sub.f", "Other.Nested.f", "Unicode.λ.f"] {
+        let modules = HashSet::from(["data", "other/nested", "unicode/λ"]);
+        for name in ["data.f", "data.sub.f", "other/nested.f", "unicode/λ.f"] {
             assert!(symbol_has_module_prefix(name, &modules));
         }
-        for name in ["Database.f", "Other.Nestedness.f", "Unicode.λλ.f", "Other"] {
+        for name in ["database.f", "other/nestedness.f", "unicode/λλ.f", "other"] {
             assert!(!symbol_in_modules(name, &modules));
         }
-        assert!(symbol_in_modules("Other.Nested", &modules));
-        assert!(!symbol_has_module_prefix("Other.Nested", &modules));
+        assert!(symbol_in_modules("other/nested", &modules));
+        assert!(!symbol_has_module_prefix("other/nested", &modules));
     }
 
     #[test]
@@ -9831,13 +12628,13 @@ mod tests {
                 Core::Int(value)
             } else {
                 Core::App(
-                    Box::new(Core::Global(GlobalId(format!("Growth.f{}", i - 1)), vec![])),
+                    Box::new(Core::Global(GlobalId::from_interned(format!("Growth.f{}", i - 1).into()), vec![])),
                     vec![Core::Var(LocalId(0))],
                 )
             };
             fns.push(FnDef {
-                id: GlobalId(format!("Growth.f{i}")),
-                params: vec!["condition".into()],
+                id: GlobalId::new(format!("Growth.f{i}")),
+                params: vec!["condition".into()].into(),
                 body: Core::If(
                     Box::new(Core::Var(LocalId(0))),
                     CBranch::weighted(None, branch(7)),
@@ -9847,7 +12644,7 @@ mod tests {
                 ctor: None,
                 hints: FnHints::default(),
                 meta: FnMeta { pure: true, ..FnMeta::default() },
-                repr: UnitRepr { params: vec![Class::Raw], ..UnitRepr::default() },
+                repr: UnitRepr { params: vec![Class::Raw].into(), ..UnitRepr::default() },
             });
         }
         let mut program = Program {
@@ -9859,13 +12656,32 @@ mod tests {
             frame: Default::default(),
             stack: Default::default(),
             borrowed: Default::default(),
+            imported_non_escape: Default::default(),
+            imported_lss: Default::default(),
+            imported_units: Default::default(),
+            imported_dictionaries: Default::default(),
+            imported_families: Default::default(),
+            imported_prims: Vec::new(),
+            external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),
+            odr_units: Vec::new(),
             unique_releases: Default::default(),
+            type_returns_unique: Default::default(),
+            deep_unique_spawn_closures: Default::default(),
             poly_niche: Default::default(),
             poly_niche_ctors: Default::default(),
+            repr_assumptions: Vec::new(),
+            repr_sites: Vec::new(),
             inline: Default::default(),
             value_layouts: Vec::new(),
+            global_allocator: GlobalAllocatorPlan::Default,
+            statics: Vec::new(),
+            wide_edges_inserted: false,
+            open_world_ctors: Default::default(),
+            open_world_sealed_defs: Vec::new(),
+            open_world_seal_module: None,
+            fn_effects: Default::default(),
         };
         for reverse in [false, true] {
             if reverse { program.fns.reverse(); }
@@ -9876,7 +12692,7 @@ mod tests {
                 for (original, result) in program.fns.iter().zip(&residual.fns) {
                     assert!(size_of(&result.body) <= size_of(&original.body) * measure as usize,
                         "{} grew from {} to {} nodes with measure {measure}",
-                        original.id.0, size_of(&original.body), size_of(&result.body));
+                        original.id.symbol(), size_of(&original.body), size_of(&result.body));
                 }
                 if measure == 1 {
                     assert!(report.sites.iter().any(|site|
@@ -9898,19 +12714,19 @@ mod tests {
             Class::Obj,
             Box::new(Core::Var(LocalId(0))),
             Box::new(Core::App(
-                Box::new(Core::Global(GlobalId("T.g".into()), vec![])),
+                Box::new(Core::Global(GlobalId::new("T.g"), vec![])),
                 vec![Core::Var(LocalId(binder)); SHARE_MIN_NODES],
             )),
         );
         let unit = FnDef {
-            id: GlobalId("T.f".into()),
-            params: vec!["x".into()],
+            id: GlobalId::new("T.f"),
+            params: vec!["x".into()].into(),
             body: Core::If(Box::new(Core::Bool(true)), CBranch::new(copy(1)), CBranch::new(copy(2))),
             prim: None,
             ctor: None,
             hints: FnHints::default(),
             meta: FnMeta::default(),
-            repr: UnitRepr { params: vec![Class::Obj], ..UnitRepr::default() },
+            repr: UnitRepr { params: vec![Class::Obj].into(), ..UnitRepr::default() },
         };
         let mut program = Program {
             checked_builtin_constructors: None,
@@ -9921,26 +12737,153 @@ mod tests {
             frame: Default::default(),
             stack: Default::default(),
             borrowed: Default::default(),
+            imported_non_escape: Default::default(),
+            imported_lss: Default::default(),
+            imported_units: Default::default(),
+            imported_dictionaries: Default::default(),
+            imported_families: Default::default(),
+            imported_prims: Vec::new(),
+            external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),
+            odr_units: Vec::new(),
             unique_releases: Default::default(),
+            type_returns_unique: Default::default(),
+            deep_unique_spawn_closures: Default::default(),
             poly_niche: Default::default(),
             poly_niche_ctors: Default::default(),
+            repr_assumptions: Vec::new(),
+            repr_sites: Vec::new(),
             inline: Default::default(),
             value_layouts: Vec::new(),
+            global_allocator: GlobalAllocatorPlan::Default,
+            statics: Vec::new(),
+            wide_edges_inserted: false,
+            open_world_ctors: Default::default(),
+            open_world_sealed_defs: Vec::new(),
+            open_world_seal_module: None,
+            fn_effects: Default::default(),
         };
         share_repeated_subterms(&mut program);
         assert_eq!(program.fns.len(), 2);
         let shared = &program.fns[1];
-        assert_eq!(shared.id.0, "T.f.shared0");
+        assert_eq!(shared.id.symbol(), "T.f.shared0");
         assert_eq!(shared.repr.params, vec![Class::Obj]);
         assert!(matches!(&shared.body, Core::Let(LocalId(1), Class::Obj, value, _) if matches!(**value, Core::Var(LocalId(0)))));
         let Core::If(_, then, otherwise) = &program.fns[0].body else { panic!("the decision stays") };
         for branch in [&then.body, &otherwise.body] {
             assert!(matches!(&**branch, Core::App(head, args)
-                if matches!(&**head, Core::Global(id, _) if id.0 == "T.f.shared0")
+                if matches!(&**head, Core::Global(id, _) if id.symbol() == "T.f.shared0")
                     && matches!(args.as_slice(), [Core::Var(LocalId(0))])));
         }
+    }
+
+    #[test]
+    fn repeated_subterms_with_inner_joins_deduplicate() {
+        let copy = |join_id: usize, param_id: usize| Core::Join {
+            id: JoinId(join_id),
+            params: vec![(LocalId(param_id), Class::Obj)].into(),
+            body: Box::new(Core::App(
+                Box::new(Core::Global(GlobalId::new("T.g"), vec![])),
+                vec![Core::Var(LocalId(param_id)); SHARE_MIN_NODES],
+            )),
+            rest: Box::new(Core::Jump {
+                id: JoinId(join_id),
+                args: vec![Core::Var(LocalId(0))],
+            }),
+        };
+        let unit = FnDef {
+            id: GlobalId::new("T.fj"),
+            params: vec!["x".into()].into(),
+            body: Core::If(
+                Box::new(Core::Bool(true)),
+                CBranch::new(copy(10, 1)),
+                CBranch::new(copy(20, 2)),
+            ),
+            prim: None,
+            ctor: None,
+            hints: FnHints::default(),
+            meta: FnMeta::default(),
+            repr: UnitRepr { params: vec![Class::Obj].into(), ..UnitRepr::default() },
+        };
+        let mut program = Program::from_functions(vec![unit]);
+        share_repeated_subterms(&mut program);
+        assert_eq!(program.fns.len(), 2, "repeated arms with inner Join/Jump should share one helper");
+        assert_eq!(program.fns[1].id.symbol(), "T.fj.shared0");
+        assert_eq!(program.fns[1].repr.params, vec![Class::Obj]);
+        let Core::If(_, then, otherwise) = &program.fns[0].body else { panic!("if stays") };
+        for branch in [&then.body, &otherwise.body] {
+            assert!(matches!(&**branch, Core::App(head, args)
+                if matches!(&**head, Core::Global(id, _) if id.symbol() == "T.fj.shared0")
+                    && matches!(args.as_slice(), [Core::Var(LocalId(0))])));
+        }
+    }
+
+    #[test]
+    fn repeated_subterms_refuse_mismatched_free_outer_joins() {
+        let free_arm = |outer_join: usize| Core::Jump {
+            id: JoinId(outer_join),
+            args: vec![Core::Var(LocalId(0)); SHARE_MIN_NODES],
+        };
+        // Directly verify share_match rejects mismatched free outer joins.
+        let classes = HashMap::from([(0usize, Class::Obj)]);
+        assert!(share_match(&free_arm(100), &free_arm(200), &classes).is_none());
+        assert!(share_match(&free_arm(100), &free_arm(100), &classes).is_some());
+
+        // Even when a subterm jumps to an outer join, share_repeated_subterms must
+        // never outline a subterm containing an unbound Jump into a separate unit.
+        let unit = FnDef {
+            id: GlobalId::new("T.f_outer"),
+            params: vec!["x".into()].into(),
+            body: Core::Join {
+                id: JoinId(100),
+                params: vec![(LocalId(1), Class::Obj)].into(),
+                body: Box::new(Core::Var(LocalId(1))),
+                rest: Box::new(Core::Join {
+                    id: JoinId(200),
+                    params: vec![(LocalId(2), Class::Obj)].into(),
+                    body: Box::new(Core::Var(LocalId(2))),
+                    rest: Box::new(Core::If(
+                        Box::new(Core::Bool(true)),
+                        CBranch::new(free_arm(100)),
+                        CBranch::new(free_arm(200)),
+                    )),
+                }),
+            },
+            prim: None,
+            ctor: None,
+            hints: FnHints::default(),
+            meta: FnMeta::default(),
+            repr: UnitRepr { params: vec![Class::Obj].into(), ..UnitRepr::default() },
+        };
+        let mut program = Program::from_functions(vec![unit]);
+        share_repeated_subterms(&mut program);
+        assert_eq!(program.fns.len(), 1, "mismatched free outer joins must not be shared");
+
+        // Even with identical free outer JoinIds, a subterm with an unbound Jump
+        // must not be outlined into a standalone helper unit.
+        let same_outer = FnDef {
+            id: GlobalId::new("T.f_same_outer"),
+            params: vec!["x".into()].into(),
+            body: Core::Join {
+                id: JoinId(100),
+                params: vec![(LocalId(1), Class::Obj)].into(),
+                body: Box::new(Core::Var(LocalId(1))),
+                rest: Box::new(Core::If(
+                    Box::new(Core::Bool(true)),
+                    CBranch::new(free_arm(100)),
+                    CBranch::new(free_arm(100)),
+                )),
+            },
+            prim: None,
+            ctor: None,
+            hints: FnHints::default(),
+            meta: FnMeta::default(),
+            repr: UnitRepr { params: vec![Class::Obj].into(), ..UnitRepr::default() },
+        };
+        let mut program_same = Program::from_functions(vec![same_outer]);
+        share_repeated_subterms(&mut program_same);
+        assert_eq!(program_same.fns.len(), 1, "unbound free outer jumps must never be outlined");
     }
 
     /// Every operation's symbol parses back to the same operation.
@@ -9962,6 +12905,7 @@ mod tests {
             PrimOp::Bytes(BytesOp::Set),
             PrimOp::Bytes(BytesOp::Copy),
             PrimOp::Bytes(BytesOp::Compare),
+            PrimOp::Bytes(BytesOp::Eq),
             PrimOp::NotBool,
             PrimOp::Delay,
             PrimOp::Bound { ty: Scalar::U8, max: false },
@@ -9988,14 +12932,47 @@ mod tests {
             PrimOp::Conv { from: Scalar::F64, to: Scalar::I32, mode: ConvMode::Saturating },
             PrimOp::Conv { from: Scalar::I32, to: Scalar::U8, mode: ConvMode::Wrapping },
             PrimOp::Conv { from: Scalar::F32, to: Scalar::F64, mode: ConvMode::Total },
+            PrimOp::Platform(PlatformOp::EnvGet),
+            PrimOp::Platform(PlatformOp::EnvSet),
+            PrimOp::Platform(PlatformOp::EnvUnset),
+            PrimOp::Platform(PlatformOp::EnvList),
+            PrimOp::Platform(PlatformOp::FsOpen),
+            PrimOp::Platform(PlatformOp::FsFileRead),
+            PrimOp::Platform(PlatformOp::FsFileWrite),
+            PrimOp::Platform(PlatformOp::FsFileSeek),
+            PrimOp::Platform(PlatformOp::FsFileReadAt),
+            PrimOp::Platform(PlatformOp::FsFileFlush),
+            PrimOp::Platform(PlatformOp::FsFileTruncate),
+            PrimOp::Platform(PlatformOp::FsFileClose),
+            PrimOp::Platform(PlatformOp::FsStatExt),
+            PrimOp::Platform(PlatformOp::FsSymlink),
+            PrimOp::Platform(PlatformOp::FsReadlink),
+            PrimOp::Platform(PlatformOp::FsChmod),
+            PrimOp::Platform(PlatformOp::FsGetwd),
+            PrimOp::Platform(PlatformOp::FsChdir),
+            PrimOp::Platform(PlatformOp::FsCanonicalize),
             PrimOp::Net(NetOp::TcpConnect),
+            PrimOp::Net(NetOp::TcpConnectUntil),
+            PrimOp::Net(NetOp::TcpConnectTimeout),
+            PrimOp::Net(NetOp::SetReadTimeout),
+            PrimOp::Net(NetOp::SetWriteTimeout),
             PrimOp::Net(NetOp::TcpListen),
             PrimOp::Net(NetOp::TcpAccept),
             PrimOp::Net(NetOp::ListenerAddr),
             PrimOp::Net(NetOp::ListenerClose),
             PrimOp::Net(NetOp::UdpSend),
+            PrimOp::Net(NetOp::UdpBind),
+            PrimOp::Net(NetOp::UdpRecvFrom),
+            PrimOp::Net(NetOp::UdpSendTo),
+            PrimOp::Net(NetOp::UdpAddr),
+            PrimOp::Net(NetOp::UdpClose),
+            PrimOp::Net(NetOp::UnixConnect),
+            PrimOp::Net(NetOp::UnixListen),
+            PrimOp::Net(NetOp::UnixDgramSend),
             PrimOp::Net(NetOp::Read),
+            PrimOp::Net(NetOp::ReadUntil),
             PrimOp::Net(NetOp::Write),
+            PrimOp::Net(NetOp::WriteUntil),
             PrimOp::Net(NetOp::Close),
             PrimOp::Net(NetOp::Resolve),
             PrimOp::Proc(ProcOp::Spawn),
@@ -10004,6 +12981,8 @@ mod tests {
             PrimOp::Proc(ProcOp::Read),
             PrimOp::Proc(ProcOp::Wait),
             PrimOp::Proc(ProcOp::Close),
+            PrimOp::Proc(ProcOp::Pid),
+            PrimOp::Proc(ProcOp::Kill),
             PrimOp::Pty(PtyOp::Open),
             PrimOp::Pty(PtyOp::Spawn),
             PrimOp::Pty(PtyOp::Read),
@@ -10126,5 +13105,288 @@ mod tests {
             (vec![Ty::Bytes, Ty::Nat, Ty::Nat], Ty::Unit)
         );
         assert_eq!(PrimOp::Bytes(BytesOp::Set).arity(), 3);
+    }
+}
+
+#[cfg(test)]
+mod join_instantiation_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[crate::grows_stack]
+    fn targets(body: &Core, scope: &mut Vec<(JoinId, usize)>, seen: &mut HashSet<JoinId>) {
+        match body {
+            Core::Join { id, params, body, rest } => {
+                assert!(seen.insert(*id), "an actual insertion reused target {id:?}");
+                targets(body, scope, seen);
+                scope.push((*id, params.len()));
+                targets(rest, scope, seen);
+                scope.pop();
+            }
+            Core::Jump { id, args } => {
+                let (_, arity) = scope.iter().rev().find(|(target, _)| target == id)
+                    .unwrap_or_else(|| panic!("an inserted jump escaped its target {id:?}"));
+                assert_eq!(*arity, args.len());
+                for arg in args { targets(arg, scope, seen); }
+            }
+            _ => for child in child_slots_imm(body) { targets(child, scope, seen); },
+        }
+    }
+
+    #[test]
+    fn unfolded_template_and_substituted_values_own_distinct_targets() {
+        let external = JoinId(77);
+        let shared = JoinId(3);
+        let parameter = LocalId(5);
+        let value = LocalId(0);
+        let condition = LocalId(1);
+        let template = Core::Join {
+            id: shared, params: vec![(parameter, Class::Raw)].into(),
+            body: Box::new(Core::Var(parameter)),
+            rest: Box::new(Core::If(
+                Box::new(Core::Var(condition)),
+                CBranch(Box::new(crate::core::CBranchInner { weight: None, body: Box::new(Core::Jump { id: shared, args: vec![Core::Var(value)] }) })),
+                CBranch(Box::new(crate::core::CBranchInner { weight: None, body: Box::new(Core::Jump { id: external, args: vec![Core::Var(value)] }) })),
+            )),
+        };
+        let bound = Core::Join {
+            id: shared, params: Vec::new().into(), body: Box::new(Core::Int(7)),
+            rest: Box::new(Core::Jump { id: shared, args: Vec::new() }),
+        };
+        let caller = Core::Jump { id: external, args: vec![Core::Var(LocalId(9))] };
+        let mut next = fresh_identity_bound(&caller);
+        assert_eq!(next, 78, "the fresh supply includes jump uses, not only local binders");
+        let mut seen = HashSet::new();
+        for _ in 0..2 {
+            let copy = instantiate(&template, &HashSet::from([value, condition]),
+                &HashMap::from([(value, bound.clone()), (condition, Core::Bool(true))]), &mut next, &[]);
+            targets(&copy, &mut vec![(external, 1)], &mut seen);
+            let Core::Join { id, params, body, .. } = &copy else { panic!("template target lost"); };
+            assert!(id.0 >= 78);
+            assert_eq!(params[0].1, Class::Raw);
+            assert!(matches!(body.as_ref(), Core::Var(local) if *local == params[0].0));
+        }
+        assert_eq!(seen.len(), 6, "each template and both bound-value insertions need separate targets");
+        let source = crate::cinch_corpus::source("src_core", "unfolded_template_and_substituted_values_own_distinct_targets");
+        assert_eq!(crate::driver::run_source(source).expect("native driving keeps nested boolean target identities"), 0);
+    }
+
+    #[test]
+    fn actual_unfolding_preserves_guard_order_and_strict_argument_values() {
+        let source = crate::cinch_corpus::source("src_core", "actual_unfolding_preserves_guard_order_and_strict_argument_values");
+        let checked = crate::driver::check_sources(source, "<unfolded-matrix-consumer>")
+            .expect("the actual source consumer checks");
+        for function in &checked.fns {
+            targets(&function.body, &mut Vec::new(), &mut HashSet::new());
+        }
+        let (residual, _) = optimize(&checked, &TargetProfile::native())
+            .expect("the actual supercompiler produces a checked residual");
+        for function in &residual.fns {
+            targets(&function.body, &mut Vec::new(), &mut HashSet::new());
+        }
+        assert_eq!(crate::driver::run_program(&checked, &TargetProfile::native())
+            .expect("actual native optimization and LLVM execute guarded nested calls"), 0);
+    }
+}
+
+
+#[cfg(test)]
+mod production_source_copy_tests {
+    use super::*;
+
+    #[test]
+    fn actual_instantiate_and_renumber_compose_source_binder_edges() {
+        let original = FnDef {
+            id: GlobalId::new("Input.alpha"), params: vec!["flag".into()].into(),
+            body: Core::Let(LocalId(27), Class::Raw, Box::new(Core::Var(LocalId(0))), Box::new(Core::Var(LocalId(27)))),
+            prim: None, ctor: None, hints: FnHints::default(), meta: FnMeta::default(),
+            repr: UnitRepr { params: vec![Class::Raw].into(), ..Default::default() },
+        };
+        let mut projection = crate::production_provenance::ProductionSourceProjection::from_input(&Program::from_functions(vec![original.clone()]));
+        let target = GlobalId::new("actual-copy");
+        projection.generated(&target, 0);
+        let mut trace = HashMap::new();
+        let mut next = 100;
+        let copied = instantiate_projected(&original.body, &HashSet::from([LocalId(0)]),
+            &HashMap::from([(LocalId(0), Core::Bool(true))]), &mut next, &[], Some(&mut trace));
+        projection.copy_locals(&original.id, &target, &trace);
+        assert_eq!(projection.source_local(&target, LocalId(100)).unwrap(), (&original.id, LocalId(27)));
+        assert!(projection.source_local(&target, LocalId(27)).is_err(), "old numeric identity is not inherited");
+        let mut renumbered = HashMap::new();
+        let body = renumber_core_projected(&copied, 0, Some(&mut renumbered));
+        projection.rename_unit(&target, &renumbered, 0);
+        assert!(matches!(body, Core::Let(LocalId(0), _, _, _)));
+        assert_eq!(projection.source_local(&target, LocalId(0)).unwrap(), (&original.id, LocalId(27)));
+        assert!(projection.source_local(&target, LocalId(100)).is_err());
+        assert!(projection.source_parameter(&target, 0).is_err());
+    }
+}
+
+#[cfg(test)]
+mod require_cond_tests {
+    use super::*;
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    fn dummy_driver<'a>(
+        caller: &'a FnDef,
+        cx: &'a OptCx,
+        index: &'a HashMap<String, usize>,
+        def_sizes: &'a HashMap<String, usize>,
+        rule_interner: &'a mut crate::meta_eval::TwoTierInterner,
+        rule_tree: &'a crate::discr_tree::DiscrTree,
+    ) -> Driver<'a> {
+        static EMPTY_UNITS: std::collections::BTreeMap<String, ImportedUnitAbi> =
+            std::collections::BTreeMap::new();
+        static EMPTY_DICTS: std::collections::BTreeMap<String, ImportedDictionaryAbi> =
+            std::collections::BTreeMap::new();
+        Driver {
+            projection: None,
+            cx,
+            defs: DefTable { fns: &[], index },
+            def_sizes,
+            instances: &[],
+            imported_units: &EMPTY_UNITS,
+            imported_dictionaries: &EMPTY_DICTS,
+            rules: &[],
+            rule_tree,
+            rule_interner,
+            active_guards: Vec::new(),
+            let_aliases: HashMap::new(),
+            caller,
+            stack: Vec::new(),
+            sites: Vec::new(),
+            fused: Vec::new(),
+            new_fns: Vec::new(),
+            fuse_counter: 0,
+            fresh: 100,
+            changed: false,
+            fuel_left: 64,
+            fuel_reported: false,
+            residual_limit: 4096,
+        }
+    }
+
+    #[test]
+    fn sound_require_cond_variants_check_accurately() {
+        let mut fn_effects = HashMap::new();
+        fn_effects.insert(
+            "Mod.read_io".to_string(),
+            BTreeSet::from(["IO".to_string()]),
+        );
+        fn_effects.insert(
+            "Mod.pure_fn".to_string(),
+            BTreeSet::new(),
+        );
+        let cx = OptCx {
+            pure: HashMap::new(),
+            ctors: FoldCtors { none: None, some: None },
+            usize_bits: 64,
+            opaque: HashSet::new(),
+            fn_effects,
+        };
+        let caller = FnDef {
+            id: GlobalId::new("Mod.caller"),
+            params: vec!["x".into()].into(),
+            body: Core::Unit,
+            prim: None,
+            ctor: None,
+            hints: FnHints::default(),
+            meta: FnMeta {
+                param_refinements: vec![(0, "NonZero x".to_string())],
+                ..Default::default()
+            },
+            repr: UnitRepr { params: vec![Class::Raw].into(), ..Default::default() },
+        };
+        let defs = HashMap::new();
+        let sizes = HashMap::new();
+        let mut interner = crate::meta_eval::TwoTierInterner::new();
+        let tree = crate::discr_tree::DiscrTreeBuilder::new().freeze();
+        let mut drv = dummy_driver(&caller, &cx, &defs, &sizes, &mut interner, &tree);
+
+        let binds = HashMap::from([(LocalId(0), Core::Var(LocalId(0)))]);
+
+        // EffectDisjoint: two holes commute only when their effects are disjoint.
+        let pure_call = || {
+            Core::App(Box::new(Core::Global(GlobalId::new("Mod.pure_fn"), Vec::new())), vec![Core::Int(1)])
+        };
+        let io_call = || {
+            Core::App(Box::new(Core::Global(GlobalId::new("Mod.read_io"), Vec::new())), vec![Core::Int(1)])
+        };
+        let pure_binds = HashMap::from([(LocalId(0), pure_call()), (LocalId(1), io_call())]);
+        let io_binds = HashMap::from([(LocalId(0), io_call()), (LocalId(1), io_call())]);
+        let eff_cond = RequireCond::EffectDisjoint { holes: vec![LocalId(0), LocalId(1)] };
+        assert!(drv.check_cond(&eff_cond, &pure_binds).is_ok());
+        assert!(drv.check_cond(&eff_cond, &io_binds).is_err());
+
+        // GuardDominated with arg_holes + let alias resolution
+        drv.let_aliases.insert(LocalId(5), Core::Var(LocalId(0)));
+        drv.active_guards.push(ActiveGuard {
+            cond_fn: "Mod.is_ok".into(),
+            args: vec![Core::Var(LocalId(5))],
+            sense: true,
+        });
+        let gcond = RequireCond::GuardDominated {
+            cond_fn: "Mod.is_ok".into(),
+            arg_holes: vec![Some(LocalId(0))],
+            sense: true,
+        };
+        assert!(drv.check_cond(&gcond, &binds).is_ok());
+        let mismatch_binds = HashMap::from([(LocalId(0), Core::Var(LocalId(1)))]);
+        assert!(drv.check_cond(&gcond, &mismatch_binds).is_err());
+
+        // A guard on a same-named function from another module does not dominate.
+        let other_module = RequireCond::GuardDominated {
+            cond_fn: "Other.is_ok".into(),
+            arg_holes: vec![Some(LocalId(0))],
+            sense: true,
+        };
+        assert!(drv.check_cond(&other_module, &binds).is_err());
+        // A guard argument the rule does not bind cannot be compared, so it refuses.
+        let unbound_arg = RequireCond::GuardDominated {
+            cond_fn: "Mod.is_ok".into(),
+            arg_holes: vec![None],
+            sense: true,
+        };
+        assert!(drv.check_cond(&unbound_arg, &binds).is_err());
+
+        // RefinementCmp decides only integer literals.
+        let positive = RequireCond::RefinementCmp {
+            op: CmpOp::Gt,
+            lhs: CondOperand::Hole(LocalId(0)),
+            rhs: CondOperand::Int(0),
+        };
+        let lit = |k| HashMap::from([(LocalId(0), Core::Int(k))]);
+        assert!(drv.check_cond(&positive, &lit(3)).is_ok());
+        assert!(drv.check_cond(&positive, &lit(0)).is_err());
+        assert!(drv.check_cond(&positive, &lit(-7)).is_err());
+        // A variable operand is not decided, even under the parameter's refinement.
+        assert!(drv.check_cond(&positive, &binds).is_err());
+
+        assert!(drv.check_cond(&RequireCond::All(vec![eff_cond, gcond]), &pure_binds).is_err());
+        assert!(drv.check_cond(&RequireCond::GuardDominated { cond_fn: "Mod.is_ok".into(), arg_holes: vec![Some(LocalId(0))], sense: true }, &binds).is_ok());
+    }
+
+    #[test]
+    fn template_prim_symbols_roundtrip() {
+        let ops = [
+            PrimOp::Ev { op: EvOp::IsYielding, class: Class::Raw },
+            PrimOp::Ev { op: EvOp::Abort, class: Class::Param(0) },
+            PrimOp::Ev { op: EvOp::Capture, class: Class::Obj },
+            PrimOp::Ev { op: EvOp::TakeYieldArg, class: Class::Val { size: 16, align: 8 } },
+            PrimOp::Conc(ConcOp::WithScope),
+            PrimOp::Conc(ConcOp::JoinN(3)),
+            PrimOp::Conc(ConcOp::RunBlockingWithCancel),
+            PrimOp::Par { op: ParOp::Workers, classes: [Class::Raw, Class::Raw] },
+            PrimOp::Par { op: ParOp::Both, classes: [Class::Param(0), Class::Obj] },
+            PrimOp::Par { op: ParOp::MapArray, classes: [Class::TObj, Class::Raw] },
+            PrimOp::ApplyErased,
+            PrimOp::Eval,
+            PrimOp::WordCmp { op: CmpOp::Lt, unsigned: true },
+            PrimOp::WordOp { op: WordOp::TagOr },
+            PrimOp::Value(ValOp::RefAsPtr),
+        ];
+        for op in ops {
+            assert_eq!(PrimOp::from_symbol(&op.symbol()), Some(op), "roundtrip failed for {:?}", op);
+        }
     }
 }

@@ -100,7 +100,7 @@ Floating-point status flags and the dynamic rounding mode are not observable in 
 
 `Bool` has exactly the values `False` and `True`. The total functions `not : Bool -> Bool` and `and, or, xor : Bool -> Bool -> Bool` are the strict boolean algebra.
 
-The surface operators `&&` and `||` MUST short-circuit, as required by the core specification. They therefore elaborate to `if` expressions, not to method application; their right operand is not evaluated when the result is already determined. A class-method operator is always strict, so a hypothetical `(&&)` method is a different, strict operation and MUST NOT be given the short-circuit meaning. (The compiler implements this: the parser elaborates infix `&&`/`||` to `if` at parse time, while parenthesized `(&&)`/`(||)` still name the strict prelude methods.)
+The operators `&&` and `||` MUST short-circuit, as required by the core specification: their right operand is not evaluated when the left one already determines the result. Infix `&&` and `||` elaborate to `if` expressions, never to a function call. The parenthesized `(&&)` and `(||)` are functions of type `Bool -> [] Bool -> Bool`; their second argument is suspended, so they short-circuit too.
 
 `Char` values are Unicode scalar values: the code points `0x0` to `0xD7FF` and `0xE000` to `0x10FFFF`. `Char.toU32 : Char -> U32` is total; `U32.checkedToChar` (section 7) rejects surrogates. `Char` has `Eq` and `Ord` in code point order. Character literals and their escapes are defined by [Surface syntax and grammar](surface-syntax-and-grammar.md).
 
@@ -131,7 +131,7 @@ Integer literals are elaborated against their expected type. A literal outside t
 
 # 9 Interned symbols
 
-`Sym` is a core runtime type: one word, a handle to a process-wide
+`Symbol` is a core runtime type: one word, a handle to a process-wide
 interned name cell. It is not a machine scalar (section 2's set
 unchanged): no arithmetic exists on it, and its layout is a word-sized
 handle like `Bytes`/`String` values.
@@ -141,14 +141,14 @@ handle like `Bytes`/`String` values.
   coherence requires `Ord` to agree with name equality. `Ord` is
   lexicographic by name (deterministic across runs and builds; never
   insertion order). The prelude provides
-  `intern : String -> Sym` and `sym-name : Sym -> String`.
+  `intern : String -> Symbol` and `sym-name : Symbol -> String`.
 - **Literals are constants first**: `'foo` interns at compile time and
   is emitted as a constant (the P14 constant-emission path); `intern`
   of an equal name at runtime resolves to the same cell (the runtime
   table is keyed by name). Symbol literal patterns test identity.
 - **Classes**: `Eq`, `Ord`, `Show` (prints `'foo`). No numeric or
   character classes.
-- **Boundaries**: `Sym` has no C counterpart; FFI code takes
+- **Boundaries**: `Symbol` has no C counterpart; FFI code takes
   `sym-name` (or `Bytes`) at the boundary. Within Wasm components it
   is a word handle. Symbols are opaque identity: nothing in the
   language exposes a cell's address as data.
@@ -178,19 +178,19 @@ For SIMD, the lane element types of target-indexed vectors are exactly these pri
 
 - Literal defaulting for unconstrained numeric literals beyond the narrow `Int` rule recorded in section 7 (pending wants only).
 - Whether `I128`/`U128` belong in the core prelude or an extension module, and how targets without hardware support expose them.
-- Type-level symbols: a `Sym` kind with promoted `'foo` literals for row labels, schema column names, and other static tags. The tick grammar already reserves the spelling (amendment section 12); the promotion is deferred until a consumer (likely the A6 schema vocabulary) needs it.
+- Type-level symbols: a `Symbol` kind with promoted `'foo` literals for row labels, schema column names, and other static tags. The tick grammar already reserves the spelling (amendment section 12); the promotion is deferred until a consumer (likely the A6 schema vocabulary) needs it.
 - Observability of IEEE status flags and the dynamic rounding mode, and the exact contract under which reassociation or contraction is permitted.
 - A `Bits` class is landed (prelude, decision D90); what remains open is whether `Wrapping`-style wrappers over section 4's overflow families earn their own class.
 - Encoding `Usize`'s width as a target-indexed value that dependent specifications can mention (needed before proofs may compute sizes).
 - Byte order and alignment guarantees of raw memory APIs built on these types.
 
-Resolved since draft 0.2: `&&`/`||` are surface control forms (section 6). The compiler elaborates infix `&&`/`||` to `if` at parse time; parenthesized `(&&)`/`(||)` name strict class methods and are different operations.
+Resolved since draft 0.2: `&&` and `||` short-circuit, in both infix and parenthesized form (section 6).
 
 Resolved since draft 0.3: the `Bits` class (section 11's open decision) is implemented in the prelude: `bitAnd`/`bitOr`/`bitXor`/`bitNot`, wrapping shifts, total rotates, `testBit`/`setBit`/`clearBit`/`complementBit` over a modulo-width mask rule, and the bit inspection family, with instances for all ten machine integer types. `Wrapping`-style wrappers remain open. The traditional operator spellings `&`, `|`, `^`, `<<`, `>>` are wrappers over the class with Rust-style precedence (surface grammar local amendments section 5), and `Rem`/`Div` classes with `%`/`/` cover the mathematical `Nat` and `Int` (machine integers keep the checked families per section 8's rule).
 
 # Implementation status
 
-The compiler in `seed/` implements this chapter's machine types and families (the `I8`-`I64`, `U8`-`U64`, `F32`, `F64`, `Char`, `Usize`, `Isize` names, the checked/wrapping/saturating families, explicit conversions, and literal range checking), and now has the mathematical `Nat` and `Int` on the bignum runtime with unbounded digit-string literals. `&&`/`||` short-circuit as required by section 10. Deviations still open: machine conversion names (`toInt`, `toNat`, `checkedFromInt`, `checkedFromNat`) are spelled with the machine type suffix (`intToI64` style) until the module slice lets this chapter's dotted spelling land (decision D6 in `compiler/CONFORMANCE.md`), and `Bytes` has no string literal form yet.
+The compiler in `seed/` implements this chapter's machine types and families (the `I8`-`I64`, `U8`-`U64`, `F32`, `F64`, `Char`, `Usize`, `Isize` names, the checked/wrapping/saturating families, explicit conversions, and literal range checking), and now has the mathematical `Nat` and `Int` on the bignum runtime with unbounded digit-string literals. `&&`/`||` short-circuit as required by section 6. Deviations still open: machine conversion names (`toInt`, `toNat`, `checkedFromInt`, `checkedFromNat`) are spelled with the machine type suffix (`intToI64` style) until the module slice lets this chapter's dotted spelling land (decision D6 in `compiler/CONFORMANCE.md`), and `Bytes` has no string literal form yet.
 
 # Amendments
 
@@ -228,7 +228,7 @@ D-numbers) that amend or interpret this chapter's normative text.
   the surface grammar, as ONE shared read-only data-section constant
   per site - zero construction, zero allocation. Strings are
   immutable values: no API exposes the backing mutably
-  (`string-to-bytes` copies out, `string-from-bytes` copies in), the
+  (`string/to-bytes` copies out, `string/from-bytes` copies in), the
   constructor is module-private (`StrBuf`), and mutation exists only
   on plain `Bytes`; the `Bytes` payload is `repr(C) { len; data }`
   with read-only `KIND_BYTES_STATIC` buffers faulting `ReadOnly` (71)
@@ -251,7 +251,7 @@ D-numbers) that amend or interpret this chapter's normative text.
   total; 2026-10-30, `design/no-faults.md`). Precedence and associativity:
   surface grammar local amendments section 6.
 - **Interned symbols (D122-D124, D232-D237), 2026-10-28.** This amends
-  section 9: `Sym` is a builtin core type with kind-tagged, leaked
+  section 9: `Symbol` is a builtin core type with kind-tagged, leaked
   interned cells (`KIND_SYM`); `Eq` is the pointer test with kind
   validation, `Ord` compares name bytes; `cinch_sym_intern` rejects
   non-UTF-8 names so `sym-name` is total and the extern surface is

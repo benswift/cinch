@@ -7,20 +7,20 @@ fn typed_indices_preserve_carriers_scope_and_runtime_witnesses() {
         "value_indices",
         &[
             (
-                "Cinch.Ast.cinch",
-                include_str!("../../compiler/Cinch.Ast.cinch"),
+                "cinch/ast.cinch",
+                include_str!("../../compiler/cinch/ast.cinch"),
             ),
             (
-                "Cinch.Report.cinch",
-                include_str!("../../compiler/Cinch.Report.cinch"),
+                "cinch/report.cinch",
+                include_str!("../../compiler/cinch/report.cinch"),
             ),
             (
-                "Cinch.Type.cinch",
-                include_str!("../../compiler/Cinch.Type.cinch"),
+                "cinch/type.cinch",
+                include_str!("../../compiler/cinch/type.cinch"),
             ),
             (
-                "Cinch.Core.cinch",
-                include_str!("../../compiler/Cinch.Core.cinch"),
+                "cinch/core.cinch",
+                include_str!("../../compiler/cinch/core.cinch"),
             ),
             (
                 "Main.cinch",
@@ -29,7 +29,7 @@ fn typed_indices_preserve_carriers_scope_and_runtime_witnesses() {
         ],
     );
     let exe =
-        common::build(&dir, "Main.cinch", "value-indices").expect("build typed index engine");
+        common::build_executable(&dir, "Main.cinch", "value-indices").expect("build typed index engine");
     let run = |name: &str, input: &[u8], expected: i32| {
         std::fs::write(dir.join("case.txt"), input).unwrap();
         let output = std::process::Command::new(&exe)

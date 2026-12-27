@@ -1,0 +1,616 @@
+-- Local per-expression ownership, shadowing-aware liveness, Perceus arm reuse,
+-- stack-frame `let` classification, and static uniqueness helpers used during
+-- per-unit IR lowering and partial evaluation.
+--
+-- Whole-program interprocedural analyses (`borrow`, `reuse-scrutinee-params`,
+-- `frame-borrows`, `consumed-params`, `returns-unique`, `concurrency`) live in
+-- `cinch/anf/ownership` and `cinch/anf/summary` over flat post-order SoA slabs.
+
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge,
+  CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet,
+  CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPolyElim, CPolyIntro,
+  CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions,
+  CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith,
+  CoreConstructor, CoreData, CorePattern, CoreTerm, UniformData, core-constructor-fields,
+  core-data-constructors, core-data-layout, core-type, runtime-term-children
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/soa/table (any-flag)
+import cinch/type (closure-arrow)
+import cinch/type/subst (refinement-view)
+import cinch/type/syntax (
+  KType, UApp, UCon, UFun, UFunEff, UPi, URefine, URequire, UType, UUsageArrow, integer-carrier
+)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list
+import data/string as string
+
+export clauses-call-self, term-uses-id, terms-use-id, term-use-count, pattern-binds-id
+export arm-has-reuse-alloc, alts-have-reuse-alloc
+export ImportedBorrows (..), empty-imported-borrows
+export same-bool-maps, frame-let-mode
+export compute-arena-phases, same-arena-phases
+export is-immortal-enum-data
+export field-needs-storage, term-is-unique-alloc, type-is-non-nullary-unique-in
+
+-- Cross-object `lent` borrow summaries indexed by `cinch/object`:
+-- `imported-fns` maps canonical `interface-global` value symbols to their
+-- variant-intersected borrow masks; `imported-methods` maps
+-- `<factory-global>#<logical-slot>` to the method's borrow mask.
+data ImportedBorrows = {
+  imported-fns: HashMap String (List Bool),
+  imported-methods: HashMap String (List Bool),
+  imported-non-escape: HashMap String (List Bool),
+}
+empty-imported-borrows: ImportedBorrows
+empty-imported-borrows = ImportedBorrows empty empty empty
+
+nth-bool: List Bool -> Nat -> Bool
+nth-bool xs idx = case xs of
+  [] -> False
+  b : rest -> if idx == 0 then b else nth-bool rest (idx - 1)
+
+mask-flag: Option (List Bool) -> Nat -> Bool
+mask-flag opt idx = case opt of
+  None -> False
+  Some xs -> nth-bool xs idx
+
+split-non-escape-with-lent: List Bool -> Option (List Bool) -> Nat -> (List Bool, List Bool)
+split-non-escape-with-lent ne lent-opt idx = case ne of
+  [] -> ([], [])
+  flag : rest ->
+    let lflag = case lent-opt of Some lm -> nth-bool lm idx; None -> False in
+    case split-non-escape-with-lent rest lent-opt (idx + 1) of
+      (bm, cm) -> ((flag && lflag) : bm, (flag && not lflag) : cm)
+
+lookup-exact-mask: String -> Nat -> HashMap String (List Bool) -> Option (List Bool)
+lookup-exact-mask key n-args table = case hash-map/lookup key table of
+  Some mask | length-nat mask == n-args -> Some mask
+  other -> None
+
+imported-frame-masks: String -> Nat -> ImportedBorrows -> (Option (List Bool), Option (List Bool))
+imported-frame-masks name n-args imported =
+  case lookup-exact-mask name n-args (imported.imported-non-escape) of
+    None -> (None, None)
+    Some ne ->
+      let lent-opt = lookup-exact-mask name n-args (imported.imported-fns) in
+      case split-non-escape-with-lent ne lent-opt 0 of
+        (bm, cm) ->
+          (if any-flag bm then Some bm else None, if any-flag cm then Some cm else None)
+
+add-id: Nat -> List Nat -> List Nat
+add-id x xs = if elem x xs then xs else x : xs
+
+same-bool-maps: List CoreDefinition -> HashMap String (List Bool) -> HashMap String (List Bool) -> Bool
+same-bool-maps definitions left right =
+  all (\d -> case (hash-map/lookup (d: CoreDefinition).name left, hash-map/lookup (d: CoreDefinition).name right) of
+    (None, None) -> True
+    (Some a, Some b) -> a == b
+    _ -> False) definitions
+
+same-arena-phases: List CoreDefinition -> HashMap String Bool -> HashMap String Bool -> Bool
+same-arena-phases definitions left right =
+  all (\d -> case (hash-map/lookup (d: CoreDefinition).name left, hash-map/lookup (d: CoreDefinition).name right) of
+    (None, None) -> True
+    (Some a, Some b) -> a == b
+    _ -> False) definitions
+
+compute-arena-phases: List CoreDefinition -> HashMap String (Nat, Nat) -> HashMap String Bool
+compute-arena-phases definitions tail-groups = empty
+
+#[diverges]
+term-calls-self: String -> CoreTerm -> Bool
+term-calls-self self term = case term of
+  CUse sp ty (GlobalSymbol name) role actuals -> name == self
+  other -> terms-call-self self (runtime-term-children term)
+
+#[diverges]
+terms-call-self: String -> List CoreTerm -> Bool
+terms-call-self self terms = case terms of
+  [] -> False
+  t : rest -> term-calls-self self t || terms-call-self self rest
+
+clauses-call-self: String -> List CoreClause -> Bool
+clauses-call-self self clauses = case clauses of
+  [] -> False
+  (CoreClause sp pats body) : rest -> term-calls-self self body || clauses-call-self self rest
+
+call-head: CoreTerm -> CoreTerm
+call-head term = case term of
+  CApply sp ty f x -> call-head f
+  CApplyEff sp ty row f x -> call-head f
+  CErasedApply sp ty row f x -> call-head f
+  other -> term
+
+call-args: CoreTerm -> List CoreTerm -> List CoreTerm
+call-args term acc = case term of
+  CApply sp ty f x -> call-args f (x : acc)
+  CApplyEff sp ty row f x -> call-args f (x : acc)
+  CErasedApply sp ty row f x -> call-args f acc
+  other -> acc
+
+unwrap-var-id: CoreTerm -> Option Nat
+unwrap-var-id term = case term of
+  CLocal sp ty id name [] -> Some id
+  CForget sp ty inner -> unwrap-var-id inner
+  CCast sp ty inner -> unwrap-var-id inner
+  CRequire sp ty inner -> unwrap-var-id inner
+  CProved sp ty _ inner -> unwrap-var-id inner
+  CRefine sp ty _ inner -> unwrap-var-id inner
+  CRefineProof sp ty _ inner -> unwrap-var-id inner
+  CDischarge sp ty _ _ inner -> unwrap-var-id inner
+  other -> None
+
+-- =========================================================================
+-- 1. Exact shadowing-aware liveness (`term-uses-id`, `terms-use-id`)
+-- =========================================================================
+
+pattern-binds-id: Nat -> CorePattern -> Bool
+pattern-binds-id needle pat = case pat of
+  CPVar sp ty id name -> id == needle
+  CPAs sp ty id name inner -> id == needle || pattern-binds-id needle inner
+  CPConstructor sp ty name actuals sc fields -> pattern-binds-id needle fields
+  CPTuple sp ty fields -> pattern-binds-id needle fields
+  CPField sp first rest -> pattern-binds-id needle first || pattern-binds-id needle rest
+  other -> False
+
+rec-bindings-bind-id: Nat -> CoreTerm -> Bool
+rec-bindings-bind-id needle members = case members of
+  CRecursiveBinding id name value rest -> id == needle || rec-bindings-bind-id needle rest
+  other -> False
+
+rec-bindings-use-id: Nat -> CoreTerm -> Bool
+rec-bindings-use-id needle members = case members of
+  CRecursiveBinding id name value rest -> term-uses-id needle value || rec-bindings-use-id needle rest
+  other -> False
+
+alts-use-id: Nat -> CoreTerm -> Bool
+alts-use-id needle alts = case alts of
+  CAlternative sp pat body rest ->
+    (not (pattern-binds-id needle pat) && term-uses-id needle body) || alts-use-id needle rest
+  other -> False
+
+handler-ops-use-id: Nat -> CoreTerm -> Bool
+handler-ops-use-id needle ops = case ops of
+  CHandlerOperation sp slot params ty body rest ->
+    term-uses-id needle body || handler-ops-use-id needle rest
+  other -> False
+
+terms-use-id: Nat -> List CoreTerm -> Bool
+terms-use-id needle = any (term-uses-id needle)
+
+args-chain-uses-id: Nat -> CoreTerm -> Bool
+args-chain-uses-id needle chain = case chain of
+  CArgument sp first rest -> term-uses-id needle first || args-chain-uses-id needle rest
+  other -> False
+
+term-uses-id: Nat -> CoreTerm -> Bool
+term-uses-id needle term = case term of
+  CLocal sp ty id name actuals -> id == needle
+  CLet sp ty id name sc rhs body ->
+    term-uses-id needle rhs || (id /= needle && term-uses-id needle body)
+  CLambda sp ty pat body ->
+    not (pattern-binds-id needle pat) && term-uses-id needle body
+  CCase sp ty scrut alts ->
+    term-uses-id needle scrut || alts-use-id needle alts
+  CAlternative sp pat body rest ->
+    alts-use-id needle term
+  CRecursiveFunctions sp ty members body ->
+    if rec-bindings-bind-id needle members then False
+    else rec-bindings-use-id needle members || term-uses-id needle body
+  CRecursiveValues sp ty region members body ->
+    if rec-bindings-bind-id needle members then False
+    else rec-bindings-use-id needle members || term-uses-id needle body
+  CIf sp ty cond yes no ->
+    term-uses-id needle cond || term-uses-id needle yes || term-uses-id needle no
+  CApply sp ty f x -> term-uses-id needle f || term-uses-id needle x
+  CApplyEff sp ty row f x -> term-uses-id needle f || term-uses-id needle x
+  CErasedApply sp ty row f x -> term-uses-id needle f || term-uses-id needle x
+  CTuple sp ty fields -> args-chain-uses-id needle fields
+  CPrimitive sp ty op args -> args-chain-uses-id needle args
+  CWith sp ty given val body -> term-uses-id needle val || term-uses-id needle body
+  CHandler sp ty ret ops -> term-uses-id needle ret || handler-ops-use-id needle ops
+  CHandle sp ty lbl res body h -> term-uses-id needle body || term-uses-id needle h
+  CScope sp ty region ev cb -> term-uses-id needle cb
+  CMemoScope sp ty region body -> term-uses-id needle body
+  CSpawn sp ty tok body -> term-uses-id needle tok || term-uses-id needle body
+  CJoin sp ty tok handles -> term-uses-id needle tok || args-chain-uses-id needle handles
+  CDecision sp ty pred cond -> term-uses-id needle cond
+  CPolyIntro sp ty ids body -> term-uses-id needle body
+  CPolyElim sp ty val args -> term-uses-id needle val
+  CQualIntro sp ty givens body -> term-uses-id needle body
+  CQualElim sp ty val evs -> term-uses-id needle val
+  CGuard sp ty cond body -> term-uses-id needle cond || term-uses-id needle body
+  CProved sp ty ev body -> term-uses-id needle body
+  CRefine sp ty ev body -> term-uses-id needle body
+  CRefineProof sp ty w body -> term-uses-id needle body
+  CForget sp ty body -> term-uses-id needle body
+  CCast sp ty body -> term-uses-id needle body
+  CRequire sp ty body -> term-uses-id needle body
+  CDischarge sp ty ev _ body -> term-uses-id needle body
+  other -> False
+
+-- =========================================================================
+-- 2. Local Perceus reset/reuse arm spine check
+-- =========================================================================
+
+tuple-arg-count: CoreTerm -> Nat
+tuple-arg-count args = case args of
+  CArgument sp first rest -> 1 + tuple-arg-count rest
+  other -> 0
+
+alts-have-reuse-alloc: Nat -> CoreTerm -> Bool
+alts-have-reuse-alloc arity alts = case alts of
+  CAlternative sp pat body rest ->
+    arm-has-reuse-alloc arity body || alts-have-reuse-alloc arity rest
+  other -> False
+
+arm-has-reuse-alloc: Nat -> CoreTerm -> Bool
+arm-has-reuse-alloc arity term =
+  if arity == 0 then False
+  else case term of
+    CLet sp ty id name sc rhs body ->
+      arm-has-reuse-alloc arity rhs || arm-has-reuse-alloc arity body
+    CIf sp ty cond yes no ->
+      arm-has-reuse-alloc arity yes || arm-has-reuse-alloc arity no
+    CCase sp ty scrut alts ->
+      alts-have-reuse-alloc arity alts
+    CProved sp ty ev body -> arm-has-reuse-alloc arity body
+    CRefine sp ty ev body -> arm-has-reuse-alloc arity body
+    CRefineProof sp ty w body -> arm-has-reuse-alloc arity body
+    CForget sp ty body -> arm-has-reuse-alloc arity body
+    CCast sp ty body -> arm-has-reuse-alloc arity body
+    CRequire sp ty body -> arm-has-reuse-alloc arity body
+    CDischarge sp ty ev _ body -> arm-has-reuse-alloc arity body
+    CTuple sp ty fields -> tuple-arg-count fields == arity
+    other -> case call-head term of
+      CUse sp ty (GlobalSymbol name) role actuals | role == "constructor" ->
+        length-nat (call-args term []) == arity
+      other -> False
+
+-- =========================================================================
+-- 3. Local `let` stack/frame eligibility (`RC_FRAME`)
+-- =========================================================================
+
+is-readonly-builtin-name: String -> Bool
+is-readonly-builtin-name name = case name of
+  "cinch.runtime.bytesLen" -> True
+  "cinch.runtime.bytesLenI64" -> True
+  "cinch.runtime.bytesGet" -> True
+  "cinch.runtime.bytesGetU8" -> True
+  "cinch.runtime.bytesGetU8At" -> True
+  "cinch.runtime.bytesLoadLe32" -> True
+  "cinch.runtime.bytesLoadLe32At" -> True
+  "cinch.runtime.bytesLoadLe64" -> True
+  "cinch.runtime.bytesLoadLe64At" -> True
+  "cinch.runtime.bytesLoadU128" -> True
+  "cinch.runtime.bytesLoadU128At" -> True
+  "cinch.runtime.bytesCompare" -> True
+  "cinch.runtime.bytesEq" -> True
+  "cinch.runtime.bytesData" -> True
+  "cinch.runtime.natAdd" -> True
+  "cinch.runtime.natSub" -> True
+  "cinch.runtime.natMul" -> True
+  "cinch.runtime.natDiv" -> True
+  "cinch.runtime.natRem" -> True
+  "cinch.runtime.natCmp" -> True
+  "cinch.runtime.natToI64" -> True
+  "cinch.runtime.intAdd" -> True
+  "cinch.runtime.intSub" -> True
+  "cinch.runtime.intMul" -> True
+  "cinch.runtime.intDiv" -> True
+  "cinch.runtime.intRem" -> True
+  "cinch.runtime.intNeg" -> True
+  "cinch.runtime.intCmp" -> True
+  "cinch.runtime.intToI64" -> True
+  "cinch.runtime.arrayLen" -> True
+  "cinch.runtime.arrayGet" -> True
+  "cinch.runtime.keepAlive" -> True
+  _ -> False
+
+combine-frame-mode: Nat -> Nat -> Nat
+combine-frame-mode a b =
+  if a == 0 || b == 0 then 0
+  else if a == 2 || b == 2 then 2
+  else 1
+
+alts-no-alias-pattern: CoreTerm -> Bool
+alts-no-alias-pattern alts = case alts of
+  CAlternative sp pat body rest -> (case pat of
+    CPVar at pty id pname -> False
+    CPAs at pty id pname inner -> False
+    other -> alts-no-alias-pattern rest)
+  other -> True
+
+#[diverges]
+frame-use-term: Nat -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> Bool -> Bool -> CoreTerm -> Nat
+frame-use-term needle borrows consumed imported in-tail in-case-scrut term = case term of
+  CLocal sp ty id name actuals -> if id == needle then 0 else 1
+  CForget sp ty inner -> frame-use-term needle borrows consumed imported in-tail in-case-scrut inner
+  CCast sp ty inner -> frame-use-term needle borrows consumed imported in-tail in-case-scrut inner
+  CRequire sp ty body -> frame-use-term needle borrows consumed imported in-tail in-case-scrut body
+  CProved sp ty ev body -> frame-use-term needle borrows consumed imported in-tail in-case-scrut body
+  CRefine sp ty ev body -> frame-use-term needle borrows consumed imported in-tail in-case-scrut body
+  CRefineProof sp ty w body -> frame-use-term needle borrows consumed imported in-tail in-case-scrut body
+  CDischarge sp ty ev _ body -> frame-use-term needle borrows consumed imported in-tail in-case-scrut body
+  CGuard sp ty cond body ->
+    combine-frame-mode (frame-use-term needle borrows consumed imported False False cond) (frame-use-term needle borrows consumed imported in-tail False body)
+  CIf sp ty cond yes no ->
+    let m1 = frame-use-term needle borrows consumed imported False False cond
+        m2 = frame-use-term needle borrows consumed imported in-tail False yes
+        m3 = frame-use-term needle borrows consumed imported in-tail False no
+    in combine-frame-mode m1 (combine-frame-mode m2 m3)
+  CLet sp ty lid lname sc rhs body ->
+    let m1 = frame-use-term needle borrows consumed imported False False rhs in
+    if lid == needle then m1
+    else combine-frame-mode m1 (frame-use-term needle borrows consumed imported in-tail False body)
+  CCase sp ty scrut alts ->
+    let m1 = (case unwrap-var-id scrut of
+          Some sid | sid == needle -> if alts-no-alias-pattern alts then (1: Nat) else (0: Nat)
+          other -> frame-use-term needle borrows consumed imported False True scrut) in
+    combine-frame-mode m1 (frame-use-alts needle borrows consumed imported in-tail alts)
+  CApply sp ty f x -> frame-use-app needle borrows consumed imported in-tail in-case-scrut term
+  CApplyEff sp ty row f x -> frame-use-app needle borrows consumed imported in-tail in-case-scrut term
+  CErasedApply sp ty row f x -> frame-use-app needle borrows consumed imported in-tail in-case-scrut term
+  CPrimitive sp ty op args ->
+    if op == "#closure-is" || op == "#closure-is-fn" || op == "#closure-env" then
+      (case args of
+        CArgument _ first rest ->
+          let m1 = (case unwrap-var-id first of
+                Some sid | sid == needle -> (1: Nat)
+                other -> frame-use-term needle borrows consumed imported False False first) in
+          combine-frame-mode m1 (frame-use-args-chain needle borrows consumed imported rest)
+        other -> frame-use-args-chain needle borrows consumed imported args)
+    else
+      frame-use-args-chain needle borrows consumed imported args
+  CTuple sp ty fields -> frame-use-args-chain needle borrows consumed imported fields
+  CDecision sp ty pred cond -> frame-use-term needle borrows consumed imported False False cond
+  CLambda sp ty pat body ->
+    if pattern-binds-id needle pat then 1
+    else if term-uses-id needle body then 0 else 1
+  CRecursiveFunctions sp ty members body ->
+    if term-uses-id needle term then 0 else 1
+  CRecursiveValues sp ty region members body ->
+    if term-uses-id needle term then 0 else 1
+  other ->
+    if term-uses-id needle term then 0 else 1
+
+#[diverges]
+frame-use-args-chain: Nat -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> CoreTerm -> Nat
+frame-use-args-chain needle borrows consumed imported chain = case chain of
+  CArgument sp first rest ->
+    combine-frame-mode (frame-use-term needle borrows consumed imported False False first) (frame-use-args-chain needle borrows consumed imported rest)
+  other -> 1
+
+#[diverges]
+frame-use-list: Nat -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> List CoreTerm -> Nat
+frame-use-list needle borrows consumed imported terms = case terms of
+  [] -> 1
+  t : rest ->
+    combine-frame-mode (frame-use-term needle borrows consumed imported False False t) (frame-use-list needle borrows consumed imported rest)
+
+#[diverges]
+frame-use-alts: Nat -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> Bool -> CoreTerm -> Nat
+frame-use-alts needle borrows consumed imported in-tail alts = case alts of
+  CAlternative sp pat body rest ->
+    let m1 = if pattern-binds-id needle pat then (1: Nat) else frame-use-term needle borrows consumed imported in-tail False body in
+    combine-frame-mode m1 (frame-use-alts needle borrows consumed imported in-tail rest)
+  other -> 1
+
+#[diverges]
+frame-use-app: Nat -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> Bool -> Bool -> CoreTerm -> Nat
+frame-use-app needle borrows consumed imported in-tail in-case-scrut term =
+  let h = call-head term
+      args = call-args term []
+      n-args = length-nat args
+  in case h of
+    CUse sp ty (GlobalSymbol name) role actuals | not (role == "foreign") && not (role == "constructor") ->
+      if in-tail && terms-use-id needle args then 0
+      else if is-readonly-builtin-name name then
+        frame-use-readonly-args needle borrows consumed imported args
+      else
+        let (imp-b, imp-c) = imported-frame-masks name n-args imported in
+        let bmask = if in-case-scrut then None else (case hash-map/lookup name borrows of
+              Some bm | length-nat bm == n-args -> Some bm
+              other -> imp-b) in
+        let cmask = (case hash-map/lookup name consumed of
+              Some cm | length-nat cm == n-args -> Some cm
+              other -> imp-c) in
+        frame-use-call-args needle borrows consumed imported args bmask cmask 0
+    CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence | not (role == "foreign") && not (role == "constructor") ->
+      if in-tail && terms-use-id needle args then 0
+      else frame-use-call-args needle borrows consumed imported args None None 0
+    CMethod sp ty name owner slot actuals evidence ->
+      if in-tail && terms-use-id needle args then 0
+      else frame-use-call-args needle borrows consumed imported args None None 0
+    other ->
+      case unwrap-var-id h of
+        Some sid | sid == needle ->
+          if in-tail || terms-use-id needle args then 0
+          else combine-frame-mode 2 (frame-use-list needle borrows consumed imported args)
+        other2 ->
+          combine-frame-mode (frame-use-term needle borrows consumed imported False False h) (frame-use-list needle borrows consumed imported args)
+
+#[diverges]
+frame-use-readonly-args: Nat -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> List CoreTerm -> Nat
+frame-use-readonly-args needle borrows consumed imported args = case args of
+  [] -> 1
+  a : rest ->
+    let m1 = (case unwrap-var-id a of
+          Some id | id == needle -> (1: Nat)
+          other -> frame-use-term needle borrows consumed imported False False a) in
+    combine-frame-mode m1 (frame-use-readonly-args needle borrows consumed imported rest)
+
+#[diverges]
+frame-use-call-args: Nat -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> List CoreTerm -> Option (List Bool) -> Option (List Bool) -> Nat -> Nat
+frame-use-call-args needle borrows consumed imported args bmask cmask idx = case args of
+  [] -> 1
+  a : rest ->
+    let m1 = (case unwrap-var-id a of
+          Some id | id == needle ->
+            if mask-flag bmask idx then (1: Nat)
+            else if mask-flag cmask idx then (2: Nat)
+            else (0: Nat)
+          other -> frame-use-term needle borrows consumed imported False False a) in
+    combine-frame-mode m1 (frame-use-call-args needle borrows consumed imported rest bmask cmask (idx + 1))
+
+term-use-count: Nat -> CoreTerm -> Nat
+term-use-count needle term = case term of
+  CLocal sp ty id name actuals -> if id == needle then 1 else 0
+  CLet sp ty id name sc rhs body ->
+    let c1 = term-use-count needle rhs in
+    if c1 >= 2 || id == needle then c1 else c1 + term-use-count needle body
+  CIf sp ty c y n ->
+    let c1 = term-use-count needle c
+        cy = term-use-count needle y
+        cn = term-use-count needle n
+    in c1 + (if cy > cn then cy else cn)
+  CCase sp ty scrut alts ->
+    term-use-count needle scrut + alts-use-count needle alts
+  CApply sp ty f x -> term-use-count needle f + term-use-count needle x
+  CApplyEff sp ty row f x -> term-use-count needle f + term-use-count needle x
+  CErasedApply sp ty row f x -> term-use-count needle f + term-use-count needle x
+  CGuard sp ty c b -> term-use-count needle c + term-use-count needle b
+  CProved sp ty ev b -> term-use-count needle b
+  CRefine sp ty ev b -> term-use-count needle b
+  CRefineProof sp ty w b -> term-use-count needle b
+  CForget sp ty b -> term-use-count needle b
+  CCast sp ty b -> term-use-count needle b
+  CRequire sp ty b -> term-use-count needle b
+  CDischarge sp ty ev _ b -> term-use-count needle b
+  other -> if term-uses-id needle term then 2 else 0
+
+alts-use-count: Nat -> CoreTerm -> Nat
+alts-use-count needle alts = case alts of
+  CAlternative sp pat body rest ->
+    let c1 = if pattern-binds-id needle pat then (0: Nat) else term-use-count needle body
+        c2 = alts-use-count needle rest
+    in if c1 > c2 then c1 else c2
+  other -> 0
+
+frame-let-mode: Nat -> CoreTerm -> HashMap String (List Bool) -> HashMap String (List Bool) -> ImportedBorrows -> Bool -> Nat
+frame-let-mode id body borrows consumed imported in-tail =
+  if not (term-uses-id id body) then 0
+  else
+    let mode = frame-use-term id borrows consumed imported in-tail False body in
+    if mode == 2 && term-use-count id body /= 1 then 0 else mode
+
+-- =========================================================================
+-- 4. Nullary enum & local expression uniqueness checks
+-- =========================================================================
+
+#[diverges]
+base-type: UType -> UType
+base-type ty = case refinement-view ty of
+  URefine id name carrier predicate -> base-type carrier
+  URequire predicates body -> base-type body
+  other -> closure-arrow ty
+
+all-nullary-ctors: List CoreConstructor -> Bool
+all-nullary-ctors = all (\c -> is-empty (core-constructor-fields c))
+
+is-immortal-enum-data: CoreData -> Bool
+is-immortal-enum-data d = case core-data-layout d of
+  UniformData -> (case core-data-constructors d of
+    [] -> False
+    first : rest -> all-nullary-ctors (first : rest))
+  other -> False
+
+#[diverges]
+uniq-type-head-name: UType -> Option String
+uniq-type-head-name ty = case refinement-view ty of
+  URefine _ _ carrier _ -> uniq-type-head-name carrier
+  URequire _ body -> uniq-type-head-name body
+  UApp f _ -> uniq-type-head-name f
+  UCon name _ -> Some name
+  _ -> None
+
+type-is-non-nullary-unique-in: HashMap String Bool -> UType -> Bool
+type-is-non-nullary-unique-in ret-uniq ty =
+  case uniq-type-head-name ty of
+    Some name -> (case hash-map/lookup (string/concat "#uniq:" name) ret-uniq of Some True -> True; _ -> False)
+    None -> False
+
+field-needs-storage: UType -> Bool
+field-needs-storage ty =
+  let carrier = base-type ty in
+  integer-carrier carrier || (case carrier of
+    UCon name KType -> name == "Char" || name == "Bool" || name == "F32" || name == "F64"
+    _ -> False)
+
+tuple-needs-storage: HashMap String Bool -> List Nat -> CoreTerm -> Bool
+tuple-needs-storage ret-uniq uniq-locals args = case args of
+  CArgument _ field rest ->
+    field-needs-storage (core-type field)
+      || term-is-unique-alloc ret-uniq uniq-locals field
+      || tuple-needs-storage ret-uniq uniq-locals rest
+  _ -> False
+
+constructor-needs-storage: HashMap String Bool -> List Nat -> CoreTerm -> Bool
+constructor-needs-storage ret-uniq uniq-locals term = case term of
+  CApply _ _ f x ->
+    field-needs-storage (core-type x)
+      || term-is-unique-alloc ret-uniq uniq-locals x
+      || constructor-needs-storage ret-uniq uniq-locals f
+  CApplyEff _ _ _ f x ->
+    field-needs-storage (core-type x)
+      || term-is-unique-alloc ret-uniq uniq-locals x
+      || constructor-needs-storage ret-uniq uniq-locals f
+  CErasedApply _ _ _ f _ -> constructor-needs-storage ret-uniq uniq-locals f
+  _ -> False
+
+term-is-unique-alloc: HashMap String Bool -> List Nat -> CoreTerm -> Bool
+term-is-unique-alloc ret-uniq uniq-locals term =
+  if type-is-non-nullary-unique-in ret-uniq (core-type term) then True
+  else case term of
+  CLocal sp ty id name actuals -> elem id uniq-locals
+  CForget sp ty inner -> term-is-unique-alloc ret-uniq uniq-locals inner
+  CCast sp ty inner -> term-is-unique-alloc ret-uniq uniq-locals inner
+  CRequire sp ty body -> term-is-unique-alloc ret-uniq uniq-locals body
+  CProved sp ty ev body -> term-is-unique-alloc ret-uniq uniq-locals body
+  CRefine sp ty ev body -> term-is-unique-alloc ret-uniq uniq-locals body
+  CRefineProof sp ty w body -> term-is-unique-alloc ret-uniq uniq-locals body
+  CDischarge sp ty ev _ body -> term-is-unique-alloc ret-uniq uniq-locals body
+  CGuard sp ty cond body -> term-is-unique-alloc ret-uniq uniq-locals body
+  CTuple sp ty args -> tuple-needs-storage ret-uniq uniq-locals args
+  CIf sp ty cond yes no ->
+    term-is-unique-alloc ret-uniq uniq-locals yes
+    && term-is-unique-alloc ret-uniq uniq-locals no
+  CLet sp ty lid lname sc rhs body ->
+    let next = if term-is-unique-alloc ret-uniq uniq-locals rhs && term-use-count lid body <= 1
+          then add-id lid uniq-locals else uniq-locals in
+    term-is-unique-alloc ret-uniq next body
+  CCase sp ty scrut alts -> alts-are-unique-alloc ret-uniq uniq-locals alts
+  CApply sp ty f x -> app-is-unique-alloc ret-uniq uniq-locals term
+  CApplyEff sp ty row f x -> app-is-unique-alloc ret-uniq uniq-locals term
+  other -> False
+
+alts-are-unique-alloc: HashMap String Bool -> List Nat -> CoreTerm -> Bool
+alts-are-unique-alloc ret-uniq uniq-locals alts = case alts of
+  CAlternativesEnd sp -> True
+  CAlternative sp pat body rest ->
+    term-is-unique-alloc ret-uniq uniq-locals body
+    && alts-are-unique-alloc ret-uniq uniq-locals rest
+  other -> False
+
+is-arrow-return-type: UType -> Bool
+is-arrow-return-type ty = case base-type ty of
+  UFun _ _ -> True
+  UFunEff _ _ _ -> True
+  UPi _ _ _ _ _ -> True
+  UUsageArrow _ _ -> True
+  other -> False
+
+app-is-unique-alloc: HashMap String Bool -> List Nat -> CoreTerm -> Bool
+app-is-unique-alloc ret-uniq uniq-locals term =
+  if is-arrow-return-type (core-type term) then False
+  else case call-head term of
+    CUse sp ty (GlobalSymbol name) role actuals ->
+      if role == "constructor" then constructor-needs-storage ret-uniq uniq-locals term
+      else (case hash-map/lookup name ret-uniq of
+        Some True -> True
+        other -> False)
+    other -> False

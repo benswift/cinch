@@ -144,10 +144,7 @@ def main():
         parser.add_argument(side + "_capture", type=Path)
     parser.add_argument("-o", "--output", required=True, type=Path)
     args = parser.parse_args()
-    try:
-        import cinch_profile as viewer
-    except ModuleNotFoundError as error:
-        parser.error(f"{error}. Add the tooling directory from PR #409 to PYTHONPATH")
+    import cinch_profile as viewer
 
     def load(exe, capture):
         if args.kind == "cpu":

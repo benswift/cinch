@@ -1,5 +1,8 @@
 # Compiler scaling
 
+> Historical measurements and commands for the pre-merge compiler. See
+> [the merge notes](compiler-performance-merge.md) for current paths and probes.
+
 The baseline is `32ec95d4`. Two compilers participate in a bootstrap. The Rust
 seed produces Stage 1. Stage 1 then compiles the Cinch implementation, and
 Stage 2 repeats that build. The bootstrap pins its Rust sources independently

@@ -6,7 +6,7 @@
 //! # Size classes and pages
 //!
 //! A request is rounded up to whole 8-byte words, so the [`CLASSES`]
-//! classes are 8, 16, 24, ..., 256 bytes. A request for 16-byte
+//! classes are 8, 16, 24, ..., 512 bytes. A request for 16-byte
 //! alignment is rounded to a multiple of 16 first, and every block of a
 //! class whose size is a multiple of 16 is 16-aligned. A Cinch value
 //! block (a header word plus whole payload words) therefore lands in the
@@ -63,10 +63,16 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, UnsafeCell};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU8, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 
 /// The largest request served here; larger ones are the system's.
-pub(crate) const MAX_SMALL: usize = 256;
+/// Sized at 512 bytes so 32-way persistent vector nodes (`KIND_ARRAY` of 32
+/// words = 280 bytes) and small `ArrayList` buffers stay in the lock-free
+/// thread-local slab pages.
+pub(crate) const MAX_SMALL: usize = 512;
 /// The size classes: every multiple of 8 up to [`MAX_SMALL`].
 const CLASSES: usize = MAX_SMALL / 8;
 /// Bytes per page, and the alignment of every page.
@@ -193,11 +199,23 @@ pub(crate) struct Heap {
     pub(crate) tally: crate::heap::Tally,
     /// Blocks of this heap's pages freed by other threads.
     remote: Remote,
+    /// Owned like pages. Zero initializes an unused allocation sampler.
+    pub(crate) profile: Cell<crate::otel::Cursor>,
 }
 
 // SAFETY: the `Cell` fields are only touched by the heap's one owner at a
 // time (module docs); ownership moves under the `SHARED` lock.
 unsafe impl Sync for Heap {}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(Heap, pages) == 0);
+    assert!(std::mem::offset_of!(Heap, tally) + std::mem::offset_of!(crate::heap::Tally, credit) == 544);
+    assert!(std::mem::offset_of!(Page, free) == 0);
+    assert!(std::mem::offset_of!(Page, bump) == 8);
+    assert!(std::mem::offset_of!(Page, end) == 16);
+    assert!(std::mem::offset_of!(Page, used) == 24);
+};
 
 /// The class of a `size`-byte request aligned to `align`, or `None` when
 /// the system allocator serves it.
@@ -206,8 +224,8 @@ pub(crate) fn class_of(size: usize, align: usize) -> Option<usize> {
     if (size > MAX_SMALL) | (align > 16) {
         return None;
     }
-    // `size <= MAX_SMALL` (256) and `align <= 16` (power of two), so rounding
-    // up to 16 never overflows or exceeds 256; for `align > 8 && size > 0` it
+    // `size <= MAX_SMALL` (512) and `align <= 16` (power of two), so rounding
+    // up to 16 never overflows or exceeds 512; for `align > 8 && size > 0` it
     // simply sets bit 0 of the 8-byte word class index.
     Some((size.saturating_sub(1) >> 3) | usize::from((align > 8) & (size > 0)))
 }
@@ -557,7 +575,8 @@ impl Drop for Teardown {
         let h = CURRENT.with(|c| c.replace(GONE as *mut Heap));
         if HOT.sole_thread.load(Relaxed) == crate::sys::thread_word() {
             // A later thread may be given this thread's word.
-            HOT.sole_thread.store(SOLE_RETIRED, Relaxed);
+            HOT.sole_thread.store(SOLE_RETIRED, Release);
+            disable_fast_sole();
         }
         if h as usize > GONE {
             unsafe {
@@ -602,12 +621,65 @@ const SOLE_UNCLAIMED: usize = 0;
 const SOLE_CLAIMING: usize = 2;
 const SOLE_RETIRED: usize = 4;
 
+/// Count of OS threads that have initialized a thread-local [`Heap`].
+/// Any count above 1 proves multiple OS threads have entered the allocator,
+/// even if a foreign C thread allocated before [`claim_sole`] ran.
+static STARTED_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+/// Sticky flag (`0` = allowed, `1` = permanently disabled) set once a second
+/// thread is about to spawn, starts, or enters a `foreign export` bridge, so
+/// [`CINCH_FAST_SOLE_HEAP_V2`] can never be enabled or re-enabled in a
+/// multi-threaded or foreign-callback process.
+#[unsafe(no_mangle)]
+pub static CINCH_FAST_SOLE_DISABLED: AtomicU8 = AtomicU8::new(0);
+
+/// Exported sole-thread heap pointer for generated code's inline allocator
+/// fast path (`@cinch.typed.alloc.ctor.{8,16,24}`, v2 with `Tally.credit`
+/// accounting at offset 544, per-page freelist pop at offset 0, and inline
+/// bump-pointer `bump < end` allocation at offsets 8/16 — see Chris Wellons,
+/// "Arena allocator tips and tricks", and Travis Downs / Paul Khuong on hot
+/// single-cache-line page headers). Non-null ONLY while the process is
+/// single-threaded in `BATCHED` mode with no active allocation hooks,
+/// explicit heap limit, leak check, RC debug, or alloc stats.
+#[unsafe(no_mangle)]
+pub static CINCH_FAST_SOLE_HEAP_V2: AtomicPtr<Heap> = AtomicPtr::new(null_mut());
+
+/// Permanently disable [`CINCH_FAST_SOLE_HEAP_V2`] before spawning any
+/// second thread or entering generated code from a foreign OS thread.
+pub(crate) fn disable_fast_sole() {
+    CINCH_FAST_SOLE_DISABLED.store(1, Release);
+    CINCH_FAST_SOLE_HEAP_V2.store(null_mut(), Release);
+}
+
+/// Foreign / C-ABI entry point to permanently disable the single-thread
+/// inline allocation fast path ([`CINCH_FAST_SOLE_HEAP_V2`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn cinch_enter_multithreaded() {
+    disable_fast_sole();
+}
+
+/// Synchronize [`CINCH_FAST_SOLE_HEAP_V2`] with the current sole-thread and
+/// slow-hook state.
+pub(crate) fn sync_fast_sole_heap() {
+    let st = HOT.sole_thread.load(Acquire);
+    if CINCH_FAST_SOLE_DISABLED.load(Acquire) == 0
+        && STARTED_THREADS.load(Acquire) <= 1
+        && st != SOLE_UNCLAIMED
+        && st != SOLE_CLAIMING
+        && st != SOLE_RETIRED
+        && crate::heap::inline_alloc_allowed()
+    {
+        CINCH_FAST_SOLE_HEAP_V2.store(HOT.sole_heap.load(Relaxed), Release);
+    } else {
+        CINCH_FAST_SOLE_HEAP_V2.store(null_mut(), Release);
+    }
+}
+
 /// Give the calling thread the sole heap's fast path, if no thread has
 /// had it.
 pub(crate) fn claim_sole() {
-    if cfg!(target_os = "linux") {
-        return;
-    }
+    // Generated code still uses CINCH_FAST_SOLE_HEAP_V2 on Linux,
+    // independently of the direct TLS lookup in local().
     let word = crate::sys::thread_word();
     if word == crate::sys::NO_THREAD_WORD {
         return;
@@ -617,11 +689,16 @@ pub(crate) fn claim_sole() {
     };
     if HOT
         .sole_thread
-        .compare_exchange(SOLE_UNCLAIMED, SOLE_CLAIMING, Relaxed, Relaxed)
+        .compare_exchange(SOLE_UNCLAIMED, SOLE_CLAIMING, AcqRel, Relaxed)
         .is_ok()
     {
-        HOT.sole_heap.store(h as *const Heap as *mut Heap, Relaxed);
-        HOT.sole_thread.store(word, Relaxed);
+        HOT.sole_heap.store(h as *const Heap as *mut Heap, Release);
+        HOT.sole_thread.store(word, Release);
+        if STARTED_THREADS.load(Acquire) > 1 || CINCH_FAST_SOLE_DISABLED.load(Acquire) != 0 {
+            disable_fast_sole();
+        } else {
+            sync_fast_sole_heap();
+        }
     }
 }
 
@@ -657,6 +734,19 @@ fn local_current() -> Option<&'static Heap> {
 
 #[cold]
 fn start() -> Option<&'static Heap> {
+    // Defense in depth: if any other thread has already initialized a heap or
+    // claimed sole ownership, the process is multi-threaded, so permanently
+    // disable the single-threaded inline alloc fast path.
+    let prior_threads = STARTED_THREADS.fetch_add(1, AcqRel);
+    let st = HOT.sole_thread.load(Acquire);
+    if prior_threads >= 1
+        || (st != SOLE_UNCLAIMED
+            && st != SOLE_CLAIMING
+            && st != SOLE_RETIRED
+            && st != crate::sys::thread_word())
+    {
+        disable_fast_sole();
+    }
     CURRENT.with(|c| c.set(STARTING as *mut Heap));
     // Register the teardown first: registering may allocate, and those
     // allocations see STARTING. A thread already tearing down cannot
@@ -879,12 +969,14 @@ mod tests {
         assert_eq!(class_of(8, 8), Some(0));
         assert_eq!(class_of(24, 8), Some(2));
         assert_eq!(class_of(24, 16), Some(3));
-        assert_eq!(class_of(256, 8), Some(CLASSES - 1));
-        assert_eq!(class_of(257, 8), None);
+        assert_eq!(class_of(256, 8), Some(31));
+        assert_eq!(class_of(280, 8), Some(34));
+        assert_eq!(class_of(512, 8), Some(CLASSES - 1));
+        assert_eq!(class_of(513, 8), None);
         assert_eq!(class_of(16, 32), None);
         // Exhaustively verify branchless `class_of` against the reference formula.
         for align in [1usize, 2, 4, 8, 16, 32, 64] {
-            for size in 0..=300 {
+            for size in 0..=560 {
                 let want = if align > 16 {
                     None
                 } else {
@@ -990,5 +1082,50 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn page_abi_offsets_and_empty_sentinel_match_inline_bump_ir() {
+        // Must match `@cinch.typed.alloc.ctor.{8,16,24}` in compiler/cinch/runtime-ir/post-pass.cinch
+        // and seed/src/codegen.rs (`typed_alloc_ctor_helpers_ir`).
+        assert_eq!(std::mem::offset_of!(Heap, pages), 0);
+        assert_eq!(
+            std::mem::offset_of!(Heap, tally) + std::mem::offset_of!(crate::heap::Tally, credit),
+            544
+        );
+        assert_eq!(std::mem::offset_of!(Page, free), 0);
+        assert_eq!(std::mem::offset_of!(Page, bump), 8);
+        assert_eq!(std::mem::offset_of!(Page, end), 16);
+        assert_eq!(std::mem::offset_of!(Page, used), 24);
+
+        let emp = empty();
+        unsafe {
+            assert!((*emp).free.is_null());
+            assert!((*emp).bump.is_null());
+            assert!((*emp).end.is_null());
+            assert!((*emp).bump >= (*emp).end);
+            assert_eq!((*emp).used, 0);
+        }
+
+        // Fill an entire 64 KiB page for class 2 (24B: 8B hdr + 16B payload) + rollover onto next page.
+        let blocks_per_page = (PAGE - PAGE_HEADER) / 24;
+        let ptrs: Vec<*mut u8> = (0..(blocks_per_page + 10)).map(|_| take(24)).collect();
+        assert_eq!(ptrs.len(), blocks_per_page + 10);
+        for p in ptrs {
+            give(p);
+        }
+    }
+
+    #[test]
+    fn enter_multithreaded_permanently_disables_fast_sole_heap() {
+        cinch_enter_multithreaded();
+        assert_eq!(CINCH_FAST_SOLE_DISABLED.load(Acquire), 1);
+        assert!(CINCH_FAST_SOLE_HEAP_V2.load(Acquire).is_null());
+        sync_fast_sole_heap();
+        assert!(
+            CINCH_FAST_SOLE_HEAP_V2.load(Acquire).is_null(),
+            "sync_fast_sole_heap must never re-enable CINCH_FAST_SOLE_HEAP_V2 once disabled"
+        );
     }
 }

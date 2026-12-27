@@ -1,0 +1,85 @@
+-- Large, single-file blocks can be wider than all other modules combined.
+-- Partition only at real declaration separators in the layout flag column.
+-- Every worker gets a disjoint list. Attributes and block-wide constructs
+-- stay on the ordinary path, as does recovery from an incomplete parse.
+import algebra/semigroup
+import cinch/ast (DFun, DSig, Decl)
+import cinch/parse/decl (parse-block)
+import cinch/parse/token (Fix)
+import cinch/parse/token-soa (TokenTable, declaration-end, token-at, tokens-before)
+import cinch/parse/type (POk, is-punct-t)
+import cinch/soa/index (u64-to-nat-clamped)
+import data/bool
+import data/list (all, length-nat, reverse, split-at)
+import data/list as list
+import data/nat (saturating-sub)
+import data/string (from-bytes, to-bytes)
+import text/lex (LToken, TEOF, TVar, lt-token)
+
+export parse-simple-groups
+
+-- Preserve the actual separator at the end of each non-final group.
+-- That token, not the synthetic block closer, determines its last span.
+#[decreases(end - i)]
+partition-block: TokenTable -> Nat -> Nat -> Nat -> Nat -> list/List (list/List LToken) -> Option (list/List (list/List LToken))
+partition-block table i end start width acc =
+  if i >= end then
+    let final = token-at table 0 : tokens-before table start end [token-at table end]
+    in Some (reverse (final : acc))
+  else case lt-token (token-at table i) of
+    TVar name ->
+      let next = declaration-end table i end in
+      if next <= i then None
+      else if next == end then partition-block table next end start width acc
+      else if not (is-punct-t (lt-token (token-at table next)) ";") then None
+      else if next - start < width then partition-block table (next + 1) end start width acc
+      else
+        let group = token-at table 0 : tokens-before table start (next + 1) [token-at table end]
+        in partition-block table (next + 1) end (next + 1) width (group : acc)
+    _ -> None
+
+simple-declaration: Decl -> Bool
+simple-declaration d = case d of
+  DFun _ _ _ -> True
+  DSig _ _ _ -> True
+  _ -> False
+
+#[diverges]
+parse-pair: String -> list/List (String, Fix) -> Nat -> list/List (list/List LToken) %1 -> list/List (list/List LToken) %1 -> Option (list/List Decl)
+parse-pair text fix count left right =
+  case parBoth (\() -> parse-groups text fix (count / 2) left)
+               (\() -> parse-groups text fix (saturating-sub count (count / 2)) right) of
+    (Some a, Some b) -> Some (a <> b)
+    _ -> None
+
+#[diverges]
+parse-groups: String -> list/List (String, Fix) -> Nat -> list/List (list/List LToken) -> Option (list/List Decl)
+parse-groups text fix count groups = case groups of
+  [] -> None
+  group : [] -> case parse-block group (to-bytes text) fix of
+    POk ds [] | all simple-declaration ds -> Some ds
+    _ -> None
+  _ -> case split-at (count / 2) groups of
+    (left, right) -> parse-pair text fix count left right
+
+parse-simple-groups: TokenTable -> Bytes -> Nat -> list/List (String, Fix) -> Option (list/List Decl, LToken)
+parse-simple-groups table src workers fix =
+  let count = u64-to-nat-clamped table.count in
+  if count < 8192 || workers == 1 then None
+  else
+    let end = count - 2
+        budget = if workers == 0 then 16 else 2 * workers
+        width = count / budget
+        eof = token-at table (count - 1)
+    in case lt-token eof of
+      TEOF | is-punct-t (lt-token (token-at table 0)) "{" && is-punct-t (lt-token (token-at table end)) "}" ->
+        (case partition-block table 1 end 1 (if width < 4096 then 4096 else width) [] of
+          Some groups -> case groups of
+            _ : _ : _ -> case from-bytes src of
+              Some text -> case parse-groups text fix (length-nat groups) groups of
+                Some ds -> Some (ds, eof)
+                None -> None
+              None -> None
+            _ -> None
+          None -> None)
+      _ -> None

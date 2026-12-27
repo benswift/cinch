@@ -1,0 +1,326 @@
+-- Ownership across function boundaries. A restricted argument is pending
+-- until the receiving equation runs. Neither capturing it in an ordinary
+-- closure nor interrupting evaluation of a later argument is a transfer.
+import algebra/semigroup
+import cinch/core/syntax (
+  CApply, CArgument, CIf, CLocal, CPAs, CPVar, CPWild, CQualifiedUse, CUse, CoreConstructor,
+  CoreData, CorePattern, CoreTerm, core-constructor-fields, core-data-constructors,
+  core-data-params, core-effects, core-type
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/type (
+  arrow-shape, closure-parts, deferral-parts, qualified-closure, strip-via, substitute-bound
+)
+import cinch/type/subst (borrow-type-parts, refinement-view)
+import cinch/type/syntax (
+  ArrowUsage, KType, Quant, UApp, UArg, UCon, UFun, UFunEff, UPi, UProofFun, URefine, URigid,
+  UTuple, UType, UUsageArrow, UsageAffine, UsageMany, UsageOne, arrow-usage-text
+)
+import cinch/typing/context (
+  ResumingContext, TypingContext, context-has-type-mults, context-type-mult, empty-row,
+  interrupts-usage, local-use-count, usage-detail, use-count-fits
+)
+import cinch/typing/mult (contains-closure, join-runtime-usage, usage-at-least-as-strict)
+import cinch/usage (usage-fields-for)
+import data/bool (not)
+import data/hash-map as hash-map
+import data/list (concat-map, length-nat, map)
+import data/list as list
+import data/option (None, Option, Some)
+import text/lex/token (Span)
+
+export track-captures, restrictions, call-error, tuple-error, bind-partial, escape-error, bind-parameter, closure-error
+
+-- The domain of a restricted arrow can carry abstract owned payloads.
+-- A type variable behind a borrow or a computation, or a phantom type
+-- parameter of a known data declaration (e.g. `ColBuilder idx a %1`),
+-- is not such an owned payload.
+#[diverges]
+payload-base: UType -> UType
+payload-base ty = case refinement-view (strip-via ty) of
+  URefine _ _ carrier _ -> payload-base carrier
+  other -> other
+
+#[diverges]
+payload-spine: UType -> list/List UType -> (UType, list/List UType)
+payload-spine ty args = case payload-base ty of
+  UApp f x -> payload-spine f (x : args)
+  other -> (other, args)
+
+payload-actual-pairs: list/List Quant -> list/List UType -> list/List (Nat, UType)
+payload-actual-pairs qs args = case (qs, args) of
+  (q : rest, a : more) -> ((q: Quant).id, a) : payload-actual-pairs rest more
+  _ -> []
+
+#[diverges]
+payload-mentions-rigid: UType -> Bool
+payload-mentions-rigid raw-ty =
+  let ty = payload-base raw-ty in
+  case (borrow-type-parts ty, deferral-parts ty) of
+    (None, None) -> case ty of
+      URigid _ _ _ KType -> True
+      UTuple fields -> payload-mentions-rigid fields
+      UArg first rest -> payload-mentions-rigid first || payload-mentions-rigid rest
+      UApp f x -> payload-mentions-rigid f || payload-mentions-rigid x
+      _ -> False
+    _ -> False
+
+#[diverges]
+same-payload-type: UType -> UType -> Bool
+same-payload-type left right =
+  case (payload-base left, payload-base right) of
+    (UCon a _, UCon b _) -> a == b
+    (URigid a _ _ _, URigid b _ _ _) -> a == b
+    (UApp f1 x1, UApp f2 x2) -> same-payload-type f1 f2 && same-payload-type x1 x2
+    (UTuple a, UTuple b) -> same-payload-type a b
+    (UArg h1 t1, UArg h2 t2) -> same-payload-type h1 h2 && same-payload-type t1 t2
+    _ -> False
+
+seen-payload-type: UType -> list/List UType -> Bool
+seen-payload-type needle seen = case seen of
+  [] -> False
+  first : rest -> same-payload-type needle first || seen-payload-type needle rest
+
+#[diverges]
+payloads-list: TypingContext -> Nat -> ArrowUsage -> list/List UType -> list/List UType -> list/List (Nat, ArrowUsage) -> (list/List UType, list/List (Nat, ArrowUsage))
+payloads-list context fuel usage seen items acc = case items of
+  [] -> (seen, acc)
+  first : rest ->
+    let (seen1, found) = payloads-step context fuel usage seen first
+    in payloads-list context fuel usage seen1 rest (acc <> found)
+
+#[diverges]
+payloads-step: TypingContext -> Nat -> ArrowUsage -> list/List UType -> UType -> (list/List UType, list/List (Nat, ArrowUsage))
+payloads-step context fuel usage seen raw-ty =
+  if fuel == 0 || not (payload-mentions-rigid raw-ty) then (seen, [])
+  else
+    let ty = payload-base raw-ty in
+    if seen-payload-type ty seen then (seen, [])
+    else
+      let seen0 = ty : seen in
+      case (borrow-type-parts ty, deferral-parts ty) of
+        (None, None) -> case ty of
+          URigid id _ _ KType -> (seen0, [(id, usage)])
+          UTuple fields -> payloads-step context (fuel - 1) usage seen0 fields
+          UArg first rest ->
+            let
+              (seen1, a) = payloads-step context (fuel - 1) usage seen0 first
+              (seen2, b) = payloads-step context (fuel - 1) usage seen1 rest
+            in (seen2, a <> b)
+          UApp _ _ ->
+            let (head, args) = payload-spine ty []
+                next-fuel = fuel - 1
+            in case head of
+              UCon name _ -> case hash-map/lookup name (context.data-map) of
+                Some d ->
+                  if length-nat args == length-nat (core-data-params d) then
+                    case core-data-constructors d of
+                      [] -> (case hash-map/lookup name (context.usage) of
+                        Some shape -> (case usage-fields-for shape args of
+                          Some fields -> payloads-list context next-fuel usage seen0 fields []
+                          None -> payloads-list context next-fuel usage seen0 args [])
+                        None -> payloads-list context next-fuel usage seen0 args [])
+                      ctors ->
+                        let pairs = payload-actual-pairs (core-data-params d) args
+                            ctor-fields = concat-map (\c -> map (substitute-bound pairs) (core-constructor-fields c)) ctors
+                        in payloads-list context next-fuel usage seen0 ctor-fields []
+                  else payloads-list context next-fuel usage seen0 args []
+                None -> (case hash-map/lookup name (context.usage) of
+                  Some shape -> (case usage-fields-for shape args of
+                    Some fields -> payloads-list context next-fuel usage seen0 fields []
+                    None -> payloads-list context next-fuel usage seen0 args [])
+                  None -> payloads-list context next-fuel usage seen0 args [])
+              _ ->
+                let
+                  (seen1, h-res) = payloads-step context next-fuel usage seen0 head
+                  (seen2, a-res) = payloads-list context next-fuel usage seen1 args []
+                in (seen2, h-res <> a-res)
+          _ -> (seen0, [])
+        _ -> (seen0, [])
+
+payloads: TypingContext -> ArrowUsage -> UType -> list/List (Nat, ArrowUsage)
+payloads context usage ty =
+  let (_, found) = payloads-step context 16 usage [] ty
+  in found
+
+#[diverges]
+restrictions: TypingContext -> UType -> list/List (Nat, ArrowUsage)
+restrictions context ty =
+  let collect = \dom rest -> case ty of
+        UUsageArrow UsageOne _ -> payloads context UsageOne dom <> restrictions context rest
+        UUsageArrow UsageAffine _ -> payloads context UsageAffine dom <> restrictions context rest
+        _ -> restrictions context rest
+  in case arrow-shape ty of
+    UFun dom rest -> collect dom rest
+    UFunEff dom row rest -> collect dom rest
+    UPi id name dom row rest -> collect dom rest
+    UProofFun prop row rest -> restrictions context rest
+    _ -> []
+
+function-result: UType -> Bool
+function-result ty = if qualified-closure ty then False else case arrow-shape ty of
+  UFun _ _ -> True
+  UFunEff _ _ _ -> True
+  UPi _ _ _ _ _ -> True
+  _ -> False
+
+-- Scalar types are normally unrestricted, but a binder may promise
+-- exactly one use or at most one use of a particular scalar.
+with-binder: TypingContext -> Nat -> ArrowUsage -> TypingContext
+with-binder context id usage = case usage of
+  UsageOne -> TypingContext { ..context, capture-binders = (id, usage) : (context.capture-binders) }
+  UsageAffine -> TypingContext { ..context, capture-binders = (id, usage) : (context.capture-binders) }
+  _ -> context
+
+bind-parameter: TypingContext -> UType -> CorePattern -> TypingContext
+bind-parameter context function pat = case function of
+  UUsageArrow usage _ -> (case pat of
+    CPVar _ _ id _ -> with-binder context id usage
+    CPAs _ _ id _ (CPWild _ _) -> with-binder context id usage
+    _ -> context)
+  _ -> context
+
+binder-usage: Nat -> list/List (Nat, ArrowUsage) -> ArrowUsage
+binder-usage id bindings = case bindings of
+  [] -> UsageMany
+  (key, usage) : rest -> if id == key then usage else binder-usage id rest
+
+declared-usage: TypingContext -> CoreTerm -> ArrowUsage
+declared-usage context term = case term of
+  CLocal _ _ id _ _ -> binder-usage id (context.capture-binders)
+  CIf _ _ _ yes no -> join-runtime-usage (declared-usage context yes) (declared-usage context no)
+  _ -> UsageMany
+
+capture-usage: TypingContext -> CoreTerm -> ArrowUsage
+capture-usage context x = join-runtime-usage (declared-usage context x) (context-type-mult context (core-type x))
+
+-- A use restriction belongs to the closure value. The next arrow still
+-- describes the next argument. Moving a local transfers both the bound
+-- and how many arguments remain before the original equation runs.
+local-capture: Nat -> list/List (Nat, Option Nat, ArrowUsage) -> (Option Nat, ArrowUsage)
+local-capture id bindings = case bindings of
+  [] -> (None, UsageMany)
+  (key, left, usage) : rest -> if id == key then (left, usage) else local-capture id rest
+
+escape: Span -> ArrowUsage -> Option (Span, String)
+escape sp usage = case usage of
+  UsageMany -> None
+  _ -> Some (sp, "multiplicity " <> arrow-usage-text usage <> ": a restricted partial application cannot escape as a reusable function")
+
+escape-error: TypingContext -> Span -> Nat -> Option (Span, String)
+escape-error context sp id =
+  let (_, usage) = local-capture id (context.partials)
+  in escape sp usage
+
+-- An effectful arrow executes at that step. For pure calls the equation
+-- arity, when known, distinguishes a returned function from a partial call.
+#[diverges]
+pending: TypingContext -> CoreTerm -> (Option Nat, ArrowUsage)
+pending context term = case term of
+  _ | qualified-closure (core-type term) -> (case closure-parts (core-type term) of
+    Some (usage, _) -> (Some 1, usage)
+    None -> (None, UsageMany))
+  CLocal _ _ id _ _ -> local-capture id (context.partials)
+  CIf _ _ _ yes no ->
+    let (a, u) = pending context yes
+        (b, v) = pending context no
+        left = case (u, v) of
+          (UsageMany, _) -> b
+          (_, UsageMany) -> a
+          _ -> if a == b then a else None
+    in (left, join-runtime-usage u v)
+  CUse _ _ (GlobalSymbol name) _ _ -> (hash-map/lookup name (context.arities), UsageMany)
+  CQualifiedUse _ _ (GlobalSymbol name) _ _ _ -> (hash-map/lookup name (context.arities), UsageMany)
+  -- The call consumes f's environment, but can still leave x pending
+  -- in the next (ordinary) arrow if f was itself a partial application.
+  CApply _ _ f x | qualified-closure (core-type f) -> (None, capture-usage context x)
+  CApply _ _ f x ->
+    let (left, held) = pending context f
+        next = join-runtime-usage held (capture-usage context x)
+    in case left of
+      Some 1 -> (None, UsageMany)
+      Some n | n > 1 -> (Some (n - 1), next)
+      _ -> (None, next)
+  _ -> (None, UsageMany)
+
+-- A value can move to a stricter call bound. One application may
+-- discharge a capture only when it reaches the original equation.
+closure-error: TypingContext -> Span -> UType -> CoreTerm -> Option (Span, String)
+closure-error context sp ty value = case closure-parts ty of
+  Some (bound, _) ->
+    let (left, held) = pending context value
+        residual = case arrow-shape (core-type value) of
+          UFun _ result -> function-result result
+          UPi _ _ _ _ result -> function-result result
+          _ -> False
+    in if not (usage-at-least-as-strict bound held) then
+      Some (sp, "multiplicity " <> arrow-usage-text held <> ": a closure that captures this value cannot be used as " <> arrow-usage-text bound)
+    else (case (held, left) of
+      (UsageMany, _) -> None
+      (_, Some 1) -> None
+      _ | residual -> Some (sp, "a restricted partial application needs a qualified closure at every remaining step")
+      _ -> None)
+  None -> None
+
+-- Strict local bindings have a complete continuation, including
+-- exceptional exits, so they can infer a bound without an annotation.
+bind-partial: TypingContext -> Span -> Nat -> CoreTerm -> CoreTerm -> (TypingContext, Option (Span, String))
+bind-partial context sp id rhs body =
+  let alias = with-binder context id (declared-usage context rhs) in
+  if function-result (core-type rhs) && (track-captures context || captures-closure rhs) then
+    let (left, usage) = pending context rhs in
+    case usage of
+      UsageMany -> (alias, None)
+      _ ->
+        let bound = TypingContext { ..alias, partials = (id, left, usage) : (context.partials) }
+            count = local-use-count bound id body
+            limit = case usage of UsageOne -> "exactly once"; _ -> "at most once"
+            problem = if use-count-fits usage count then None else
+              Some (sp, "multiplicity " <> arrow-usage-text usage <> ": partial application must be used " <> limit <> " on every path" <> usage-detail count)
+        in (bound, problem)
+  else (alias, None)
+
+interrupted: Span -> Option (Span, String)
+interrupted sp = Some (sp, "multiplicity %1: an earlier linear argument cannot stay live across an aborting argument. Evaluate the fallible argument first")
+
+-- A tuple uses the same left-to-right evaluation as a constructor call.
+tuple-error: TypingContext -> Bool -> CoreTerm -> Option (Span, String)
+tuple-error context held terms = case terms of
+  CArgument sp value rest ->
+    if held && interrupts-usage (ResumingContext context empty-row) (core-effects value) then interrupted sp
+    else
+      let linear = case context-type-mult context (core-type value) of UsageOne -> True; _ -> False
+      in tuple-error context (held || linear) rest
+  _ -> None
+
+captures-closure: CoreTerm -> Bool
+captures-closure term = case term of
+  CApply _ _ f x -> contains-closure (core-type x) || captures-closure f
+  CIf _ _ _ a b -> captures-closure a || captures-closure b
+  _ -> False
+
+track-captures: TypingContext -> Bool
+track-captures context = case (context.capture-binders, context.partials) of
+  ([], []) -> context-has-type-mults context
+  _ -> True
+
+call-error: TypingContext -> Span -> Bool -> UType -> CoreTerm -> CoreTerm -> Option (Span, String)
+call-error context sp escaping result f x =
+  let capture = escaping && function-result result
+      interrupts = (case f of
+        CApply _ _ _ _ -> interrupts-usage (ResumingContext context empty-row) (core-effects x)
+        CIf _ _ _ _ _ -> interrupts-usage (ResumingContext context empty-row) (core-effects x)
+        _ | qualified-closure (core-type f) -> interrupts-usage (ResumingContext context empty-row) (core-effects x)
+        CLocal _ _ _ _ _ -> (case context.partials of
+          [] -> False
+          _ -> interrupts-usage (ResumingContext context empty-row) (core-effects x))
+        _ -> False)
+  in if capture || interrupts then
+    let (left, before) = pending context f in
+    case (before, left) of
+      (UsageOne, _) | interrupts -> interrupted sp
+      _ | capture && qualified-closure (core-type f) -> escape sp (capture-usage context x)
+      (_, Some 1) -> None
+      _ | capture -> escape sp (join-runtime-usage before (capture-usage context x))
+      _ -> None
+  else None

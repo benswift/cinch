@@ -7,13 +7,14 @@ use serde_json::Value;
 
 /// Compile and run checks; the exit status is the first failing check, 200 if none.
 fn run(checks: &[String]) {
-    let dir = common::project("textproto", &[
-        ("Text.TextProto.cinch", include_str!("../prelude/Text/TextProto.cinch")),
-        ("Data.Bytes.Build.cinch", include_str!("../prelude/Data/Bytes/Build.cinch")),
-        ("Data.Bytes.Word.cinch", include_str!("../prelude/Data/Bytes/Word.cinch")),
-        ("Text.Hex.cinch", include_str!("../prelude/Text/Hex.cinch")),
-        ("Main.cinch", &format!("{HELPERS}\n  -- | Every check.\n  main :: Int\n  main = first [{}] 0\n", checks.join(",\n    "))),
-    ]);
+    let main = common::cinch_corpus::fill(
+        common::cinch_corpus::source("lib_textproto", "run"),
+        &[
+            ("_n_HELPERS", &(helpers_src()).to_string()),
+            ("_p0", &(checks.join(",\n    ")).to_string()),
+        ],
+    );
+    let dir = common::project("textproto", &[("Main.cinch", &main)]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing check; 200 means every check passed");
     common::cleanup(&dir);
 }
@@ -46,7 +47,7 @@ fn textproto_matches_reference_framing() {
         checks.push(format!("dot-read-case {} {} {}", s(&row["input"]), if row["ok"].as_bool().unwrap() { "True" } else { "False" }, s(&row["output"])));
     }
     for row in f["dot_writes"].as_array().unwrap() {
-        checks.push(format!("hex (dot-encode (input {})) == {}", s(&row["input"]), s(&row["output"])));
+        checks.push(format!("hex (text-proto/dot-encode (input {})) == {}", s(&row["input"]), s(&row["output"])));
     }
     checks.push("header-api ()".into());
     run(&checks);
@@ -55,69 +56,135 @@ fn textproto_matches_reference_framing() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn textproto_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.TextProto", include_str!("../prelude/Text/TextProto.cinch"));
+    common::assert_documented("Text.TextProto", include_str!("../../packages/stdlib/text/text-proto.cinch"));
+}
+
+/// Exhaustively verify `MimeHeaderFramingMachine` and its `AbstractHeaderBodyBoundary` refinement
+/// over the live `Text.TextProto` kernel (`should-continue-line`, `step-mime-line`, `mime-next-phase`)
+/// strictly uncapped (`model_fail_on_capped = true` / `CINCH_MODEL_FAIL_ON_CAPPED=1`) on both seed and Stage 3.
+#[test]
+fn mime_header_framing_machine_verifies_uncapped() {
+    use cinch::check::StageMode;
+    use cinch::core::TargetProfile;
+    use cinch::driver::{DriverOptions, Mode};
+
+    let spec = common::cinch_corpus::source("lib_textproto", "mime_header_framing_machine_verifies_uncapped");
+    let dir = common::project(
+        "textproto_framing_machine",
+        &[
+            ("text/text-proto.cinch", include_str!("../../packages/stdlib/text/text-proto.cinch")),
+            ("Main.cinch", spec),
+        ],
+    );
+    let mut strict_opts = DriverOptions::default();
+    strict_opts.model_fail_on_capped = true;
+    common::drive_with_profile_opts(
+        Mode::Check,
+        StageMode::Refresh,
+        &dir,
+        "Main.cinch",
+        None,
+        &TargetProfile::native(),
+        &strict_opts,
+    )
+    .expect("MimeHeaderFramingMachine must verify uncapped with zero violations");
+
+    let manifest_path = dir.join("build/Main.manifest.json");
+    if manifest_path.exists() {
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read Main.manifest.json");
+        for needle in [
+            "\"contract\":\"noBodyLineEverAbsorbedAsHeader\"",
+            "\"contract\":\"donePhaseAbsorbing\"",
+            "\"contract\":\"errorPhaseAbsorbing\"",
+            "refines MimeHeaderFramingMachine AbstractHeaderBodyBoundary",
+            "0 violations",
+        ] {
+            assert!(
+                manifest.contains(needle),
+                "expected {needle} in model manifest:\n{manifest}"
+            );
+        }
+        assert!(
+            !manifest.contains("CAPPED"),
+            "MimeHeaderFramingMachine must never be capped:\n{manifest}"
+        );
+    }
+    common::cleanup(&dir);
+}
+
+/// Negative mutation tests verifying that breaking any real framing guard in `Text.TextProto`
+/// is statically disproved at compile time (both by attached `by bv_decide` proofs and by
+/// `MimeHeaderFramingMachine`).
+#[test]
+fn textproto_framing_proofs_reject_guard_mutations() {
+    let real_src = include_str!("../../packages/stdlib/text/text-proto.cinch");
+    let consumer = common::cinch_corpus::source("lib_textproto", "mime_header_framing_machine_verifies_uncapped");
+
+    let mutations: &[(&str, &str, &str)] = &[
+        // 1. Reintroduce the reported bug: allow empty lines (`first-len == 0`) to continue!
+        (
+            "empty-line-continues",
+            "gt-i64 first-len 0 && has-next && blank-u8 next-byte",
+            "ge-i64 first-len 0 && has-next && blank-u8 next-byte",
+        ),
+        // 2. Allow blank lines (`line-len == 0`) to fall through `step-mime-line` instead of ending headers!
+        (
+            "blank-line-falls-through",
+            "else if le-i64 line-len 0 then mime-act-done",
+            "else if lt-i64 line-len 0 then mime-act-done",
+        ),
+        // 3. Allow initial header lines starting with whitespace (`mime-phase-start`) to fold!
+        (
+            "initial-fold-accepted",
+            "if eq-u8 phase mime-phase-field then mime-act-continue",
+            "if ge-u8 phase mime-phase-start then mime-act-continue",
+        ),
+        // 4. Allow colon-less non-continuation lines to begin a header field (colon smuggling)!
+        (
+            "missing-colon-accepted",
+            "else if has-colon then mime-act-begin",
+            "else if eq-u8 phase phase then mime-act-begin",
+        ),
+    ];
+
+    for &(tag, from, to) in mutations {
+        assert_eq!(
+            real_src.matches(from).count(),
+            1,
+            "{tag}: expected unique live guard `{from}` in text/text-proto.cinch"
+        );
+        let mutated = real_src.replacen(from, to, 1);
+        let dir = common::project(
+            &format!("textproto_mut_{tag}"),
+            &[
+                ("text/text-proto.cinch", &mutated),
+                ("Main.cinch", consumer),
+            ],
+        );
+        let err = common::check(&dir, "Main.cinch")
+            .expect_err(&format!("{tag}: mutated guard must fail compile-time verification"));
+        common::cleanup(&dir);
+        assert!(
+            err.contains("bv_decide")
+                || err.contains("disproved")
+                || err.contains("counterexample")
+                || err.contains("violation"),
+            "{tag}: expected formal proof / model disproof diagnostic, got:\n{err}"
+        );
+    }
 }
 
 /// Checked consumer helpers.
-const HELPERS: &str = r#"-- | Reference text-protocol vector consumers.
-module Main where
-  import Text.TextProto
-  import Text.Hex
-  -- | Parse recorded bytes.
-  input :: String -> Bytes
-  input t = case hex-decode t of Ok b -> b; Err e -> bytes-new 0
-  -- | Hex of bytes.
-  hex :: Bytes -> String
-  hex b = hex-encode b
-  -- | Canonical key.
-  canonical-case :: String -> String -> Bool
-  canonical-case key expected = hex (canonical-header-key (input key)) == expected
-  -- | Header block: success with exactly the expected fields (any order) and remaining bytes, or failure.
-  header-case :: String -> Bool -> List (String, List String) -> String -> Bool
-  header-case block ok fields rest = case read-mime-header (input block) 0 of
-    Err e -> not ok
-    Ok (header, next) -> ok && list-length (header-keys header) == list-length fields && all-fields header fields
-      && hex (suffix (input block) next) == rest
-  -- | Every expected field has exactly its values.
-  all-fields :: MimeHeader -> List (String, List String) -> Bool
-  all-fields header fields = case fields of
-    Nil -> True
-    Cons field rest -> case field of (key, values) -> same-values (header-values header (input key)) values && all-fields header rest
-  -- | Value lists equal in order.
-  same-values :: List Bytes -> List String -> Bool
-  same-values actual expected = case (actual, expected) of
-    (Nil, Nil) -> True
-    (Cons a more, Cons e es) -> hex a == e && same-values more es
-    other -> False
-  -- | Bytes from an offset.
-  suffix :: Bytes -> Nat -> Bytes
-  suffix b i = if i <= bytes-len b then let out = bytes-new (bytes-len b - i) in let c = bytes-copy-range out b 0 i (bytes-len b - i) in out else bytes-new 0
-  -- | Status line or response.
-  code-case :: String -> Nat -> Bool -> Bool -> Nat -> String -> Bool
-  code-case text expected multi ok code message =
-    case (if multi then read-response (input text) 0 expected else read-code-line (input text) 0 expected) of
-      Ok (c, m, next) -> ok && c == code && hex m == message
-      Err e -> not ok
-  -- | Dot decoding.
-  dot-read-case :: String -> Bool -> String -> Bool
-  dot-read-case text ok output = case read-dot-bytes (input text) 0 of
-    Ok (body, next) -> ok && hex body == output
-    Err e -> not ok
-  -- | Header construction, lookup, replacement, deletion and rendering.
-  header-api :: Unit -> Bool
-  header-api unit =
-    let h0 = header-add (header-add (header-add mime-header (string-to-bytes "content-type") (string-to-bytes "a")) (string-to-bytes "X-Id") (string-to-bytes "1")) (string-to-bytes "CONTENT-TYPE") (string-to-bytes "b") in
-    let h1 = header-set h0 (string-to-bytes "x-id") (string-to-bytes "2") in
-    let h2 = header-delete h1 (string-to-bytes "Content-Type") in
-    list-length (header-values h0 (string-to-bytes "Content-Type")) == 2
-      && (case header-get h1 (string-to-bytes "X-ID") of Some v -> text v == "2"; None -> False)
-      && list-length (header-keys h2) == 1
-      && text (render-header h0) == "Content-Type: a\r\nContent-Type: b\r\nX-Id: 1\r\n\r\n"
-      && text (trim-bytes (string-to-bytes " \t x y \r\n")) == "x y"
-  -- | Bytes as text, or empty text for invalid UTF-8.
-  text :: Bytes -> String
-  text b = case string-from-bytes b of Some t -> t; None -> ""
-  -- | Index of the first failing check, or 200 when all pass.
-  first :: List Bool -> Int -> Int
-  first values i = case values of Nil -> 200; Cons x rest -> if x then first rest (i + 1) else i
-"#;
+/// End-to-end Stage 3 + Seed execution test covering `Text.TextProto` and `Effect.TextProto`
+/// obs-fold blank-line smuggling, continuation-colon smuggling, and zero-reverse-consing codecs.
+#[test]
+fn textproto_obs_fold_smuggling_runs() {
+    let main = common::cinch_corpus::source("lib_textproto", "textproto_obs_fold_smuggling");
+    let dir = common::project("textproto_obs_fold", &[("Main.cinch", main)]);
+    assert_eq!(common::run(&dir, "Main.cinch"), 0);
+    common::cleanup(&dir);
+}
+
+fn helpers_src() -> &'static str {
+    common::cinch_corpus::source("lib_textproto", "helpers")
+}

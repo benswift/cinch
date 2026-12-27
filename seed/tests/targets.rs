@@ -28,7 +28,9 @@ const AARCH64_DARWIN_LAYOUT: &str =
     "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128";
 
 /// A two-line module: enough for `check`, `emit-ir`, and `build`.
-const TRIVIAL: &str = "module Main where\n  main :: Int\n  main = 0\n";
+fn trivial_src() -> &'static str {
+    common::cinch_corpus::source("targets", "trivial")
+}
 
 /// A module that reaches the Linux syscall layer, so the emitted IR carries
 /// the `asm` bodies the target selects. `sys-o-rdonly` names the module
@@ -38,29 +40,16 @@ const TRIVIAL: &str = "module Main where\n  main :: Int\n  main = 0\n";
 /// never run: the body is what this asserts on. It goes through
 /// `sys-open-read`, because a whole-program build emits only the units an
 /// entry point reaches and the constant `sys-o-rdonly` alone folds away.
-const SYS: &str = "\
-module Main where
-  import Prim.Sys.Linux
-
-  main :: Unit ->{IO r} Int
-  main u = with (io = newIO ()) in
-    case sys-open-read \"\" of
-      _ -> 0
-";
+fn sys_src() -> &'static str {
+    common::cinch_corpus::source("targets", "sys")
+}
 
 /// A module that runs a transaction, so the emitted IR carries the atomic
 /// operations and the two architecture-gated bodies of `Effect.Stm` (the
 /// spin hint and the cycle counter).
-const STM: &str = "\
-module Main where
-  import Effect.Stm
-
-  main :: Unit ->{STM, Diverge} Int
-  main u =
-    let t = tvar-new-io (41 :: Nat) in
-    case atomically (tvar-modify t (\\x -> x + 1)) of
-      _ -> if tvar-read-io t == 42 then 0 else 1
-";
+fn stm_src() -> &'static str {
+    common::cinch_corpus::source("targets", "stm")
+}
 
 /// An AArch64 target distinct from the host, for cross-link and execution refusals.
 fn foreign_arm_triple() -> &'static str {
@@ -138,27 +127,45 @@ fn archive_with(object: &[u8]) -> Vec<u8> {
 
 #[test]
 fn every_supported_triple_builds_a_profile_from_the_triple_alone() {
+    assert_eq!(SUPPORTED_TARGETS.len(), 38, "all 36 Go-matrix targets (excl. Plan 9) + wasm32 + wasm64");
     for triple in SUPPORTED_TARGETS {
         let p = profile(triple);
         assert_eq!(&p.triple, triple, "the profile carries the requested triple");
         assert_eq!(p.name, *triple, "the store key names the target, not the host");
-        // wasm32 is the one 32-bit target in the table; every other
-        // triple is 64-bit. The word comes from the triple, never from
-        // the host, which is what this test is about.
-        let words = if triple.starts_with("wasm32") { 32 } else { 64 };
+        let words = if matches!(
+            p.arch.as_str(),
+            "wasm32" | "i386" | "i686" | "arm" | "armv6" | "armv7" | "mips" | "mipsel"
+        ) {
+            32
+        } else {
+            64
+        };
         assert_eq!(p.word_size, words, "{triple} carries the word width its triple names");
-        let endian = if triple.starts_with("powerpc64-") { "big" } else { "little" };
+        let endian = if matches!(p.arch.as_str(), "powerpc64" | "s390x" | "mips" | "mips64") {
+            "big"
+        } else {
+            "little"
+        };
         assert_eq!(p.endian, endian, "{triple} carries the byte order its triple names");
         assert!(!p.os.is_empty() && !p.arch.is_empty() && !p.libc.is_empty());
     }
-    // The components come from the triple: one host, two operating systems
-    // and two architectures, and neither set is this host's own answer.
+    // Spot-check components across OS families.
     let linux = profile("x86_64-unknown-linux-gnu");
     assert_eq!((linux.os.as_str(), linux.arch.as_str(), linux.libc.as_str()), ("linux", "x86_64", "glibc"));
     let darwin = profile("aarch64-apple-darwin");
     assert_eq!((darwin.os.as_str(), darwin.arch.as_str(), darwin.libc.as_str()), ("darwin", "aarch64", "libSystem"));
-    assert_eq!(profile("x86_64-apple-darwin").arch, "x86_64");
-    assert_eq!(profile("aarch64-unknown-linux-gnu").arch, "aarch64");
+    let freebsd = profile("aarch64-unknown-freebsd");
+    assert_eq!((freebsd.os.as_str(), freebsd.arch.as_str(), freebsd.libc.as_str()), ("freebsd", "aarch64", "libc"));
+    let openbsd = profile("riscv64-unknown-openbsd");
+    assert_eq!((openbsd.os.as_str(), openbsd.arch.as_str(), openbsd.libc.as_str()), ("openbsd", "riscv64", "libc"));
+    let illumos = profile("x86_64-unknown-illumos");
+    assert_eq!((illumos.os.as_str(), illumos.arch.as_str(), illumos.libc.as_str()), ("illumos", "x86_64", "libc"));
+    let solaris = profile("x86_64-pc-solaris");
+    assert_eq!((solaris.os.as_str(), solaris.arch.as_str(), solaris.libc.as_str()), ("solaris", "x86_64", "libc"));
+    let win = profile("aarch64-pc-windows-msvc");
+    assert_eq!((win.os.as_str(), win.arch.as_str(), win.libc.as_str()), ("windows", "aarch64", "msvcrt"));
+    let aix = profile("powerpc64-ibm-aix");
+    assert_eq!((aix.os.as_str(), aix.arch.as_str(), aix.libc.as_str()), ("aix", "powerpc64", "libc"));
 }
 
 #[test]
@@ -206,7 +213,7 @@ fn the_host_triple_is_accepted_and_keeps_the_host_profile() {
 
 #[test]
 fn the_emitted_module_names_the_target_and_its_datalayout() {
-    let arm = emit("sys-arm", SYS, &profile("aarch64-unknown-linux-gnu"));
+    let arm = emit("sys-arm", sys_src(), &profile("aarch64-unknown-linux-gnu"));
     assert!(
         arm.contains("target triple = \"aarch64-unknown-linux-gnu\""),
         "the module names the target triple: {arm}"
@@ -219,7 +226,7 @@ fn the_emitted_module_names_the_target_and_its_datalayout() {
     assert!(arm.contains("svc #0"), "the aarch64 trap instruction: {arm}");
     assert!(!arm.contains("mov rax"), "no x86_64 body survived: {arm}");
 
-    let x86 = emit("sys-x86", SYS, &profile("x86_64-unknown-linux-gnu"));
+    let x86 = emit("sys-x86", sys_src(), &profile("x86_64-unknown-linux-gnu"));
     assert!(
         x86.contains("target triple = \"x86_64-unknown-linux-gnu\""),
         "the module names the target triple: {x86}"
@@ -240,8 +247,8 @@ fn the_emitted_module_names_the_target_and_its_datalayout() {
 fn the_target_gated_bodies_assemble_for_each_architecture() {
     for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
         let target = profile(triple);
-        assemble(&format!("asm-sys-{triple}"), &emit("asm-sys", SYS, &target), triple);
-        let stm = emit("asm-stm", STM, &target);
+        assemble(&format!("asm-sys-{triple}"), &emit("asm-sys", sys_src(), &target), triple);
+        let stm = emit("asm-stm", stm_src(), &target);
         let (hint, counter) = if triple.starts_with("x86_64") {
             ("\"pause\"", "\"rdtsc\"")
         } else {
@@ -255,7 +262,7 @@ fn the_target_gated_bodies_assemble_for_each_architecture() {
 
 #[test]
 fn a_darwin_target_emits_a_macho_datalayout() {
-    let ir = emit("trivial-arm-darwin", TRIVIAL, &profile("aarch64-apple-darwin"));
+    let ir = emit("trivial-arm-darwin", trivial_src(), &profile("aarch64-apple-darwin"));
     assert!(ir.contains("target triple = \"aarch64-apple-darwin\""), "{ir}");
     assert!(
         ir.contains(&format!("target datalayout = \"{AARCH64_DARWIN_LAYOUT}\"")),
@@ -268,7 +275,7 @@ fn a_darwin_target_emits_a_macho_datalayout() {
 
 #[test]
 fn a_cross_build_without_a_runtime_archive_names_what_is_missing() {
-    let dir = write_project("cross-no-archive", TRIVIAL);
+    let dir = write_project("cross-no-archive", trivial_src());
     let out = dir.join("prog");
     let opts = DriverOptions {
         target: Some(foreign_arm_triple().to_owned()),
@@ -292,7 +299,7 @@ fn a_cross_build_without_a_runtime_archive_names_what_is_missing() {
 
 #[test]
 fn a_runtime_archive_that_is_absent_is_named_by_path() {
-    let dir = write_project("cross-absent-archive", TRIVIAL);
+    let dir = write_project("cross-absent-archive", trivial_src());
     let missing = dir.join("nope").join("libcinchruntime.a");
     let opts = DriverOptions {
         target: Some(foreign_arm_triple().to_owned()),
@@ -309,7 +316,7 @@ fn a_runtime_archive_that_is_absent_is_named_by_path() {
 
 #[test]
 fn a_runtime_archive_of_the_wrong_architecture_is_named_as_such() {
-    let dir = write_project("cross-wrong-archive", TRIVIAL);
+    let dir = write_project("cross-wrong-archive", trivial_src());
     // A well-formed archive whose one member is an x86_64 Mach-O object,
     // offered for an AArch64 target.
     let mut object = vec![0u8; 32];
@@ -333,7 +340,7 @@ fn a_runtime_archive_of_the_wrong_architecture_is_named_as_such() {
 
 #[test]
 fn run_refuses_a_foreign_target_and_says_why() {
-    let dir = write_project("cross-run", TRIVIAL);
+    let dir = write_project("cross-run", trivial_src());
     let opts = DriverOptions {
         target: Some(foreign_arm_triple().to_owned()),
         ..DriverOptions::default()
@@ -351,7 +358,7 @@ fn run_refuses_a_foreign_target_and_says_why() {
 
 #[test]
 fn the_artifact_manifest_records_the_target_of_a_cross_check() {
-    let dir = write_project("cross-manifest", TRIVIAL);
+    let dir = write_project("cross-manifest", trivial_src());
     let opts = DriverOptions {
         target: Some("aarch64-unknown-linux-gnu".to_string()),
         ..DriverOptions::default()
@@ -388,4 +395,162 @@ fn the_package_store_key_moves_with_the_target() {
         cinch::store::package_key_for(pkg, &sources, &TargetProfile::native(), &[]),
         "a cross target is not the host's entry"
     );
+}
+
+/// Assemble emitted LLVM IR to a native object file for any target triple using
+/// `llc -filetype=obj` (which supports all 40 triples without host cc-wrapper flags).
+fn assemble_llc(name: &str, ir: &str, triple: &str) {
+    let dir = write_project(name, "");
+    let ll = dir.join("out.ll");
+    let obj = dir.join("out.o");
+    std::fs::write(&ll, ir).expect("write IR");
+    let out = std::process::Command::new("llc")
+        .arg("-filetype=obj")
+        .arg(format!("-mtriple={triple}"))
+        .arg(&ll)
+        .arg("-o")
+        .arg(&obj)
+        .output()
+        .expect("run llc");
+    assert!(
+        out.status.success(),
+        "{name}: llc refused the {triple} module:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta = std::fs::metadata(&obj).expect("object file written");
+    assert!(meta.len() > 0, "{name}: empty object file for {triple}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A program that exercises the target-selected `Prim.Sys` facade across every
+/// OS and architecture in the matrix.
+fn sys_facade_src() -> &'static str {
+    common::cinch_corpus::source("targets", "sys_facade")
+}
+
+#[test]
+fn every_supported_triple_emits_prim_sys_ir_and_assembles_to_object() {
+    for triple in SUPPORTED_TARGETS {
+        let p = profile(triple);
+
+        // 1. Whole-program emission includes `Prim.Sys.*` bodies so we can verify
+        //    the exact OS errno symbol / inline asm syscall and assemble it with llc.
+        let ir = emit(&format!("matrix-{triple}"), sys_facade_src(), &p);
+        assert!(
+            ir.contains(&format!("target triple = \"{triple}\"")),
+            "{triple}: missing target triple header"
+        );
+        assert!(
+            ir.contains("target datalayout = \""),
+            "{triple}: missing target datalayout header"
+        );
+
+        // Verify target-specific syscall lowering per OS/arch family.
+        match p.os.as_str() {
+            "darwin" => assert!(ir.contains("@\"__error\""), "{triple}: missing Darwin __error"),
+            "freebsd" | "netbsd" | "dragonfly" => match p.arch.as_str() {
+                "x86_64" => assert!(ir.contains("syscall\\0A jnc 1f"), "{triple}: missing direct BSD x86_64 syscall"),
+                "aarch64" => assert!(ir.contains("svc #0\\0A b.cc 1f"), "{triple}: missing direct BSD aarch64 svc #0"),
+                "i386" => assert!(ir.contains("int $$0x80"), "{triple}: missing direct BSD i386 int 0x80"),
+                "armv7" => assert!(ir.contains("rsbcs r0, r0, #0"), "{triple}: missing direct BSD armv7 svc #0"),
+                other => panic!("unexpected direct BSD arch {other}"),
+            },
+            "openbsd" => assert!(ir.contains("@\"__errno\""), "{triple}: missing OpenBSD libc __errno"),
+            "illumos" | "solaris" => assert!(ir.contains("@\"___errno\""), "{triple}: missing illumos/Solaris ___errno"),
+            "aix" => assert!(ir.contains("@\"_Errno\""), "{triple}: missing AIX _Errno"),
+            "windows" => assert!(ir.contains("@\"_open\"") && ir.contains("@\"_errno\""), "{triple}: missing Windows _open/_errno"),
+            "linux" => match p.arch.as_str() {
+                "x86_64" => assert!(ir.contains("mov rax, 257"), "{triple}: missing x86_64 openat"),
+                "aarch64" => assert!(ir.contains("mov x8, #56"), "{triple}: missing aarch64 openat"),
+                "riscv64" => assert!(ir.contains("li a7, 56"), "{triple}: missing riscv64 openat"),
+                "loongarch64" => assert!(ir.contains("li.d $$r11, 56"), "{triple}: missing loongarch64 openat"),
+                "powerpc64" | "powerpc64le" => assert!(ir.contains("li 0, 286"), "{triple}: missing ppc64 openat"),
+                "s390x" => assert!(ir.contains("lghi %r1, 288"), "{triple}: missing s390x openat"),
+                "i686" => assert!(ir.contains("movl $$295, %eax"), "{triple}: missing i686 openat"),
+                "armv6" => assert!(ir.contains("svc #0") && ir.contains("i32 322"), "{triple}: missing armv6 openat"),
+                "mips" | "mipsel" => assert!(ir.contains("li $$2, 4288"), "{triple}: missing mips32 openat"),
+                "mips64" | "mips64el" => assert!(ir.contains("li $$2, 5247"), "{triple}: missing mips64 openat"),
+                other => panic!("unexpected linux arch {other}"),
+            },
+            "unknown" => {} // wasm32 -> Prim.Sys.Portable
+            other => panic!("unexpected os {other}"),
+        }
+
+        // Assemble the emitted LLVM IR into a real native object file via LLVM's backend!
+        assemble_llc(&format!("llc-{triple}"), &ir, triple);
+
+        // 2. Also verify the selected frontend (Seed or Stage 3 via `run-stage-targets.sh`)
+        //    accepts `--target <triple>` and emits a matching triple + datalayout header.
+        //    Under Stage 3 with a pinned pre-matrix `library-provider`, cross base-library
+        //    materialisation is limited to the pinned provider's triples (host + aarch64-linux).
+        let run_frontend = if std::env::var_os("CINCH_TEST_RUNTIME_ARCHIVE").is_some() {
+            *triple == TargetProfile::native().triple || *triple == "aarch64-unknown-linux-gnu"
+        } else {
+            true
+        };
+        if run_frontend {
+            let dir = write_project(&format!("stage-matrix-{triple}"), trivial_src());
+            let out_ll = dir.join("Main.ll");
+            let opts = DriverOptions {
+                target: Some((*triple).to_string()),
+                ..DriverOptions::default()
+            };
+            common::drive_opts(Mode::EmitIr, &dir, "Main.cinch", Some(out_ll.clone()), &opts)
+                .unwrap_or_else(|e| panic!("{triple}: frontend emit-ir failed: {e}"));
+            let fe_ir = std::fs::read_to_string(&out_ll)
+                .unwrap_or_else(|e| panic!("{triple}: read frontend IR failed: {e}"));
+            assert!(
+                fe_ir.contains(&format!("target triple = \"{triple}\"")),
+                "{triple}: frontend IR missing target triple"
+            );
+            assert!(
+                fe_ir.contains("target datalayout = \""),
+                "{triple}: frontend IR missing target datalayout"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// `wasm64-unknown-unknown` combines 64-bit pointer/Usize widths (`p:64:64`,
+/// `memcpy(..., i64)`) with the freestanding WebAssembly ABI (`define i32 @main()`,
+/// `+tail-call`, no host argv).
+#[test]
+fn wasm64_uses_64bit_usize_and_freestanding_entry() {
+    let src = common::cinch_corpus::source("targets", "wasm64_uses_64bit_usize_and_freestanding_entry");
+    let ir = if std::env::var_os("CINCH_TEST_RUNTIME_ARCHIVE").is_some() {
+        // Under Stage 3 with a pre-matrix pinned `library-provider`, cross base-library
+        // materialisation is limited to the pinned provider's triples; exercise whole-program
+        // check + IR emission + llc assembly directly.
+        emit("wasm64-usize", src, &profile("wasm64-unknown-unknown"))
+    } else {
+        let dir = write_project("wasm64-usize", src);
+        let out_ll = dir.join("Main.ll");
+        let opts = DriverOptions {
+            target: Some("wasm64-unknown-unknown".to_string()),
+            ..DriverOptions::default()
+        };
+        common::drive_opts(Mode::EmitIr, &dir, "Main.cinch", Some(out_ll.clone()), &opts)
+            .expect("wasm64-unknown-unknown accepts 64-bit Usize literal");
+        let ir = std::fs::read_to_string(&out_ll).expect("read wasm64 IR");
+        let _ = std::fs::remove_dir_all(&dir);
+        ir
+    };
+    assert!(
+        ir.contains("target triple = \"wasm64-unknown-unknown\""),
+        "missing wasm64 target triple"
+    );
+    assert!(
+        ir.contains("target datalayout = \"e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\""),
+        "missing wasm64 p:64:64 datalayout"
+    );
+    assert!(
+        ir.contains("define i32 @main()"),
+        "wasm64 should emit 0-arg freestanding main()"
+    );
+    assert!(
+        !ir.contains("declare ptr @memcpy(ptr, ptr, i32)"),
+        "wasm64 should use 64-bit size_t for memcpy, not i32"
+    );
+    assemble_llc("llc-wasm64-usize", &ir, "wasm64-unknown-unknown");
 }

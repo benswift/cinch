@@ -17,6 +17,7 @@ Attributes attach structured metadata to declarations, fields, and parameters wi
   - **Calling convention / FFI:** `#[byval]`, `#[sret]`.
   - **Branch weights & optimization hints:** `#[likely]`, `#[unlikely]`, `#[inline]`, `#[noinline]`, `#[cold]`.
   - **Safety assertions & profiles:** `#[no-alloc]`, `#[alloc "once"]`, `#[recursion "none"|"tail"|"bounded(n)"]`, `#[stack "constant"|"bounded(n)"]`, `#[max-complexity n]`, `#[max-lines n]`, `#[assert-min n]`, `#[checked-params]`, `#[no-macros]`, `#[no-raw-ptr]`, `#[deny-warnings]`, `#[profile "jpl"]`.
+  - **Testing & mutation verification:** `#[test]`, `#[should_fail]`, `#[compile_fail(category, "msg")]`, `#[check_mutations]`, `#[skip_mutations]`, `#[mutator]` (see [`testing-and-mutation.md`](testing-and-mutation.md)).
   - **User / macro attributes:** registered via `macro name attributes (...)` so library macros can inspect and transform annotated declarations hygienically.
 - **Contract visibility:** semantically relevant attributes (`repr`, `capability`, safety assertions) are stored in `.cinchif` and hashed into `iface_hash`; unknown attributes are compile errors rather than silently ignored.
 
@@ -31,7 +32,7 @@ Attributes attach structured metadata to declarations, fields, and parameters wi
 
 ## 3. Identifier and operator conventions
 
-- **Kebab-case identifiers:** hyphens join word characters inside identifiers (`nat-add`, `bytes-len`, `non-empty`), while binary minus requires whitespace separation (`x - y`) and unary negation binds tightly to numeric literals (`-1`).
-- **Tick disambiguation:** single-character `'a'` is a `Char` literal; multi-character or symbol-named `'foo` is an interned `Sym` literal.
+- **Kebab-case identifiers:** hyphens join word characters inside identifiers (`nat/add`, `bytes/len`, `non-empty`), while binary minus requires whitespace separation (`x - y`) and unary negation binds tightly to numeric literals (`-1`).
+- **Tick disambiguation:** single-character `'a'` is a `Char` literal; multi-character or symbol-named `'foo` is an interned `Symbol` literal.
 - **Declaring-module fixity:** operator precedence and associativity are declared in the module that defines the operator and transported in `.cinchif`/`.cpk` interfaces so downstream parsers resolve fixities deterministically before type checking.
 - **Reserved `~`:** `~ x = e` is reserved exclusively for region-scoped memo bindings; irrefutable `~p` argument patterns are intentionally excluded.

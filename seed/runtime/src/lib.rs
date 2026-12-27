@@ -98,7 +98,7 @@
 //!
 //! | bits | field | meaning |
 //! |------|-------|---------|
-//! | 0..40 | `rc`, signed | 0 immortal (static blocks, interned `Sym` cells, `KIND_BYTES_STATIC` buffers); 1 when allocated; > 0 a single-threaded count up to `RC_MAX` (2^39 - 1); `-n` an atomic count of `n`, for a block marked when a task body reached it (changed only by atomic read-modify-writes, never unmarked). A count cannot overflow: the heap is capped below 8 * 2^40 bytes, so no increment needs a check, and there is no sticky state |
+//! | 0..40 | `rc`, signed | 0 immortal (static blocks, interned `Symbol` cells, `KIND_BYTES_STATIC` buffers); 1 when allocated; > 0 a single-threaded count up to `RC_MAX` (2^39 - 1); `-n` an atomic count of `n`, for a block marked when a task body reached it (changed only by atomic read-modify-writes, never unmarked). A count cannot overflow: the heap is capped below 8 * 2^40 bytes, so no increment needs a check, and there is no sticky state |
 //! | 40..48 | `kind: u8` | [`block`]`::KIND_*`: ctor 1, closure 2, dictionary 3, memo 4, knot 5, nat 6, int 7, bytes 8, bytes-static 9, sym 10, code 11, boxed scalar 12, raw 13, array 14, multidimensional array 15, columnar 16, freed 255 (0 is never a live block) |
 //! | 48..64 | `layout: u16` | a constructor block's layout id; a closure's or dictionary's shape index; for every other kind, the payload size in 64-bit words. `0xFFFF` (`LAYOUT_BIG`) is the escape: the word at offset -16 holds an escaped descriptor (the three shaped kinds), or another kind's payload byte size (a payload of at least 0xFFFF words) |
 //!
@@ -421,9 +421,11 @@
 //!   conversion out copies.
 //! * `cinch_bytes_compare(a, b: i64) -> i64`: the lexicographic order of
 //!   the two contents as -1/0/1, read in place (`string-compare`).
+//! * `cinch_bytes_eq(a, b: i64) -> i64`: length-first, pointer-aliasing,
+//!   branchless XOR/SIMD byte-buffer equality returning 0 or 1 (`bytes-eq`).
 //! * `cinch_bytes_data(word: i64) -> i64`, `cinch_bytes_from_data(ptr: *const
 //!   u8, len: i64) -> i64`: the pointer-length crossing for buffer
-//!   contents (the UTF-8 and symbol intrinsics and the canonical ABI
+//!   contents (the symbol intrinsics and the canonical ABI
 //!   glue).
 //!
 //! Interned symbols (primitive types specification section 9; see
@@ -572,13 +574,16 @@
 
 pub mod abi;
 pub mod alloc_kinds;
+pub mod allocator;
 pub mod arena;
 pub mod block;
+pub mod pool;
 #[cfg(test)]
 mod cycle;
 pub mod bytes;
 pub mod arrays;
 pub mod par_arrays;
+pub mod device_recycle;
 pub mod metal;
 pub mod opencl;
 pub mod cuda;
@@ -608,6 +613,7 @@ mod nat;
 #[cfg(not(target_os = "unknown"))]
 pub mod net;
 pub mod par;
+mod otel;
 pub mod park;
 pub mod platform;
 /// A pseudo-terminal is an operating-system surface a freestanding target
@@ -615,6 +621,7 @@ pub mod platform;
 #[cfg(not(target_os = "unknown"))]
 pub mod pty;
 pub mod rc;
+pub mod finalized;
 pub mod sched;
 pub mod slots;
 mod small;
@@ -624,16 +631,81 @@ pub mod stm;
 pub mod mvar;
 pub mod atomic;
 pub mod rwlock;
+pub mod channel;
+pub mod conc;
+pub mod dragonbox;
 pub mod sym;
 pub mod sys;
 pub mod task;
 pub mod text;
 pub mod trace;
+pub mod watch;
+pub mod watch_core;
 
 pub use error::{Error, Result};
 pub use int::Int;
 pub use nat::Nat;
 pub use bytes::Bytes;
+
+/// Bound schemata processes before user code runs, including the baseline.
+/// SIGALRM uses the process runner's conventional exit code 142.
+pub(crate) fn arm_mutation_timeout() {
+    #[cfg(unix)]
+    if std::env::var_os("CINCH_MUTANT_ID").is_some() {
+        static ARMED: std::sync::Once = std::sync::Once::new();
+        ARMED.call_once(|| {
+            unsafe extern "C" { fn alarm(seconds: u32) -> u32; }
+            let seconds = std::env::var("CINCH_MUTANT_TIMEOUT_SECONDS")
+                .ok().and_then(|s| s.parse::<u32>().ok())
+                .filter(|&seconds| seconds > 0).unwrap_or(5);
+            unsafe { alarm(seconds); }
+        });
+    }
+}
+
+/// Return the active mutant id from `CINCH_MUTANT_ID` (cached on first call; `0` = unmutated baseline).
+/// Used by single-binary mutant schemata (`cinch mutate --tests`).
+#[no_mangle]
+pub extern "C" fn cinch_active_mutant_id() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static CACHED: AtomicI64 = AtomicI64::new(-1);
+    let cur = CACHED.load(Ordering::Relaxed);
+    if cur >= 0 {
+        return cur;
+    }
+    #[cfg(not(target_os = "unknown"))]
+    let parsed = std::env::var("CINCH_MUTANT_ID")
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&v| v >= 0)
+        .unwrap_or(0);
+    #[cfg(target_os = "unknown")]
+    let parsed = 0i64;
+    CACHED.store(parsed, Ordering::Relaxed);
+    parsed
+}
+
+/// Select one native test in a mutation schemata process.
+///
+/// ABI: `Unit -> I64` through a plain foreign import. The environment is read
+/// once per process; malformed or absent selectors dispatch to no valid case.
+/// Test algorithms remain compiled Cinch source, not runtime entry points.
+#[no_mangle]
+pub extern "C" fn cinch_active_mutation_test_index() -> i64 {
+    static INDEX: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
+        #[cfg(not(target_os = "unknown"))]
+        {
+            std::env::var("CINCH_MUTATION_TEST_INDEX")
+                .ok()
+                .and_then(|text| text.trim().parse::<i64>().ok())
+                .filter(|&index| index >= 0)
+                .unwrap_or(-1)
+        }
+        #[cfg(target_os = "unknown")]
+        { -1 }
+    });
+    *INDEX
+}
 
 #[cfg(test)]
 mod test_artifacts;

@@ -1,0 +1,33 @@
+-- Borrow-mask contract helpers for the self-hosted runtime IR.
+--
+-- Whole-program borrow inference (`#b`), Perceus reuse-scrutinee protection,
+-- `RC_FRAME` frame-borrow refinement, escape analysis, and uniqueness fixpoints
+-- now run over flat post-order SoA columns in `cinch/anf/ownership`.
+
+import cinch/core/ops (CoreDefinition)
+import cinch/ownership (ImportedBorrows, empty-imported-borrows)
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/list (List, all, any)
+import function/combinators (identity)
+
+export ImportedBorrows, empty-imported-borrows
+export same-borrow-modes, any-borrowed
+
+any-borrowed: List Bool -> Bool
+any-borrowed mask = any identity mask
+
+same-bool-list: List Bool -> List Bool -> Bool
+same-bool-list left right = case (left, right) of
+  ([], []) -> True
+  (a : arest, b : brest) -> (if a then b else not b) && same-bool-list arest brest
+  other -> False
+
+same-borrow-modes-for: CoreDefinition -> HashMap String (List Bool) -> HashMap String (List Bool) -> Bool
+same-borrow-modes-for d left right = case (hash-map/lookup (d.name) left, hash-map/lookup (d.name) right) of
+  (None, None) -> True
+  (Some a, Some b) -> same-bool-list a b
+  other -> False
+
+same-borrow-modes: List CoreDefinition -> HashMap String (List Bool) -> HashMap String (List Bool) -> Bool
+same-borrow-modes definitions left right = all (\d -> same-borrow-modes-for d left right) definitions

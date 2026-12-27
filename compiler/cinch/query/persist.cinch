@@ -1,0 +1,480 @@
+-- | cinch/query/persist: on-disk binary FrozenCol-aligned (`CQC3`) and JSON
+-- persistence for `CompilerDbSnapshot` plus pure local-state Salsa red-green
+-- build evaluation (zero `MVar`).
+--
+-- Primary on-disk format (`CQC3`, magic `0x33435143`, schema version `3`):
+--   * 56-byte fixed little-endian header (`magic`, `version`, `rev`, `dur_low`,
+--     `dur_med`, `dur_high`, `epoch_len`, `entry_count`, `dep_count`, `blob_len`).
+--   * Fixed-stride 48-byte `FrozenCol`-aligned entry directory (`verified_at`,
+--     `changed_at`, `(key_off, key_len)`, `(hash_off, hash_len)`,
+--     `(payload_off, payload_len)`, `deps_start`, `deps_count`, `durability`,
+--     `has_payload`).
+--   * Fixed-stride 8-byte dependency span table (`dep_off`, `dep_len`).
+--   * Contiguous raw UTF-8 string & LLVM IR payload slab (zero JSON escaping or
+--     parsing of multi-megabyte cached `.ll` payloads, and <1 us header epoch
+--     rejection before entry decoding).
+--   * Seamless backward-compatible fallback to `schema: 2` JSON snapshots.
+
+import algebra/semigroup
+import cinch/document (parse-json)
+import cinch/epoch (compiler-epoch)
+import cinch/interface (fnv-source-hash)
+import cinch/lowering-scope (LoweringScope, lowering-scope-allows-cross-module, lowering-scope-name)
+import cinch/parse (parse-program)
+import cinch/query/codec (
+  decode-binary-db-snapshot, decode-compiler-db-snapshot, encode-binary-db-snapshot,
+  encode-compiler-db-snapshot, is-cqc3-binary-header
+)
+import cinch/query/item-tree (ModuleProjection, body-map-hash-of, item-tree-hash, project-module)
+import cinch/query/types (
+  CompilerDbSnapshot, DurHigh, DurLow, DurMedium, Durability, MemoMeta, QItemBodyAst, QItemBodyCore,
+  QItemLlvmIr, QItemTree, QSourceFile, QueryDbSnapshot, QueryKey, module-input-keys, query-key-id
+)
+import cinch/syntax-island (expand-syntax-islands)
+import data/bool (not)
+import data/hash-map (HashMap, empty, to-list)
+import data/hash-map as hash-map
+import data/list (map)
+import data/list as list
+import data/machine (wrapping-add-u64)
+import data/option (None, Option, Some)
+import data/path (from-string)
+import data/result (Err, Ok, Result)
+import data/string (from-bytes, to-bytes)
+import effect/fs (read, rename, write)
+import text/parse (Parsed)
+import text/scan (string-drop, string-starts-with)
+
+export encode-compiler-db-snapshot, decode-compiler-db-snapshot
+export encode-binary-db-snapshot, decode-binary-db-snapshot
+export query-cache-build-module-stateful
+export query-cache-build-module-for-epoch, query-cache-build-module
+
+-- ---------------------------------------------------------------------------
+-- Pure local-state Salsa red-green engine over `CompilerDbSnapshot`
+-- ---------------------------------------------------------------------------
+
+data PureDb = {
+  pdb-rev: U64,
+  pdb-dur-low: U64,
+  pdb-dur-med: U64,
+  pdb-dur-high: U64,
+  pdb-dirty: Bool,
+  pdb-metas: HashMap String MemoMeta,
+  pdb-payloads: HashMap String String,
+  pdb-files: HashMap String String,
+  pdb-projs: HashMap String ModuleProjection,
+}
+
+pure-db-empty: PureDb
+pure-db-empty =
+  PureDb (1: U64) (1: U64) (1: U64) (1: U64) False empty empty empty empty
+
+restore-pure-entries:
+  list/List (String, MemoMeta, Option String) ->
+  HashMap String MemoMeta ->
+  HashMap String String ->
+  (HashMap String MemoMeta, HashMap String String)
+restore-pure-entries entries metas payloads = case entries of
+  [] -> (metas, payloads)
+  (k, metadata, opt-val) : rest ->
+    let metas1 = hash-map/insert k metadata metas
+        payloads1 = case opt-val of
+          Some v -> hash-map/insert k v payloads
+          None -> payloads
+    in restore-pure-entries rest metas1 payloads1
+
+pure-db-from-snapshot: CompilerDbSnapshot -> PureDb
+pure-db-from-snapshot snap =
+  let q = snap.csnap-query
+      (metas, payloads) = restore-pure-entries (q.snap-entries) empty empty
+  in PureDb (q.snap-rev) (q.snap-dur-low) (q.snap-dur-med) (q.snap-dur-high) False metas payloads empty empty
+
+collect-pure-entries:
+  HashMap String String ->
+  list/List (String, MemoMeta) ->
+  list/List (String, MemoMeta, Option String) ->
+  list/List (String, MemoMeta, Option String)
+collect-pure-entries payloads items acc = case items of
+  [] -> acc
+  (k, metadata) : rest ->
+    collect-pure-entries payloads rest ((k, metadata, hash-map/lookup k payloads) : acc)
+
+pure-db-to-snapshot: PureDb -> CompilerDbSnapshot
+pure-db-to-snapshot db =
+  let entries = collect-pure-entries (db.pdb-payloads) (to-list (db.pdb-metas)) [] in
+  CompilerDbSnapshot (QueryDbSnapshot (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) entries)
+
+hash-str: String -> String
+hash-str s = fnv-source-hash (to-bytes s)
+
+pdb-last-changed: PureDb -> Durability -> U64
+pdb-last-changed db dur = case dur of
+  DurLow -> db.pdb-dur-low
+  DurMedium -> db.pdb-dur-med
+  DurHigh -> db.pdb-dur-high
+
+pdb-bump-dur: PureDb -> Durability -> U64 -> PureDb
+pdb-bump-dur db dur r = case dur of
+  DurLow ->
+    PureDb r r (db.pdb-dur-med) (db.pdb-dur-high) True (db.pdb-metas) (db.pdb-payloads) (db.pdb-files) (db.pdb-projs)
+  DurMedium ->
+    PureDb r r r (db.pdb-dur-high) True (db.pdb-metas) (db.pdb-payloads) (db.pdb-files) (db.pdb-projs)
+  DurHigh ->
+    PureDb r r r r True (db.pdb-metas) (db.pdb-payloads) (db.pdb-files) (db.pdb-projs)
+
+pdb-set-file: PureDb -> String -> String -> Durability -> PureDb
+pdb-set-file db file-id src dur =
+  let h = hash-str src
+      files1 = hash-map/insert file-id src (db.pdb-files)
+      k = query-key-id (QSourceFile file-id)
+  in case hash-map/lookup k (db.pdb-metas) of
+    Some old-meta | old-meta.meta-value-hash == h ->
+      PureDb (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) (db.pdb-dirty) (db.pdb-metas) (db.pdb-payloads) files1 (db.pdb-projs)
+    _ ->
+      let next-rev = wrapping-add-u64 (db.pdb-rev) (1: U64)
+          metas1 = hash-map/insert k (MemoMeta h next-rev next-rev dur []) (db.pdb-metas)
+          projs1 = hash-map/delete file-id (db.pdb-projs)
+          db1 = PureDb next-rev (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) True metas1 (db.pdb-payloads) files1 projs1
+      in pdb-bump-dur db1 dur next-rev
+
+pdb-is-fresh: PureDb -> QueryKey -> Bool
+pdb-is-fresh db key =
+  let k = query-key-id key in
+  case hash-map/lookup k (db.pdb-metas) of
+    None -> False
+    Some metadata ->
+      let dur-rev = pdb-last-changed db (metadata.meta-durability) in
+      metadata.meta-verified-at == db.pdb-rev || dur-rev <= metadata.meta-verified-at
+
+pdb-any-dep-changed: PureDb -> list/List String -> U64 -> Bool
+pdb-any-dep-changed db deps verified-at = case deps of
+  [] -> False
+  dep-key : rest ->
+    case hash-map/lookup dep-key (db.pdb-metas) of
+      None -> True
+      Some dep-meta ->
+        let dur-rev = pdb-last-changed db (dep-meta.meta-durability)
+            dep-fresh = dep-meta.meta-verified-at == db.pdb-rev || dur-rev <= dep-meta.meta-verified-at
+        in if not dep-fresh || dep-meta.meta-changed-at > verified-at then True
+           else pdb-any-dep-changed db rest verified-at
+
+pdb-check-hit: PureDb -> QueryKey -> Option (PureDb, String)
+pdb-check-hit db key =
+  let k = query-key-id key in
+  case hash-map/lookup k (db.pdb-metas) of
+    None -> None
+    Some metadata ->
+      let dur-rev = pdb-last-changed db (metadata.meta-durability) in
+      if metadata.meta-verified-at == db.pdb-rev || dur-rev <= metadata.meta-verified-at then
+        case hash-map/lookup k (db.pdb-payloads) of
+          Some cached -> Some (db, cached)
+          None -> None
+      else if not (pdb-any-dep-changed db (metadata.meta-deps) (metadata.meta-verified-at)) then
+        case hash-map/lookup k (db.pdb-payloads) of
+          Some cached ->
+            let updated = MemoMeta (metadata.meta-value-hash) (db.pdb-rev) (metadata.meta-changed-at) (metadata.meta-durability) (metadata.meta-deps)
+                metas1 = hash-map/insert k updated (db.pdb-metas)
+                db1 = PureDb (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) True metas1 (db.pdb-payloads) (db.pdb-files) (db.pdb-projs)
+            in Some (db1, cached)
+          None -> None
+      else None
+
+pdb-record-recomputed: PureDb -> QueryKey -> String -> String -> list/List String -> Durability -> PureDb
+pdb-record-recomputed db key val val-hash deps dur =
+  let k = query-key-id key
+      changed-at = case hash-map/lookup k (db.pdb-metas) of
+        Some old -> if old.meta-value-hash == val-hash then old.meta-changed-at else db.pdb-rev
+        None -> db.pdb-rev
+      metas1 = hash-map/insert k (MemoMeta val-hash (db.pdb-rev) changed-at dur deps) (db.pdb-metas)
+      payloads1 = hash-map/insert k val (db.pdb-payloads)
+  in PureDb (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) True metas1 payloads1 (db.pdb-files) (db.pdb-projs)
+
+parse-and-project-pure: String -> String -> Option ModuleProjection
+parse-and-project-pure file-id src =
+  case parse-program file-id (to-bytes src) of
+    Parsed prog [] ->
+      case prog.modules of
+        m : _ -> Some (project-module m)
+        [] -> None
+    _ -> None
+
+pdb-ensure-projection: PureDb -> String -> (PureDb, Option ModuleProjection)
+pdb-ensure-projection db file-id =
+  case hash-map/lookup file-id (db.pdb-projs) of
+    Some proj -> (db, Some proj)
+    None ->
+      case hash-map/lookup file-id (db.pdb-files) of
+        None -> (db, None)
+        Some src ->
+          case parse-and-project-pure file-id src of
+            Some proj ->
+              let projs1 = hash-map/insert file-id proj (db.pdb-projs)
+                  db1 = PureDb (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) (db.pdb-dirty) (db.pdb-metas) (db.pdb-payloads) (db.pdb-files) projs1
+              in (db1, Some proj)
+            None -> (db, None)
+
+pdb-item-tree-hash: PureDb -> String -> (PureDb, String)
+pdb-item-tree-hash db file-id =
+  let key = QItemTree file-id in
+  case pdb-check-hit db key of
+    Some hit -> hit
+    None ->
+      let deps = [query-key-id (QSourceFile file-id)] in
+      case hash-map/lookup file-id (db.pdb-projs) of
+        Some proj ->
+          let th = item-tree-hash (proj.proj-item-tree) in
+          (pdb-record-recomputed db key th th deps DurLow, th)
+        None ->
+          case hash-map/lookup file-id (db.pdb-files) of
+            None ->
+              let v = "<missing:" <> file-id <> ">" in
+              (pdb-record-recomputed db key v "<missing>" deps DurLow, v)
+            Some src ->
+              case parse-program file-id (to-bytes src) of
+                Parsed prog [] ->
+                  case prog.modules of
+                    m : _ ->
+                      let proj = project-module m
+                          projs1 = hash-map/insert file-id proj (db.pdb-projs)
+                          db1 = PureDb (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) (db.pdb-dirty) (db.pdb-metas) (db.pdb-payloads) (db.pdb-files) projs1
+                          th = item-tree-hash (proj.proj-item-tree)
+                      in (pdb-record-recomputed db1 key th th deps DurLow, th)
+                    [] ->
+                      let h = hash-str ("<empty:" <> file-id <> ">") in
+                      (pdb-record-recomputed db key h h deps DurLow, h)
+                _ ->
+                  let h = hash-str ("<parse-error:" <> src <> ">") in
+                  (pdb-record-recomputed db key h h deps DurLow, h)
+
+pdb-body-map-hash: PureDb -> String -> (PureDb, String)
+pdb-body-map-hash db file-id =
+  let (db1, _) = pdb-item-tree-hash db file-id
+      key = QItemBodyAst file-id "$all"
+  in case pdb-check-hit db1 key of
+    Some hit -> hit
+    None ->
+      let deps = [query-key-id (QSourceFile file-id)]
+          (db2, opt-proj) = pdb-ensure-projection db1 file-id
+      in case opt-proj of
+        None -> (pdb-record-recomputed db2 key "<missing>" "<missing>" deps DurLow, "<missing>")
+        Some proj ->
+          let bh = body-map-hash-of (proj.proj-body-map) in
+          (pdb-record-recomputed db2 key bh bh deps DurLow, bh)
+
+pdb-collect-stale-deps: PureDb -> list/List String -> list/List (String, String) -> list/List (String, String)
+pdb-collect-stale-deps db deps acc = case deps of
+  [] -> acc
+  dep : rest ->
+    if pdb-is-fresh db (QItemTree dep) then pdb-collect-stale-deps db rest acc
+    else case hash-map/lookup dep (db.pdb-projs) of
+      Some _ -> pdb-collect-stale-deps db rest acc
+      None ->
+        case hash-map/lookup dep (db.pdb-files) of
+          Some src -> pdb-collect-stale-deps db rest ((dep, src) : acc)
+          None -> pdb-collect-stale-deps db rest acc
+
+pdb-insert-projs: HashMap String ModuleProjection -> list/List (String, Option ModuleProjection) -> HashMap String ModuleProjection
+pdb-insert-projs projs items = case items of
+  [] -> projs
+  (fid, opt-p) : rest ->
+    let next = case opt-p of
+          Some p -> hash-map/insert fid p projs
+          None -> projs
+    in pdb-insert-projs next rest
+
+pdb-preparse-deps: PureDb -> list/List String -> PureDb
+pdb-preparse-deps db deps =
+  case pdb-collect-stale-deps db deps [] of
+    [] -> db
+    [_] -> db
+    stale ->
+      let results = parMap (\(fid, src) -> (fid, parse-and-project-pure fid src)) stale
+          projs1 = pdb-insert-projs (db.pdb-projs) results
+      in PureDb (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) (db.pdb-dirty) (db.pdb-metas) (db.pdb-payloads) (db.pdb-files) projs1
+
+pdb-ensure-dep-trees: PureDb -> list/List String -> list/List String -> (PureDb, list/List String)
+pdb-ensure-dep-trees db deps acc = case deps of
+  [] -> (db, acc)
+  dep : rest ->
+    let (db1, _) = pdb-item-tree-hash db dep in
+    pdb-ensure-dep-trees db1 rest (query-key-id (QItemTree dep) : acc)
+
+dep-file-keys: list/List String -> list/List String
+dep-file-keys deps = map (\d -> query-key-id (QSourceFile d)) deps
+
+decode-payload-result: String -> Result String String
+decode-payload-result v =
+  if string-starts-with "ERR:" v then Err (string-drop 4 v)
+  else Ok v
+
+-- ---------------------------------------------------------------------------
+-- Disk I/O (`[IO]` only — zero `MVar`)
+-- ---------------------------------------------------------------------------
+
+load-pure-db-for-epoch: String -> String -> [IO] PureDb
+load-pure-db-for-epoch expected-epoch path =
+  case read (from-string path) of
+    Err _ -> pure-db-empty
+    Ok bytes ->
+      if is-cqc3-binary-header bytes then
+        case decode-binary-db-snapshot expected-epoch bytes of
+          Some snap -> pure-db-from-snapshot snap
+          None -> pure-db-empty
+      else
+        case parse-json path bytes of
+          Parsed doc [] ->
+            case decode-compiler-db-snapshot expected-epoch doc of
+              Some snap -> pure-db-from-snapshot snap
+              None -> pure-db-empty
+          _ -> pure-db-empty
+
+save-pure-db-for-epoch: String -> String -> PureDb -> [IO] Result String Unit
+save-pure-db-for-epoch expected-epoch path db =
+  let snap = pure-db-to-snapshot db
+      bytes = encode-binary-db-snapshot expected-epoch snap
+      tmp-path = from-string (path <> ".tmp." <> fnv-source-hash bytes)
+      dst-path = from-string path
+  in case write tmp-path bytes of
+    Err _ -> Err ("failed to write query cache staging file: " <> path)
+    Ok _ ->
+      case rename tmp-path dst-path of
+        Err _ -> Err ("failed to atomically install query cache: " <> path)
+        Ok _ -> Ok ()
+
+sync-pure-files: PureDb -> list/List String -> [IO] Result String PureDb
+sync-pure-files db paths = case paths of
+  [] -> Ok db
+  p : rest ->
+    case read (from-string p) of
+      Err _ -> Err ("failed to read source file: " <> p)
+      Ok raw -> case expand-syntax-islands p raw of
+        Err message -> Err message
+        Ok bytes -> case from-bytes bytes of
+          None -> Err ("invalid UTF-8 in source file: " <> p)
+          Some text -> sync-pure-files (pdb-set-file db p text DurLow) rest
+
+-- | Pure-state persisted Salsa build driver (`[IO]` only, zero `MVar`).
+-- Threads caller state `s` purely through `check-fn` and `emit-fn` so callers
+-- like `cinch/pipeline/cli` retain intermediate `CheckedProgram` / IR bytes
+-- without allocating mutable cells or leaking `MVar` into top-level effects.
+query-cache-build-module-stateful: forall s.
+     String
+  -> String
+  -> String
+  -> list/List String
+  -> LoweringScope
+  -> s
+  -> (s -> String -> list/List String -> (s, Result String String))
+  -> (s -> LoweringScope -> String -> (s, Result String String))
+  -> [IO] (s, Result String String)
+query-cache-build-module-stateful expected-epoch cache-path entry-file dep-files scope st0 check-fn emit-fn = do
+  db0 <- load-pure-db-for-epoch expected-epoch cache-path
+  synced <- sync-pure-files db0 (entry-file : dep-files)
+  case synced of
+    Err e -> (st0, Err e)
+    Ok db1 ->
+      let (db2, _) = pdb-item-tree-hash db1 entry-file
+          (db3, _) = pdb-body-map-hash db2 entry-file
+          db4 = pdb-preparse-deps db3 dep-files
+          (db5, dep-keys) = pdb-ensure-dep-trees db4 dep-files []
+          inputs = module-input-keys entry-file dep-keys
+          check-key = QItemBodyCore entry-file "$module"
+          (st1, db6, check-payload) = case pdb-check-hit db5 check-key of
+            Some (dbh, cached) -> (st0, dbh, cached)
+            None ->
+              let src = case hash-map/lookup entry-file (db5.pdb-files) of Some s -> s; None -> ""
+                  (st-next, cres) = check-fn st0 src dep-files
+                  (val, vh) = case cres of
+                    Ok summary -> (summary, hash-str ("ok:" <> summary))
+                    Err err -> ("ERR:" <> err, hash-str ("err:" <> err))
+              in (st-next, pdb-record-recomputed db5 check-key val vh inputs DurLow, val)
+      in case decode-payload-result check-payload of
+        Err e -> (st1, Err e)
+        Ok _ ->
+          let base-deps = query-key-id check-key : inputs
+              ir-deps = if lowering-scope-allows-cross-module scope then base-deps <> dep-file-keys dep-files else base-deps
+              ir-key = QItemLlvmIr (lowering-scope-name scope <> ":" <> entry-file)
+              (st2, db7, ir-payload) = case pdb-check-hit db6 ir-key of
+                Some (dbh, cached) -> (st1, dbh, cached)
+                None ->
+                  let src = case hash-map/lookup entry-file (db6.pdb-files) of Some s -> s; None -> ""
+                      (st-next, eres) = emit-fn st1 scope src
+                      (val, vh) = case eres of
+                        Ok ir -> (ir, hash-str ("ir:" <> ir))
+                        Err err -> ("ERR:" <> err, hash-str ("err:" <> err))
+                  in (st-next, pdb-record-recomputed db6 ir-key val vh ir-deps DurLow, val)
+          in case decode-payload-result ir-payload of
+            Err e -> (st2, Err e)
+            Ok ir ->
+              if db7.pdb-dirty then
+                case save-pure-db-for-epoch expected-epoch cache-path db7 of
+                  _ -> (st2, Ok ir)
+              else (st2, Ok ir)
+
+-- | One-shot persisted Salsa build driver keyed by an explicit configuration
+-- epoch, polymorphic in the caller's callback effect row `e`.
+query-cache-build-module-for-epoch: forall e.
+     String
+  -> String
+  -> String
+  -> list/List String
+  -> LoweringScope
+  -> (String -> list/List String -> [..e] Result String String)
+  -> (LoweringScope -> String -> [..e] Result String String)
+  -> [IO, ..e] Result String String
+query-cache-build-module-for-epoch expected-epoch cache-path entry-file dep-files scope check-fn emit-fn = do
+  db0 <- load-pure-db-for-epoch expected-epoch cache-path
+  synced <- sync-pure-files db0 (entry-file : dep-files)
+  case synced of
+    Err e -> Err e
+    Ok db1 -> do
+      let (db2, _) = pdb-item-tree-hash db1 entry-file
+      let (db3, _) = pdb-body-map-hash db2 entry-file
+      let db4 = pdb-preparse-deps db3 dep-files
+      let (db5, dep-keys) = pdb-ensure-dep-trees db4 dep-files []
+      let inputs = module-input-keys entry-file dep-keys
+      let check-key = QItemBodyCore entry-file "$module"
+      (db6, check-payload) <- case pdb-check-hit db5 check-key of
+        Some (dbh, cached) -> (dbh, cached)
+        None -> do
+          let src = case hash-map/lookup entry-file (db5.pdb-files) of Some s -> s; None -> ""
+          cres <- check-fn src dep-files
+          let (val, vh) = case cres of
+                Ok summary -> (summary, hash-str ("ok:" <> summary))
+                Err err -> ("ERR:" <> err, hash-str ("err:" <> err))
+          (pdb-record-recomputed db5 check-key val vh inputs DurLow, val)
+      case decode-payload-result check-payload of
+        Err e -> Err e
+        Ok _ -> do
+          let base-deps = query-key-id check-key : inputs
+          let ir-deps = if lowering-scope-allows-cross-module scope then base-deps <> dep-file-keys dep-files else base-deps
+          let ir-key = QItemLlvmIr (lowering-scope-name scope <> ":" <> entry-file)
+          (db7, ir-payload) <- case pdb-check-hit db6 ir-key of
+            Some (dbh, cached) -> (dbh, cached)
+            None -> do
+              let src = case hash-map/lookup entry-file (db6.pdb-files) of Some s -> s; None -> ""
+              eres <- emit-fn scope src
+              let (val, vh) = case eres of
+                    Ok ir -> (ir, hash-str ("ir:" <> ir))
+                    Err err -> ("ERR:" <> err, hash-str ("err:" <> err))
+              (pdb-record-recomputed db6 ir-key val vh ir-deps DurLow, val)
+          case decode-payload-result ir-payload of
+            Err e -> Err e
+            Ok ir ->
+              if db7.pdb-dirty then
+                case save-pure-db-for-epoch expected-epoch cache-path db7 of
+                  _ -> Ok ir
+              else Ok ir
+
+-- | One-shot persisted Salsa build driver keyed by `compiler-epoch`.
+query-cache-build-module: forall e.
+     String
+  -> String
+  -> list/List String
+  -> LoweringScope
+  -> (String -> list/List String -> [..e] Result String String)
+  -> (LoweringScope -> String -> [..e] Result String String)
+  -> [IO, ..e] Result String String
+query-cache-build-module cache-path entry-file dep-files scope check-fn emit-fn =
+  query-cache-build-module-for-epoch compiler-epoch cache-path entry-file dep-files scope check-fn emit-fn

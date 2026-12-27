@@ -1,11 +1,9 @@
 {
-  "commit": "6fcb83558c202835dafb6d1d7580ff5c7b894dd2",
-  "description": "ABI 10 seed with compact counted masks for reference-count traversal.",
-  "patch": "compiler/seed/stage0.patch",
-  "patch_sha256": "e6d92d662b708b720d4b30109f1bda620ec140f45f00928bd67aaa1e6054daf8",
-  "revision": "6fcb83558c202835dafb6d1d7580ff5c7b894dd2",
+  "commit": "7237ff5e06d7a302b7eae4e3134f988bcdb3df22",
+  "description": "ABI 10 stage0 with Wave 1 runtime soundness, demand-driven .cpk, region/rank-2 specialization, and frontend/LSP parity.",
+  "revision": "7237ff5e06d7a302b7eae4e3134f988bcdb3df22",
   "runtime_abi": 10,
   "schema": 1,
-  "source_hash": "2d27c25cda8e271d549d5c4f4f8a21d916ca57c8ebc38e919c8e044809df913f",
-  "source_sha256": "2d27c25cda8e271d549d5c4f4f8a21d916ca57c8ebc38e919c8e044809df913f"
+  "source_hash": "84e26048be38c34a2638e1863e10a85192913b43f9925eca722bcd6f495b03e2",
+  "source_sha256": "84e26048be38c34a2638e1863e10a85192913b43f9925eca722bcd6f495b03e2"
 }

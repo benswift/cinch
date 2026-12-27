@@ -26,11 +26,6 @@ pub(crate) type Key = usize;
 /// excluded.
 pub(crate) const PATH_MAX: usize = 1024;
 
-/// `O_RDONLY`.
-const O_RDONLY: i32 = 0;
-/// `O_CLOEXEC`: the descriptor must not survive an `exec`.
-const O_CLOEXEC: i32 = 0x100_0000;
-
 /// `PROT_NONE`.
 const PROT_NONE: i32 = 0;
 /// `PROT_READ`.
@@ -58,18 +53,17 @@ mod c {
 
     unsafe extern "C" {
         pub(super) fn CC_SHA256(data: *const c_void, len: u32, digest: *mut u8) -> *mut u8;
-        pub(super) fn CC_SHA512(data: *const c_void, len: u32, digest: *mut u8) -> *mut u8;
-        pub(super) fn CCHmac(
-            algorithm: u32,
-            key: *const c_void,
-            key_len: usize,
-            data: *const c_void,
-            data_len: usize,
-            mac_out: *mut c_void,
-        );
         pub(super) fn write(fd: i32, buf: *const u8, n: usize) -> isize;
         pub(super) fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
         pub(super) fn close(fd: i32) -> i32;
+        pub(super) fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        pub(super) fn connect(fd: i32, addr: *const u8, len: u32) -> i32;
+        pub(super) fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+        pub(super) fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
+        pub(super) fn poll(fds: *mut super::super::PollFd, count: u32, timeout_ms: i32) -> i32;
+        pub(super) fn getsockopt(fd: i32, level: i32, name: i32, value: *mut i32, len: *mut u32) -> i32;
+        pub(super) fn setsockopt(fd: i32, level: i32, name: i32, value: *const i32, len: u32) -> i32;
+        pub(super) fn fcntl(fd: i32, command: i32, ...) -> i32;
         // Variadic, and it must be declared that way: Apple's arm64 ABI
         // passes variadic arguments on the stack, so a fixed-argument
         // declaration would put the mode (and `ioctl`'s argument) in a
@@ -112,6 +106,7 @@ mod c {
         pub(super) fn atexit(f: extern "C" fn()) -> i32;
         pub(super) fn dlopen(path: *const u8, mode: i32) -> *mut c_void;
         pub(super) fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
+        pub(super) fn dlclose(handle: *mut c_void) -> i32;
         pub(super) fn sysctlbyname(
             name: *const u8,
             oldp: *mut c_void,
@@ -125,8 +120,6 @@ mod c {
     }
 }
 
-/// `kCCHmacAlgSHA256` from `<CommonCrypto/CommonHMAC.h>`.
-const CC_HMAC_ALG_SHA256: u32 = 2;
 
 pub(crate) fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     let len = u32::try_from(data.len()).ok()?;
@@ -136,30 +129,6 @@ pub(crate) fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     (!result.is_null()).then_some(digest)
 }
 
-pub(crate) fn sha512(data: &[u8]) -> Option<[u8; 64]> {
-    let len = u32::try_from(data.len()).ok()?;
-    let mut digest = [0u8; 64];
-    // CommonCrypto reads exactly len bytes and writes 64 bytes to digest.
-    let result = unsafe { c::CC_SHA512(data.as_ptr().cast(), len, digest.as_mut_ptr()) };
-    (!result.is_null()).then_some(digest)
-}
-
-pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut mac = [0u8; 32];
-    // CommonCrypto reads `key.len()` and `message.len()` bytes (zero-length
-    // slices are accepted without dereferencing) and writes 32 bytes to `mac`.
-    unsafe {
-        c::CCHmac(
-            CC_HMAC_ALG_SHA256,
-            key.as_ptr().cast(),
-            key.len(),
-            message.as_ptr().cast(),
-            message.len(),
-            mac.as_mut_ptr().cast(),
-        );
-    }
-    mac
-}
 
 /// The error number of a call that answered `last`: 0 when the answer is
 /// a value, and `__error()`'s number when it is negative. Every call
@@ -193,6 +162,86 @@ pub(crate) fn read(fd: i64, buf: &mut [u8]) -> (i64, i64) {
     pair(r as i64)
 }
 
+pub(super) const EWOULDBLOCK: i64 = 35;
+pub(super) const EINPROGRESS: i64 = 36;
+
+pub(super) fn tcp_socket(ipv6: bool) -> (i64, i64) {
+    let (fd, err) = pair(i64::from(unsafe { c::socket(if ipv6 { 30 } else { 2 }, 1, 0) }));
+    if fd < 0 {
+        return (fd, err);
+    }
+    // fcntl is variadic on Darwin arm64 as well: its third argument
+    // must use the C varargs ABI, not a fixed-register declaration.
+    let (flags, err) = pair(i64::from(unsafe { c::fcntl(fd as i32, 3) })); // F_GETFL
+    if flags < 0 {
+        close(fd);
+        return (-1, err);
+    }
+    let result = pair(i64::from(unsafe { c::fcntl(fd as i32, 4, flags as i32 | 4) })); // F_SETFL O_NONBLOCK
+    if result.0 < 0 {
+        close(fd);
+        return result;
+    }
+    let result = pair(i64::from(unsafe { c::fcntl(fd as i32, 2, 1i32) })); // F_SETFD FD_CLOEXEC
+    if result.0 < 0 {
+        close(fd);
+        return result;
+    }
+    (fd, 0)
+}
+
+pub(super) fn tcp_connect(fd: i64, addr: &[u8]) -> (i64, i64) {
+    pair(i64::from(unsafe { c::connect(fd as i32, addr.as_ptr(), addr.len() as u32) }))
+}
+
+pub(super) fn tcp_recv(fd: i64, buf: &mut [u8]) -> (i64, i64) {
+    pair(unsafe { c::recv(fd as i32, buf.as_mut_ptr(), buf.len(), 0x80) } as i64) // MSG_DONTWAIT
+}
+
+pub(super) fn tcp_prepare_write(fd: i64) -> (i64, i64) {
+    let enabled = 1i32;
+    pair(i64::from(unsafe {
+        c::setsockopt(fd as i32, 0xffff, 0x1022, &enabled, size_of::<i32>() as u32) // SO_NOSIGPIPE
+    }))
+}
+
+pub(super) fn tcp_send(fd: i64, buf: &[u8]) -> (i64, i64) {
+    // The descriptor must retain O_NONBLOCK: XNU's sosendcheck uses
+    // SS_NBIO for send-buffer space; MSG_DONTWAIT only avoids its sb lock
+    // wait. Never toggle a shared dup's descriptor mode around this call.
+    pair(unsafe { c::send(fd as i32, buf.as_ptr(), buf.len(), 0x80) } as i64) // MSG_DONTWAIT
+}
+
+pub(super) fn tcp_wait(fd: i64, write: bool, timeout_ns: i64) -> (i64, i64) {
+    let mut poll = super::PollFd { fd: fd as i32, events: if write { 4 } else { 1 }, revents: 0 };
+    // Round up to the kernel's millisecond granularity, never to zero
+    // (which would busy-spin during the final fraction of a millisecond).
+    let ms = if timeout_ns < 0 { -1 } else {
+        ((timeout_ns + 999_999) / 1_000_000).min(i64::from(i32::MAX)) as i32
+    };
+    let result = pair(i64::from(unsafe { c::poll(&mut poll, 1, ms) }));
+    if result.0 > 0 && poll.revents & 0x20 != 0 {
+        (-1, 9) // POLLNVAL -> EBADF
+    } else {
+        result
+    }
+}
+
+pub(super) fn tcp_error(fd: i64) -> (i64, i64) {
+    let mut error = 0i32;
+    let mut len = size_of::<i32>() as u32;
+    let result = pair(i64::from(unsafe { c::getsockopt(fd as i32, 0xffff, 0x1007, &mut error, &mut len) }));
+    if result.0 < 0 { result } else { (i64::from(error), 0) }
+}
+
+#[cfg(test)]
+pub(super) fn tcp_buffer(fd: i64, send: bool, size: i32) -> (i64, i64) {
+    pair(i64::from(unsafe {
+        c::setsockopt(fd as i32, 0xffff, if send { 0x1001 } else { 0x1002 },
+            &size, size_of::<i32>() as u32)
+    }))
+}
+
 pub(crate) fn close(fd: i64) -> (i64, i64) {
     pair(i64::from(unsafe { c::close(fd as i32) }))
 }
@@ -200,10 +249,6 @@ pub(crate) fn close(fd: i64) -> (i64, i64) {
 pub(crate) fn open(name: &[u8], flags: i32) -> (i64, i64) {
     // The mode is read only with `O_CREAT`, which no caller here sets.
     pair(i64::from(unsafe { c::open(name.as_ptr(), flags, 0i32) }))
-}
-
-pub(crate) fn open_read(name: &[u8]) -> (i64, i64) {
-    open(name, O_RDONLY | O_CLOEXEC)
 }
 
 pub(crate) fn getenv(name: &[u8]) -> *const u8 {
@@ -367,13 +412,26 @@ pub(crate) fn ioctl(fd: i64, request: u64, arg: *const u8) -> (i64, i64) {
 
 /// `RTLD_LAZY | RTLD_GLOBAL` on Darwin (`0x1 | 0x8`).
 const RTLD_LAZY_GLOBAL: i32 = 0x1 | 0x8;
+/// `RTLD_NOW | RTLD_LOCAL` on Darwin (`0x2 | 0x4`).
+const RTLD_NOW_LOCAL: i32 = 0x2 | 0x4;
 
 pub(crate) fn dlopen(path_nul: &[u8]) -> *mut c_void {
     unsafe { c::dlopen(path_nul.as_ptr(), RTLD_LAZY_GLOBAL) }
 }
 
+pub(crate) fn dlopen_local(path_nul: &[u8]) -> *mut c_void {
+    unsafe { c::dlopen(path_nul.as_ptr(), RTLD_NOW_LOCAL) }
+}
+
 pub(crate) fn dlsym(handle: *mut c_void, sym_nul: &[u8]) -> *mut c_void {
     unsafe { c::dlsym(handle, sym_nul.as_ptr()) }
+}
+
+pub(crate) fn dlclose(handle: *mut c_void) -> i32 {
+    if handle.is_null() {
+        return 0;
+    }
+    unsafe { c::dlclose(handle) }
 }
 
 /// Query a boolean `sysctlbyname` flag (`i32 != 0`) using a NUL-terminated name.

@@ -88,6 +88,7 @@ fn exhausted_line(r: Resource) {
 pub fn exhausted(r: Resource) -> ! {
     claim_exhausted();
     exhausted_line(r);
+    crate::pool::deactivate_startup_pool();
     std::process::exit(EXIT_EXHAUSTED)
 }
 
@@ -136,6 +137,59 @@ fn box_int(v: Int) -> i64 {
 
 pub(crate) fn box_bytes(v: crate::bytes::Bytes) -> i64 {
     boxed(crate::block::KIND_BYTES, crate::block::RC_FRESH, v)
+}
+
+/// Allocate a `KIND_BYTES` block with `len` bytes stored inline immediately
+/// after the `{ len, data }` `Bytes` header (16 bytes), in a single runtime
+/// block allocation (ABI 10 compatible; small buffers `<= 232 B` fit in
+/// `small::Heap` with zero secondary `Box<[u8]>` allocation or free).
+pub(crate) fn box_bytes_inline(len: usize, zeroed: bool) -> i64 {
+    let payload = match std::mem::size_of::<crate::bytes::Bytes>().checked_add(len) {
+        Some(n) => n,
+        None => crate::heap::request_too_large(len),
+    };
+    // Small buffers need at most two stores. Don't memset the descriptor
+    // that we immediately overwrite, or force large calloc-backed buffers
+    // to fault in every page here.
+    let small_zero = zeroed && len <= 32;
+    let p = unsafe {
+        crate::block::allocate(payload, crate::block::KIND_BYTES, crate::block::RC_FRESH, zeroed && !small_zero)
+    };
+    let data = if len == 0 {
+        std::ptr::NonNull::<u8>::dangling().as_ptr()
+    } else {
+        unsafe { p.add(std::mem::size_of::<crate::bytes::Bytes>()) }
+    };
+    unsafe {
+        if small_zero && len != 0 {
+            // Block payloads are rounded up to whole 8-byte words. At
+            // 17..32 bytes the two stores can overlap, but never overrun.
+            if len <= 8 {
+                data.write_bytes(0, 8);
+            } else {
+                data.write_bytes(0, 16);
+                if len > 16 {
+                    data.add(len - 16).write_bytes(0, 16);
+                }
+            }
+        }
+        p.cast::<crate::bytes::Bytes>()
+            .write(crate::bytes::Bytes::from_raw_parts(len as i64, data));
+    }
+    p as usize as i64
+}
+
+/// Allocate a single-block inline `KIND_BYTES` initialized with a copy of `slice`.
+pub(crate) fn box_bytes_copy_slice(slice: &[u8]) -> i64 {
+    let word = box_bytes_inline(slice.len(), false);
+    if !slice.is_empty() {
+        let p = word as usize as *mut u8;
+        unsafe {
+            let dst = p.add(std::mem::size_of::<crate::bytes::Bytes>());
+            std::ptr::copy_nonoverlapping(slice.as_ptr(), dst, slice.len());
+        }
+    }
+    word
 }
 
 /// Map a verified file extent as an owned read-only `Bytes` word.
@@ -198,7 +252,7 @@ pub unsafe extern "C" fn cinch_package_text(owner: i64, offset: i64, length: i64
     {
         boxed(KIND_BYTES_VIEW, RC_FRESH, unsafe { crate::bytes::ByteView::new(span, owner) })
     } else {
-        box_bytes(span.to_vec().into())
+        box_bytes_copy_slice(span)
     };
     // Data.String.StrBuf is the sole constructor, with a counted Bytes field.
     let string = unsafe { crate::block::allocate_ctor(8, crate::block::shape_field(0, 1), false) };
@@ -219,6 +273,7 @@ pub(crate) fn box_sym(v: crate::sym::SymCell) -> i64 {
 ///
 /// `p` is the payload pointer of a live block whose header kind is
 /// `header_kind`, and is not read again.
+#[inline(always)]
 pub(crate) unsafe fn drop_box_payload(p: *mut u8, header_kind: u8) {
     use crate::block::{KIND_BYTES as B, KIND_INT as I, KIND_NAT as N};
     match header_kind {
@@ -228,6 +283,8 @@ pub(crate) unsafe fn drop_box_payload(p: *mut u8, header_kind: u8) {
         crate::block::KIND_BYTES_MAPPED => unsafe { (*p.cast::<crate::bytes::Bytes>()).unmap() },
         crate::block::KIND_MVAR => unsafe { std::ptr::drop_in_place(p.cast::<crate::mvar::MVar>()) },
         crate::block::KIND_RWLOCK => unsafe { std::ptr::drop_in_place(p.cast::<crate::rwlock::RwLockBox>()) },
+        crate::block::KIND_CHANNEL => unsafe { std::ptr::drop_in_place(p.cast::<crate::channel::ChannelBox>()) },
+        crate::block::KIND_SELECT => unsafe { std::ptr::drop_in_place(p.cast::<crate::channel::SelectBuilder>()) },
         _ => {}
     }
 }
@@ -241,7 +298,7 @@ unsafe fn box_kind(word: i64) -> u8 {
     crate::block::kind(unsafe { crate::block::read_header(word as usize as *const u8) })
 }
 
-/// Read a `Sym` word, faulting on null or wrong-kind blocks.
+/// Read a `Symbol` word, faulting on null or wrong-kind blocks.
 pub(crate) unsafe fn as_sym<'a>(word: i64) -> &'a crate::sym::SymCell {
     if unsafe { box_kind(word) } != crate::block::KIND_SYM {
         raise(Error::CorruptValue);
@@ -625,7 +682,13 @@ pub unsafe extern "C" fn cinch_alloc_shaped(size: i64, kind: i64, field: i64) ->
     if size < 0 {
         panic_exit(b"compiler bug: cinch_alloc_shaped called with negative size");
     }
-    unsafe { crate::block::allocate_shaped(size as usize, shaped_kind(kind), field as u32, false) }
+    let kind = shaped_kind(kind);
+    if kind == crate::block::KIND_CLOSURE {
+        if let Some(p) = crate::effects::take_replay_storage(size as usize, field as u32) {
+            return p;
+        }
+    }
+    unsafe { crate::block::allocate_shaped(size as usize, kind, field as u32, false) }
 }
 
 /// [`cinch_alloc_shaped`] of an escaped closure or dictionary, described by
@@ -646,7 +709,7 @@ pub unsafe extern "C" fn cinch_alloc_shaped_desc(size: i64, kind: i64, desc: *co
 /// header records (a shaped block's from the small heap or its descriptor).
 ///
 /// An immediate word (low bit 1), the null word, an immortal block
-/// (`rc == 0`: static blocks and interned `Sym` cells) and a frame block
+/// (`rc == 0`: static blocks and interned `Symbol` cells) and a frame block
 /// (either frame marker: memory the stack owns, and `cinch_frame_release`
 /// owns its release) are ignored. Any other word must be a live heap block
 /// allocated by this runtime.
@@ -663,8 +726,21 @@ pub unsafe extern "C" fn cinch_free(word: i64) {
     ) {
         return;
     }
+    let k = crate::block::kind(h);
+    // A finalized block is shaped too, but its reclaimer runs below.
+    if !crate::heap::rc_debug()
+        && crate::block::kind_has_shape(k)
+        && k != crate::block::KIND_FINALIZED
+        && !crate::block::shape_escaped(crate::block::layout(h))
+        && unsafe { crate::heap::try_free_small_fast(crate::small::local(), p.sub(crate::block::HEADER_BYTES)) }
+    {
+        return;
+    }
+    if k == crate::block::KIND_FINALIZED {
+        unsafe { crate::finalized::finalize_block(p, h) };
+    }
     unsafe {
-        drop_box_payload(p, crate::block::kind(h));
+        drop_box_payload(p, k);
         crate::block::free(p);
     }
 }
@@ -729,6 +805,50 @@ pub unsafe extern "C" fn cinch_nat_low_word(word: i64) -> i64 {
         return nat_immediate_value(word) as i64;
     }
     unsafe { as_nat(word) }.low_u64() as i64
+}
+
+// Keep the runtime's limb width and Vec layout private. The public radix
+// is always 2^64, even on targets with 32-bit pointers.
+fn magnitude_word(limbs: &[u32], index: i64) -> u64 {
+    if index < 0 || index as u64 >= limbs.len().div_ceil(2) as u64 {
+        return 0;
+    }
+    let i = index as usize * 2;
+    u64::from(limbs[i]) | (u64::from(limbs.get(i + 1).copied().unwrap_or(0)) << 32)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_nat_word_count(word: i64) -> i64 {
+    if is_immediate(word) {
+        return i64::from(nat_immediate_value(word) != 0);
+    }
+    unsafe { as_nat(word) }.limbs().len().div_ceil(2) as i64
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_int_word_count(word: i64) -> i64 {
+    if is_immediate(word) {
+        return int_immediate_value(word).signum();
+    }
+    let (neg, limbs) = unsafe { as_int(word) }.parts();
+    let count = limbs.len().div_ceil(2) as i64;
+    if neg { -count } else { count }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_nat_word_at(word: i64, index: i64) -> u64 {
+    if is_immediate(word) {
+        return if index == 0 { nat_immediate_value(word) } else { 0 };
+    }
+    magnitude_word(unsafe { as_nat(word) }.limbs(), index)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_int_word_at(word: i64, index: i64) -> u64 {
+    if is_immediate(word) {
+        return if index == 0 { int_immediate_value(word).unsigned_abs() } else { 0 };
+    }
+    magnitude_word(unsafe { as_int(word) }.parts().1, index)
 }
 
 /// 1 when the `Nat` word fits in an `i64`, else 0.
@@ -796,7 +916,7 @@ pub unsafe extern "C" fn cinch_nat_rem(a: i64, b: i64) -> i64 {
             None => raise(Error::DivByZero),
         };
     }
-    unsafe { nat_slow(a, b, |x, y| crate::nat::div_rem_mag(x, y).map(|(_, r)| r)) }
+    unsafe { nat_slow(a, b, crate::nat::rem_mag) }
 }
 
 /// Three-way comparison of `Nat` words: -1, 0 or 1.
@@ -811,9 +931,83 @@ pub unsafe extern "C" fn cinch_nat_cmp(a: i64, b: i64) -> i64 {
     ordering_word(crate::limbs::cmp_limbs(x, y))
 }
 
+// Both code generators pass literal lengths as i64, including on wasm32.
+// Keep the Rust parsing API in bytes indexed by usize.
+#[cfg(target_pointer_width = "32")]
+mod literal_abi {
+    use super::{raise, Error};
+
+    fn length(len: u64) -> usize {
+        usize::try_from(len).unwrap_or_else(|_| raise(Error::CorruptValue))
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn cinch_integer_literal(
+        slot: *const std::sync::atomic::AtomicI64,
+        ptr: *const u8,
+        len: u64,
+        natural: i64,
+    ) -> i64 {
+        unsafe { super::cinch_integer_literal(slot, ptr, length(len), natural) }
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn cinch_nat_from_decimal(ptr: *const u8, len: u64) -> i64 {
+        unsafe { super::cinch_nat_from_decimal(ptr, length(len)) }
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn cinch_int_from_decimal(ptr: *const u8, len: u64) -> i64 {
+        unsafe { super::cinch_int_from_decimal(ptr, length(len)) }
+    }
+}
+
+/// Materialize a non-immediate integer literal once per generated site.
+/// The compiler cannot emit the Rust-owned limb vector as a static block.
+///
+/// # Safety
+/// `slot` is a private, zero-initialized, eight-byte-aligned static dedicated
+/// to this literal. `ptr` addresses `len` valid decimal bytes for its lifetime.
+/// The value must be outside the selected type's immediate range.
+#[cfg_attr(target_pointer_width = "64", unsafe(no_mangle))]
+pub unsafe extern "C" fn cinch_integer_literal(
+    slot: *const std::sync::atomic::AtomicI64,
+    ptr: *const u8,
+    len: usize,
+    natural: i64,
+) -> i64 {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    const INITIALIZING: i64 = -1;
+    let slot = unsafe { &*slot };
+    let cached = slot.load(Acquire);
+    if cached != 0 && cached != INITIALIZING {
+        return cached;
+    }
+    // Never spin on an initializer: another thread may be in an allocator
+    // callback or absent in a forked process. Only the winner owns a permanent
+    // box; racing readers get ordinary, independently counted words.
+    if slot.compare_exchange(0, INITIALIZING, Relaxed, Relaxed).is_err() {
+        return if natural != 0 {
+            unsafe { cinch_nat_from_decimal(ptr, len) }
+        } else {
+            unsafe { cinch_int_from_decimal(ptr, len) }
+        };
+    }
+    let text = unsafe { std::slice::from_raw_parts(ptr, len) };
+    let word = if natural != 0 {
+        let n = Nat::from_decimal(text).unwrap_or_else(|e| raise(e));
+        boxed(crate::block::KIND_NAT, crate::block::RC_IMMORTAL, n)
+    } else {
+        let n = Int::from_decimal(text).unwrap_or_else(|e| raise(e));
+        boxed(crate::block::KIND_INT, crate::block::RC_IMMORTAL, n)
+    };
+    slot.store(word, Release);
+    word
+}
+
 /// Parse ASCII decimal digits at `ptr` into a `Nat` word, faulting on
 /// malformed input.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_pointer_width = "64", unsafe(no_mangle))]
 pub unsafe extern "C" fn cinch_nat_from_decimal(ptr: *const u8, len: usize) -> i64 {
     let text = match unsafe { bytes(ptr, len) } {
         Ok(t) => t,
@@ -929,6 +1123,12 @@ pub unsafe extern "C" fn cinch_int_from_nat(word: i64) -> i64 {
 /// is a compiler-bug trap.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_int_to_nat(word: i64) -> i64 {
+    if is_immediate(word) {
+        if word < 0 {
+            raise(Error::NegativeInput);
+        }
+        return word;
+    }
     let mut scratch = [0u32; 2];
     let (negative, limbs) = unsafe { int_parts(word, &mut scratch) };
     if negative {
@@ -993,7 +1193,7 @@ pub unsafe extern "C" fn cinch_int_rem(a: i64, b: i64) -> i64 {
             None => raise(Error::DivByZero),
         };
     }
-    unsafe { int_slow(a, b, |an, x, bn, y| crate::int::div_rem_parts(an, x, bn, y).map(|(_, r)| r)) }
+    unsafe { int_slow(a, b, |an, x, _, y| crate::int::rem_parts(an, x, y)) }
 }
 
 /// `-a` for an `Int` word.
@@ -1009,18 +1209,23 @@ pub unsafe extern "C" fn cinch_int_neg(a: i64) -> i64 {
 /// Three-way comparison of `Int` words: -1, 0 or 1.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_int_cmp(a: i64, b: i64) -> i64 {
-    if is_immediate(a & b) {
-        return ordering_word(int_immediate_value(a).cmp(&int_immediate_value(b)));
+    // Canonical boxes lie outside the entire immediate interval. Their
+    // sign alone decides a mixed comparison, including the negative edge.
+    match (is_immediate(a), is_immediate(b)) {
+        (true, true) => ordering_word(a.cmp(&b)),
+        (true, false) => if unsafe { as_int(b) }.is_negative() { 1 } else { -1 },
+        (false, true) => if unsafe { as_int(a) }.is_negative() { -1 } else { 1 },
+        (false, false) => {
+            let (an, x) = unsafe { as_int(a) }.parts();
+            let (bn, y) = unsafe { as_int(b) }.parts();
+            ordering_word(crate::int::cmp_parts(an, x, bn, y))
+        }
     }
-    let (mut sa, mut sb) = ([0u32; 2], [0u32; 2]);
-    let (an, x) = unsafe { int_parts(a, &mut sa) };
-    let (bn, y) = unsafe { int_parts(b, &mut sb) };
-    ordering_word(crate::int::cmp_parts(an, x, bn, y))
 }
 
 /// Parse an optionally signed ASCII decimal numeral at `ptr` into an `Int`
 /// word, faulting on malformed input.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_pointer_width = "64", unsafe(no_mangle))]
 pub unsafe extern "C" fn cinch_int_from_decimal(ptr: *const u8, len: usize) -> i64 {
     let text = match unsafe { bytes(ptr, len) } {
         Ok(t) => t,
@@ -1082,10 +1287,54 @@ pub unsafe extern "C" fn cinch_int_decimal_len(word: i64) -> usize {
 /// `Exhausted` exit, through the allocator.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_bytes_new(len: i64) -> i64 {
-    match crate::bytes::Bytes::new(len) {
-        Ok(b) => box_bytes(b),
-        Err(e) => raise(e),
+    if len < 0 {
+        raise(Error::OutOfBounds);
     }
+    let Ok(n) = usize::try_from(len) else {
+        raise(Error::OutOfBounds);
+    };
+    box_bytes_inline(n, true)
+}
+
+/// An uninitialized single-allocation `Bytes` block of `len` bytes for
+/// builders/concatenation that immediately overwrite all `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_bytes_new_uninit(len: i64) -> i64 {
+    if len < 0 {
+        raise(Error::OutOfBounds);
+    }
+    let Ok(n) = usize::try_from(len) else {
+        raise(Error::OutOfBounds);
+    };
+    box_bytes_inline(n, false)
+}
+
+/// Ensure a `Bytes` value is backed by a uniquely owned (`RC_FRESH`) mutable
+/// `KIND_BYTES` heap block, consuming `b`.
+/// - If `b` is already `KIND_BYTES` with `rc == RC_FRESH`: returns `b` with zero copy.
+/// - Otherwise (shared, static read-only, mapped, or view): allocates a fresh
+///   `KIND_BYTES` buffer, copies the bytes, drops `b`, and returns the fresh buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_bytes_ensure_unique(b: i64) -> i64 {
+    let p = b as usize as *const u8;
+    let hdr = unsafe { crate::block::read_header(p) };
+    if crate::block::kind(hdr) == crate::block::KIND_BYTES
+        && crate::block::rc(hdr) == crate::block::RC_FRESH
+    {
+        return b;
+    }
+    let src = unsafe { as_bytes(b) };
+    let n = src.len();
+    let fresh = match crate::bytes::Bytes::new(n) {
+        Ok(buf) => buf,
+        Err(e) => raise(e),
+    };
+    if n > 0 {
+        unsafe { std::ptr::copy_nonoverlapping(src.data, fresh.data, n as usize) };
+    }
+    let out = box_bytes(fresh);
+    unsafe { crate::rc::cinch_drop(b) };
+    out
 }
 
 /// A `Nat` word as a buffer length or read count: its value, or
@@ -1169,6 +1418,204 @@ pub unsafe extern "C" fn cinch_bytes_compare(a: i64, b: i64) -> i64 {
     let a = unsafe { as_bytes(a) };
     let b = unsafe { as_bytes(b) };
     compare_bytes(a.as_slice(), b.as_slice())
+}
+
+/// Fast-path `Bytes` equality returning `1` if equal or `0` otherwise.
+///
+/// Inspired by Daniel Lemire ("Faster string equality", lemire.me),
+/// Wojciech Muła (0x80.pl SIMD string algorithms), and Travis Downs
+/// (avoiding unnecessary cache loads and mispredicted branches): checks
+/// pointer identity and byte length *before* reading payload bytes,
+/// uses branchless native-endian overlapping XOR for `1..16` bytes, and
+/// SIMD XOR/OR (NEON `veorq_u8`+`vorrq_u8`+`vmaxvq_u8`, AVX2
+/// `vpxor`+`vptest`, SSE2 `pcmpeqb`+`pmovmskb`) without lexicographic
+/// first-diff localization for larger buffers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_bytes_eq(a: i64, b: i64) -> i64 {
+    let a_bytes = unsafe { as_bytes(a) };
+    if a == b {
+        return 1;
+    }
+    let b_bytes = unsafe { as_bytes(b) };
+    i64::from(eq_bytes(a_bytes.as_slice(), b_bytes.as_slice()))
+}
+
+/// Length-first, pointer-aliasing, branchless XOR/SIMD byte-slice equality.
+#[inline]
+pub(crate) fn eq_bytes(x: &[u8], y: &[u8]) -> bool {
+    let n = x.len();
+    if n != y.len() {
+        return false;
+    }
+    if n == 0 {
+        return true;
+    }
+    let xp = x.as_ptr();
+    let yp = y.as_ptr();
+    if std::ptr::eq(xp, yp) {
+        return true;
+    }
+    if n < 16 {
+        unsafe { eq_bytes_short(xp, yp, n) }
+    } else {
+        unsafe { eq_bytes_simd(xp, yp, n) }
+    }
+}
+
+/// Branchless overlapping native-endian XOR equality for `1 <= n < 16` bytes.
+#[inline]
+unsafe fn eq_bytes_short(xp: *const u8, yp: *const u8, n: usize) -> bool {
+    if n >= 8 {
+        let d0 = unsafe { xp.cast::<u64>().read_unaligned() ^ yp.cast::<u64>().read_unaligned() };
+        let off = n - 8;
+        let d1 = unsafe {
+            xp.add(off).cast::<u64>().read_unaligned()
+                ^ yp.add(off).cast::<u64>().read_unaligned()
+        };
+        return (d0 | d1) == 0;
+    }
+    if n >= 4 {
+        let d0 = unsafe { xp.cast::<u32>().read_unaligned() ^ yp.cast::<u32>().read_unaligned() };
+        let off = n - 4;
+        let d1 = unsafe {
+            xp.add(off).cast::<u32>().read_unaligned()
+                ^ yp.add(off).cast::<u32>().read_unaligned()
+        };
+        return (d0 | d1) == 0;
+    }
+    if n >= 2 {
+        let d0 = unsafe { xp.cast::<u16>().read_unaligned() ^ yp.cast::<u16>().read_unaligned() };
+        let off = n - 2;
+        let d1 = unsafe {
+            xp.add(off).cast::<u16>().read_unaligned()
+                ^ yp.add(off).cast::<u16>().read_unaligned()
+        };
+        return (d0 | d1) == 0;
+    }
+    unsafe { *xp == *yp }
+}
+
+/// AArch64 NEON XOR/OR equality for `n >= 16` bytes.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn eq_bytes_simd(xp: *const u8, yp: *const u8, n: usize) -> bool {
+    use std::arch::aarch64::{veorq_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+    let mut i = 0usize;
+    while i + 64 <= n {
+        let d0 = unsafe { veorq_u8(vld1q_u8(xp.add(i)), vld1q_u8(yp.add(i))) };
+        let d1 = unsafe { veorq_u8(vld1q_u8(xp.add(i + 16)), vld1q_u8(yp.add(i + 16))) };
+        let d2 = unsafe { veorq_u8(vld1q_u8(xp.add(i + 32)), vld1q_u8(yp.add(i + 32))) };
+        let d3 = unsafe { veorq_u8(vld1q_u8(xp.add(i + 48)), vld1q_u8(yp.add(i + 48))) };
+        let d01 = unsafe { vorrq_u8(d0, d1) };
+        let d23 = unsafe { vorrq_u8(d2, d3) };
+        if unsafe { vmaxvq_u8(vorrq_u8(d01, d23)) } != 0 {
+            return false;
+        }
+        i += 64;
+    }
+    while i + 16 <= n {
+        let d = unsafe { veorq_u8(vld1q_u8(xp.add(i)), vld1q_u8(yp.add(i))) };
+        if unsafe { vmaxvq_u8(d) } != 0 {
+            return false;
+        }
+        i += 16;
+    }
+    if i < n {
+        let off = n - 16;
+        let d = unsafe { veorq_u8(vld1q_u8(xp.add(off)), vld1q_u8(yp.add(off))) };
+        if unsafe { vmaxvq_u8(d) } != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn eq_bytes_avx2(xp: *const u8, yp: *const u8, n: usize) -> bool {
+    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_testz_si256, _mm256_xor_si256};
+    let mut i = 0usize;
+    while i + 32 <= n {
+        let a = unsafe { _mm256_loadu_si256(xp.add(i).cast::<__m256i>()) };
+        let b = unsafe { _mm256_loadu_si256(yp.add(i).cast::<__m256i>()) };
+        let diff = _mm256_xor_si256(a, b);
+        if _mm256_testz_si256(diff, diff) == 0 {
+            return false;
+        }
+        i += 32;
+    }
+    if i < n {
+        let off = n - 32;
+        let a = unsafe { _mm256_loadu_si256(xp.add(off).cast::<__m256i>()) };
+        let b = unsafe { _mm256_loadu_si256(yp.add(off).cast::<__m256i>()) };
+        let diff = _mm256_xor_si256(a, b);
+        if _mm256_testz_si256(diff, diff) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn eq_bytes_sse2(xp: *const u8, yp: *const u8, n: usize) -> bool {
+    use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8};
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let a = unsafe { _mm_loadu_si128(xp.add(i).cast::<__m128i>()) };
+        let b = unsafe { _mm_loadu_si128(yp.add(i).cast::<__m128i>()) };
+        let mask = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) } as u32;
+        if mask != 0xFFFF {
+            return false;
+        }
+        i += 16;
+    }
+    if i < n {
+        let off = n - 16;
+        let a = unsafe { _mm_loadu_si128(xp.add(off).cast::<__m128i>()) };
+        let b = unsafe { _mm_loadu_si128(yp.add(off).cast::<__m128i>()) };
+        let mask = unsafe { _mm_movemask_epi8(_mm_cmpeq_epi8(a, b)) } as u32;
+        if mask != 0xFFFF {
+            return false;
+        }
+    }
+    true
+}
+
+/// x86_64 equality for `n >= 16` bytes: AVX2 when available and `n >= 32`, else SSE2.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn eq_bytes_simd(xp: *const u8, yp: *const u8, n: usize) -> bool {
+    if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { eq_bytes_avx2(xp, yp, n) };
+    }
+    unsafe { eq_bytes_sse2(xp, yp, n) }
+}
+
+/// Portable 8-byte unaligned XOR fallback for other targets.
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+#[inline]
+unsafe fn eq_bytes_simd(xp: *const u8, yp: *const u8, n: usize) -> bool {
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let d = unsafe {
+            xp.add(i).cast::<u64>().read_unaligned() ^ yp.add(i).cast::<u64>().read_unaligned()
+        };
+        if d != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    if i < n {
+        let off = n - 8;
+        let d = unsafe {
+            xp.add(off).cast::<u64>().read_unaligned() ^ yp.add(off).cast::<u64>().read_unaligned()
+        };
+        if d != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// Lexicographic byte comparison returning `-1`, `0`, or `1`.
@@ -1454,7 +1901,7 @@ pub unsafe extern "C" fn cinch_bytes_from_data(ptr: *const u8, len: i64) -> i64 
     } else {
         unsafe { std::slice::from_raw_parts(ptr, n) }
     };
-    box_bytes(crate::bytes::Bytes::from(slice.to_vec()))
+    box_bytes_copy_slice(slice)
 }
 
 // ------------------------------------------------------------ structured concurrency (P12)
@@ -1488,6 +1935,14 @@ pub unsafe extern "C" fn cinch_scope_close(scope: i64) -> i64 {
 pub unsafe extern "C" fn cinch_task_spawn(scope: i64, closure: i64) -> i64 {
     let scope = unsafe { &*(scope as *const std::sync::Arc<crate::task::Scope>) };
     scope.spawn(closure)
+}
+
+/// Spawn a body closure whose counted captures are all statically `DeepUnique`
+/// (`%1`/`%aff` with zero `%many` heap descendants), bypassing `cinch_mark_mt`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_task_spawn_unique(scope: i64, closure: i64) -> i64 {
+    let scope = unsafe { &*(scope as *const std::sync::Arc<crate::task::Scope>) };
+    scope.spawn_unique(closure)
 }
 
 /// `joinAllOrCancel` over the `n` handles at `handles`: wait for every
@@ -1587,7 +2042,7 @@ pub extern "C" fn cinch_io_sleep(millis: i64) -> i64 {
         if left.is_zero() {
             break;
         }
-        crate::park::park_timeout(left);
+        crate::park::park_timeout_for("sleep", left);
     }
     0
 }
@@ -1729,6 +2184,65 @@ mod tests {
     }
 
     #[test]
+    fn binary_magnitude_is_signed_by_count_and_zero_extended() {
+        unsafe {
+            for (s, words) in [
+                ("0", &[][..]), ("9", &[9][..]),
+                ("18446744073709551615", &[u64::MAX][..]),
+                ("340282366920938463463374607431768211463", &[7, 0, 1][..]),
+            ] {
+                let n = nat_dec(s);
+                let negative = int_dec(&format!("-{s}"));
+                let len = words.len() as i64;
+                assert_eq!(cinch_nat_word_count(n), len);
+                assert_eq!(cinch_int_word_count(negative), -len);
+                for i in [-1, 0, 1, 2, 3, i64::MAX] {
+                    let expected = words.get(i as usize).copied().unwrap_or(0);
+                    assert_eq!(cinch_nat_word_at(n, i), expected);
+                    assert_eq!(cinch_int_word_at(negative, i), expected);
+                }
+                crate::rc::cinch_drop(n);
+                crate::rc::cinch_drop(negative);
+            }
+        }
+    }
+    #[test]
+    fn inline_buffers_zero_the_entire_reused_extent() {
+        unsafe {
+            for len in 0..=65 {
+                let old = cinch_bytes_new(len);
+                as_bytes(old).data.write_bytes(0xa5, len as usize);
+                crate::rc::cinch_drop(old);
+                let fresh = cinch_bytes_new(len);
+                assert_eq!(as_bytes(fresh).as_slice(), &vec![0; len as usize]);
+                crate::rc::cinch_drop(fresh);
+            }
+        }
+    }
+    #[test]
+    fn boxed_literals_survive_concurrent_last_drops() {
+        use std::sync::atomic::AtomicI64;
+        static NAT: AtomicI64 = AtomicI64::new(0);
+        static INT: AtomicI64 = AtomicI64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| unsafe {
+                    for _ in 0..32 {
+                        let digits = b"18446744073709551615";
+                        let n = cinch_integer_literal(&NAT, digits.as_ptr(), digits.len(), 1);
+                        assert_eq!(cinch_nat_to_u128(n), u64::MAX as u128);
+                        crate::rc::cinch_drop(n);
+                        let digits = b"-9223372036854775809";
+                        let i = cinch_integer_literal(&INT, digits.as_ptr(), digits.len(), 0);
+                        assert_eq!(cinch_int_to_i128(i), i64::MIN as i128 - 1);
+                        crate::rc::cinch_drop(i);
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
     fn nat_words_are_canonical_across_the_immediate_edge() {
         unsafe {
             let top = cinch_nat_from_i64(i64::MAX);
@@ -1767,6 +2281,12 @@ mod tests {
             let above = cinch_int_add(max, one);
             let below = cinch_int_sub(min, one);
             assert!(!is_immediate(above) && !is_immediate(below));
+            for immediate in [min, one, max] {
+                assert_eq!(cinch_int_cmp(immediate, above), -1);
+                assert_eq!(cinch_int_cmp(above, immediate), 1);
+                assert_eq!(cinch_int_cmp(immediate, below), 1);
+                assert_eq!(cinch_int_cmp(below, immediate), -1);
+            }
             assert_eq!(cinch_int_to_i64(above), 1 << 62);
             assert_eq!(cinch_int_to_i64(below), -(1 << 62) - 1);
             assert_eq!(int_text(above), "4611686018427387904");
@@ -1970,6 +2490,76 @@ mod tests {
                     let w2 = cinch_bytes_from_data(v2.as_ptr(), v2.len() as i64);
                     assert_eq!(cinch_bytes_compare(w1, w2), -1);
                     assert_eq!(cinch_bytes_compare(w2, w1), 1);
+                    cinch_free(w1);
+                    cinch_free(w2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn eq_bytes_matches_slice_eq_across_lengths_alignments_and_diffs() {
+        let mut buf_a = vec![0u8; 220];
+        let mut buf_b = vec![0u8; 220];
+        for (i, b) in buf_a.iter_mut().enumerate() {
+            *b = ((i * 73 + 19) & 0xFF) as u8;
+        }
+
+        // 1. Lengths 0..=160, length mismatches, pointer aliasing, and every differing offset.
+        for len in 0..=160usize {
+            let off_a = len % 17;
+            let off_b = (len * 5 + 3) % 17;
+            buf_b[off_b..off_b + len].copy_from_slice(&buf_a[off_a..off_a + len]);
+            let sa = &buf_a[off_a..off_a + len];
+            let sb = &buf_b[off_b..off_b + len];
+            assert!(eq_bytes(sa, sb), "eq len={len}");
+            assert!(eq_bytes(sa, sa), "same ptr len={len}");
+            if len > 0 {
+                assert!(!eq_bytes(&sa[..len - 1], sa), "len mismatch same ptr len={len}");
+                assert!(!eq_bytes(sa, &sb[..len - 1]), "len mismatch diff ptr len={len}");
+            }
+            for diff in 0..len {
+                let saved = buf_b[off_b + diff];
+                buf_b[off_b + diff] = saved ^ 0x01;
+                let sb_diff = &buf_b[off_b..off_b + len];
+                assert!(!eq_bytes(sa, sb_diff), "diff len={len} diff={diff}");
+                assert!(!eq_bytes(sb_diff, sa), "rev diff len={len} diff={diff}");
+                buf_b[off_b + diff] = saved;
+            }
+        }
+
+        // 2. Every alignment pair across 16/32/64 boundaries.
+        for &len in &[0usize, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 128, 160] {
+            for off_a in 0..16usize {
+                for off_b in 0..16usize {
+                    buf_b[off_b..off_b + len].copy_from_slice(&buf_a[off_a..off_a + len]);
+                    let sa = &buf_a[off_a..off_a + len];
+                    let sb = &buf_b[off_b..off_b + len];
+                    assert!(eq_bytes(sa, sb));
+                }
+            }
+        }
+
+        // 3. End-to-end through extern "C" cinch_bytes_eq (equal, unequal content, unequal len, static, empty).
+        for &len in &[0usize, 1, 3, 7, 8, 15, 16, 31, 32, 64, 65, 129, 256] {
+            let v1: Vec<u8> = (0..len).map(|i| ((i * 17 + 5) & 0xFF) as u8).collect();
+            let mut v2 = v1.clone();
+            unsafe {
+                let w1 = cinch_bytes_from_data(v1.as_ptr(), v1.len() as i64);
+                let w2 = cinch_bytes_from_data(v2.as_ptr(), v2.len() as i64);
+                assert_eq!(cinch_bytes_eq(w1, w1), 1);
+                assert_eq!(cinch_bytes_eq(w1, w2), 1);
+                let shorter = cinch_bytes_from_data(v1.as_ptr(), len.saturating_sub(1) as i64);
+                assert_eq!(cinch_bytes_eq(w1, shorter), i64::from(len == 0));
+                cinch_free(shorter);
+                cinch_free(w1);
+                cinch_free(w2);
+                if len > 0 {
+                    v2[len - 1] ^= 0x80;
+                    let w1 = cinch_bytes_from_data(v1.as_ptr(), v1.len() as i64);
+                    let w2 = cinch_bytes_from_data(v2.as_ptr(), v2.len() as i64);
+                    assert_eq!(cinch_bytes_eq(w1, w2), 0);
+                    assert_eq!(cinch_bytes_eq(w2, w1), 0);
                     cinch_free(w1);
                     cinch_free(w2);
                 }

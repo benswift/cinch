@@ -1,0 +1,1017 @@
+-- | Text protocol framing shared by HTTP, SMTP, NNTP and mail: lines, MIME headers, status responses and dot encoding.
+-- Readers take a buffer and an offset and return the value and the offset
+-- after it, so a caller can resume where a reader stopped. Lines end at LF
+-- with an optional preceding CR. MIME headers are an ordered multimap keyed
+-- by canonical header names: canonicalization lowercases eight bytes at a
+-- time with SWAR, validates them as header-name bytes, and then uppercases the
+-- first letter of every hyphen-separated word; keys with invalid bytes are
+-- kept as given. Dot encoding stuffs leading dots and normalizes line endings
+-- to CRLF, and dot decoding reverses it up to the terminating dot line.
+
+import data/bool as bool
+import data/bytes
+import data/list
+import data/machine
+import data/nat
+import data/result hiding (map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new, slice
+)
+import data/string as string
+import data/wide
+
+export MimeHeader, mime-header, header-add, header-set, header-get, header-values, header-delete,
+  header-keys, header-entries
+export canonical-header-key, trim-bytes
+export Error, UnexpectedEnd, MalformedHeader, MalformedCode, UnexpectedCode, error-message
+export blank-u8, should-continue-line, mime-phase-start, mime-phase-field, mime-phase-done,
+  mime-phase-error
+export mime-act-done, mime-act-begin, mime-act-continue, mime-act-error, step-mime-line,
+  mime-next-phase
+export read-line, read-continued-line, read-mime-header, read-code-line, read-response,
+  read-dot-bytes, dot-encode, render-header
+
+-- | A malformed or truncated protocol element; offsets locate the offending line.
+data Error
+  -- | The input ended before a complete element at this offset.
+  | UnexpectedEnd: Nat -> Error
+  -- | A header line at this offset is not a valid "Key: value" line or begins with whitespace.
+  | MalformedHeader: Nat -> Error
+  -- | A status line at this offset does not begin with a three-digit code.
+  | MalformedCode: Nat -> Error
+  -- | The status code (second) does not have the expected leading digits (first).
+  | UnexpectedCode: Nat -> Nat -> Error
+
+-- | Render a text protocol error.
+error-message: Error -> String
+error-message error = case error of
+  UnexpectedEnd at -> string/concat "unexpected end of input at offset " (nat-to-string at)
+  MalformedHeader at -> string/concat "malformed MIME header line at offset " (nat-to-string at)
+  MalformedCode at -> string/concat "malformed status line at offset " (nat-to-string at)
+  UnexpectedCode expected actual -> string/concat "unexpected status code " (string/concat (nat-to-string actual) (string/concat "; expected " (nat-to-string expected)))
+
+-- | Header fields in first-insertion order of their canonical keys, each with its values in order.
+data MimeHeader
+  -- | Private association list.
+  | Header: List (Bytes, List Bytes) -> MimeHeader
+
+-- | An empty header.
+mime-header: MimeHeader
+mime-header = Header Nil
+
+-- | Append a value to a key's values; the key is canonicalized.
+header-add: MimeHeader -> Bytes -> Bytes -> MimeHeader
+header-add header key value = case header of Header fields -> Header (add-field fields (canonical-header-key key) value)
+
+-- | Add to the matching field or append a new one.
+add-field: List (Bytes, List Bytes) -> Bytes -> Bytes -> List (Bytes, List Bytes)
+add-field fields key value = case fields of
+  Nil -> Cons (key, Cons value Nil) Nil
+  Cons field rest -> case field of
+    (k, values) -> if same k key then Cons (k, append-value values value) rest else Cons field (add-field rest key value)
+
+-- | Append one value.
+append-value: List Bytes -> Bytes -> List Bytes
+append-value values value = case values of Nil -> Cons value Nil; Cons v rest -> Cons v (append-value rest value)
+
+-- | Replace a key's values with a single value.
+header-set: MimeHeader -> Bytes -> Bytes -> MimeHeader
+header-set header key value = case header-delete header key of Header fields -> Header (add-field fields (canonical-header-key key) value)
+
+-- | The first value for a key, if any.
+header-get: MimeHeader -> Bytes -> Option Bytes
+header-get header key = case header-values header key of Nil -> None; Cons first rest -> Some first
+
+-- | Every value for a key, in order.
+header-values: MimeHeader -> Bytes -> List Bytes
+header-values header key = case header of Header fields -> lookup-values fields (canonical-header-key key)
+
+-- | Values of the field with an exact key.
+lookup-values: List (Bytes, List Bytes) -> Bytes -> List Bytes
+lookup-values fields key = case fields of
+  Nil -> Nil
+  Cons field rest -> case field of (k, values) -> if same k key then values else lookup-values rest key
+
+-- | Remove a key and all its values.
+header-delete: MimeHeader -> Bytes -> MimeHeader
+header-delete header key = case header of Header fields -> Header (without fields (canonical-header-key key))
+
+-- | Fields other than an exact key.
+without: List (Bytes, List Bytes) -> Bytes -> List (Bytes, List Bytes)
+without fields key = case fields of
+  Nil -> Nil
+  Cons field rest -> case field of (k, values) -> if same k key then without rest key else Cons field (without rest key)
+
+-- | Canonical keys in order.
+header-keys: MimeHeader -> List Bytes
+header-keys header = case header of Header fields -> keys-of fields
+
+-- | Keys of an association list.
+keys-of: List (Bytes, List Bytes) -> List Bytes
+keys-of fields = case fields of Nil -> Nil; Cons field rest -> case field of (k, values) -> Cons k (keys-of rest)
+
+-- | Every field with its values.
+header-entries: MimeHeader -> List (Bytes, List Bytes)
+header-entries header = case header of Header fields -> fields
+
+-- | Byte-wise equality.
+same: Bytes -> Bytes -> Bool
+same a b = content-eq a b
+
+-- | Copy an interval.
+slice: Bytes -> Nat -> Nat -> Bytes
+slice input start stop =
+  if start <= stop && stop <= len input then
+    let out = new (stop - start) in let copied = copy-range out input 0 start (stop - start) in out
+  else new 0
+
+-- | A byte or zero past the end.
+at: Bytes -> Nat -> Nat
+at input i = if i < len input then get input i else 0
+
+-- | SWAR ASCII lowercase of eight bytes: add 32 to every byte in 'A'..'Z' without crossing lanes.
+lower8: U64 -> U64
+lower8 w =
+  let low7 = bit-and-u64 w 9187201950435737471 in
+  let above = wrapping-add-u64 low7 2676586395008836901 in
+  let below = wrapping-add-u64 low7 4557430888798830399 in
+  let range = bit-xor-u64 above below in
+  let ascii = bit-not-u64 w in
+  let flags = bit-and-u64 range ascii in
+  let upper = bit-and-u64 flags 9259542123273814144 in
+  let bits = wrapping-shr-u64 upper 2 in
+  bit-or-u64 w bits
+
+-- | Lowercase sixteen packed ASCII bytes in parallel without altering any other byte.
+lower16: U128 -> U128
+lower16 v =
+  let ge-a = simd-u8x16-cmpgt v (simd-u8x16-splat 64) in
+  let le-z = simd-u8x16-cmplt v (simd-u8x16-splat 91) in
+  let upper = bit-and-u128 ge-a le-z in
+  bit-or-u128 v (bit-and-u128 upper (simd-u8x16-splat 32))
+
+-- | Compute the sixteen-lane invalid-byte mask for header token names.
+header-token-invalid-lanes: U128 -> U128
+header-token-invalid-lanes v =
+  let low = simd-u8x16-cmplt v (simd-u8x16-splat 33) in
+  let hi = simd-u8x16-cmpgt v (simd-u8x16-splat 126) in
+  let colon-at = bit-and-u128 (simd-u8x16-cmpgt v (simd-u8x16-splat 57)) (simd-u8x16-cmplt v (simd-u8x16-splat 65)) in
+  let bracket-range = bit-and-u128 (simd-u8x16-cmpgt v (simd-u8x16-splat 90)) (simd-u8x16-cmplt v (simd-u8x16-splat 94)) in
+  let s0 = bit-or-u128 (simd-u8x16-cmpeq v (simd-u8x16-splat 34)) (simd-u8x16-cmpeq v (simd-u8x16-splat 40)) in
+  let s1 = bit-or-u128 (simd-u8x16-cmpeq v (simd-u8x16-splat 41)) (simd-u8x16-cmpeq v (simd-u8x16-splat 44)) in
+  let s2 = bit-or-u128 (simd-u8x16-cmpeq v (simd-u8x16-splat 47)) (simd-u8x16-cmpeq v (simd-u8x16-splat 123)) in
+  let s3 = simd-u8x16-cmpeq v (simd-u8x16-splat 125) in
+  let seps = bit-or-u128 (bit-or-u128 colon-at bracket-range) (bit-or-u128 (bit-or-u128 s0 s1) (bit-or-u128 s2 s3)) in
+  bit-or-u128 (bit-or-u128 low hi) seps
+
+-- | Whether a byte is a token character allowed in header names.
+token-byte: Nat -> Bool
+token-byte b =
+  b > 32 && b < 127 && bool/not (b == 34 || b == 40 || b == 41 || b == 44 || b == 47 || b == 58 || b == 59 || b == 60
+    || b == 61 || b == 62 || b == 63 || b == 64 || b == 91 || b == 92 || b == 93 || b == 123 || b == 125)
+
+-- | Whether a machine byte is a token character allowed in header names.
+token-u8: U8 -> Bool
+token-u8 b =
+  gt-u8 b 32 && lt-u8 b 127 && bool/not (ge-u8 b 58 && le-u8 b 64) && bool/not (ge-u8 b 91 && le-u8 b 93) &&
+  ne-u8 b 34 && ne-u8 b 40 && ne-u8 b 41 && ne-u8 b 44 && ne-u8 b 47 && ne-u8 b 123 && ne-u8 b 125
+
+-- | Canonical form of a header name: "content-TYPE" becomes "Content-Type". A name containing a byte
+-- that is not a header token, or a space, is returned unchanged.
+canonical-header-key: Bytes -> Bytes
+canonical-header-key key =
+  if all-token-at key 0 then
+    let out = new (len key) in
+    let lowered = lower-into-at out key 0 in
+    let raised = raise-words-at out 0 True in out
+  else slice key 0 (len key)
+
+-- | Check sixteen bytes at a time with portable SIMD, then finish the scalar tail.
+all-token-at: Bytes -> I64 -> Bool
+all-token-at key i =
+  let n = len-i64 key in
+  if 16 <= n && 0 <= i && i <= wrapping-sub-i64 n 16 then
+    let nn = from-i64 n in
+    if 16 <= nn then
+      let lim = nn - 16 in
+      let ni = from-i64 i in
+      if ni <= lim then
+        let mask = simd-u8x16-movemask (header-token-invalid-lanes (load-u128-at key i)) in
+        if eq-u32 mask 0 then all-token-at key (wrapping-add-i64 i 16) else False
+      else all-token-tail key i
+    else all-token-tail key i
+  else all-token-tail key i
+
+-- | Check remaining header-name bytes one byte at a time.
+all-token-tail: Bytes -> I64 -> Bool
+all-token-tail key i =
+  if 0 <= i && i < len-i64 key then
+    if token-u8 (get-u8-at key i) then all-token-tail key (wrapping-add-i64 i 1) else False
+  else True
+
+-- | Lowercase into the output sixteen bytes at a time with SIMD, then eight bytes with SWAR, then bytewise.
+lower-into-at: Bytes -> Bytes -> I64 -> Unit
+lower-into-at out key i =
+  let kn = len-i64 key in
+  let on = len-i64 out in
+  if 16 <= kn && 16 <= on && 0 <= i && i <= wrapping-sub-i64 kn 16 && i <= wrapping-sub-i64 on 16 then
+    let knn = from-i64 kn in
+    let onn = from-i64 on in
+    if 16 <= knn && 16 <= onn then
+      let ni = from-i64 i in
+      if ni <= knn - 16 && ni <= onn - 16 then
+        let w = store-u128-at out i (lower16 (load-u128-at key i)) in
+        lower-into-at out key (wrapping-add-i64 i 16)
+      else lower-into-swar out key i
+    else lower-into-swar out key i
+  else lower-into-swar out key i
+
+-- | Lowercase eight bytes with pure SWAR when at least eight bytes remain, then finish bytewise.
+lower-into-swar: Bytes -> Bytes -> I64 -> Unit
+lower-into-swar out key i =
+  let kn = len-i64 key in
+  let on = len-i64 out in
+  if 8 <= kn && 8 <= on && 0 <= i && i <= wrapping-sub-i64 kn 8 && i <= wrapping-sub-i64 on 8 then
+    let knn = from-i64 kn in
+    let onn = from-i64 on in
+    if 8 <= knn && 8 <= onn then
+      let ni = from-i64 i in
+      if ni <= knn - 8 && ni <= onn - 8 then
+        let w = store-le64-at out i (lower8 (load-le64-at key i)) in
+        lower-into-tail out key (wrapping-add-i64 i 8)
+      else lower-into-tail out key i
+    else lower-into-tail out key i
+  else lower-into-tail out key i
+
+-- | Lowercase remaining tail bytes one byte at a time.
+lower-into-tail: Bytes -> Bytes -> I64 -> Unit
+lower-into-tail out key i =
+  if 0 <= i && i < len-i64 key && i < len-i64 out then
+    let b = get-u8-at key i in
+    let w = set-u8-at out i (if ge-u8 b 65 && le-u8 b 90 then wrapping-add-u8 b 32 else b) in
+    lower-into-tail out key (wrapping-add-i64 i 1)
+  else ()
+
+-- | Uppercase the first byte and every byte after a hyphen.
+raise-words-at: Bytes -> I64 -> Bool -> Unit
+raise-words-at out i start =
+  if 0 <= i && i < len-i64 out then
+    let b = get-u8-at out i in
+    let w = if start && ge-u8 b 97 && le-u8 b 122 then set-u8-at out i (wrapping-sub-u8 b 32) else () in
+    raise-words-at out (wrapping-add-i64 i 1) (eq-u8 b 45)
+  else ()
+
+-- | Whether a machine byte is horizontal blank whitespace (SP 0x20 or HTAB 0x09).
+blank-u8: U8 -> Bool
+blank-u8 b = eq-u8 b 32 || eq-u8 b 9
+
+-- | Decide whether a physical line of byte length `first-len` may absorb a following continuation line
+-- when `has-next` indicates unread input remains and `next-byte` is the next unread byte.
+-- Empty lines (`first-len <= 0`, such as the blank line ending headers) never continue.
+should-continue-line: I64 -> Bool -> U8 -> Bool
+should-continue-line first-len has-next next-byte =
+  gt-i64 first-len 0 && has-next && blank-u8 next-byte
+
+-- | MIME header reader phase before any field line in the block.
+mime-phase-start: U8
+mime-phase-start = 0
+
+-- | MIME header reader phase while an open field may absorb continuation lines.
+mime-phase-field: U8
+mime-phase-field = 1
+
+-- | Absorbing terminal MIME header reader phase after the blank terminator line.
+mime-phase-done: U8
+mime-phase-done = 2
+
+-- | Absorbing error MIME header reader phase after a malformed header line.
+mime-phase-error: U8
+mime-phase-error = 3
+
+-- | MIME line action: finish header block at the blank line without reading body bytes.
+mime-act-done: U8
+mime-act-done = 0
+
+-- | MIME line action: start a new header field on a colon-bearing non-continuation line.
+mime-act-begin: U8
+mime-act-begin = 1
+
+-- | MIME line action: fold an indented continuation line onto the active header field.
+mime-act-continue: U8
+mime-act-continue = 2
+
+-- | MIME line action: reject the header block as malformed.
+mime-act-error: U8
+mime-act-error = 3
+
+-- | Classify one physical line of a MIME header block from the current parser `phase`,
+-- the physical line's byte length `line-len`, its leading byte `lead` (0 when empty), and `has-colon`.
+step-mime-line: U8 -> I64 -> U8 -> Bool -> U8
+step-mime-line phase line-len lead has-colon =
+  if eq-u8 phase mime-phase-done then mime-act-done
+  else if eq-u8 phase mime-phase-error then mime-act-error
+  else if le-i64 line-len 0 then mime-act-done
+  else if blank-u8 lead then
+    if eq-u8 phase mime-phase-field then mime-act-continue
+    else mime-act-error
+  else if has-colon then mime-act-begin
+  else mime-act-error
+
+-- | Next parser phase corresponding to a `step-mime-line` action code.
+mime-next-phase: U8 -> U8
+mime-next-phase act =
+  if eq-u8 act mime-act-done then mime-phase-done
+  else if eq-u8 act mime-act-begin then mime-phase-field
+  else if eq-u8 act mime-act-continue then mime-phase-field
+  else mime-phase-error
+
+-- | An empty physical line (`first-len <= 0`, such as the blank line ending headers)
+-- never absorbs a following continuation line, for every possible next byte (including SP and HTAB).
+proof blank-line-never-continues:
+  (first-len: I64) -> (has-next: Bool) -> (next-byte: U8) ->
+  (h: Eq (le-i64 first-len 0) True) ->
+  Eq (should-continue-line first-len has-next next-byte) False
+blank-line-never-continues first-len has-next next-byte h = by bv_decide
+
+-- | Line-ending bytes (CR 0x0D and LF 0x0A) never trigger continuation folding, so
+-- folding an active header value always stops before the blank header/body separator line.
+proof crlf-never-continues:
+  (first-len: I64) -> (has-next: Bool) ->
+  Eq (should-continue-line first-len has-next 13) False
+  && Eq (should-continue-line first-len has-next 10) False
+crlf-never-continues first-len has-next = by bv_decide
+
+-- | Necessary condition for line folding: whenever `should-continue-line` returns `True`,
+-- the preceding line is strictly non-empty, unread input remains, and `blank-u8 next-byte` holds.
+proof continuation-requires-nonempty-and-blank-lead:
+  (first-len: I64) -> (has-next: Bool) -> (next-byte: U8) ->
+  (h: Eq (should-continue-line first-len has-next next-byte) True) ->
+  Eq (gt-i64 first-len 0) True
+  && Eq has-next True
+  && Eq (blank-u8 next-byte) True
+continuation-requires-nonempty-and-blank-lead first-len has-next next-byte h = by bv_decide
+
+-- | Any byte other than SP (32) or HTAB (9) never continues a preceding line.
+proof nonblank-lead-never-continues:
+  (first-len: I64) -> (has-next: Bool) -> (next-byte: U8) ->
+  (h1: Eq (ne-u8 next-byte 32) True) ->
+  (h2: Eq (ne-u8 next-byte 9) True) ->
+  Eq (should-continue-line first-len has-next next-byte) False
+nonblank-lead-never-continues first-len has-next next-byte h1 h2 = by bv_decide
+
+-- | Sufficient condition for line folding: any strictly non-empty line followed by SP (32) or HTAB (9) continues.
+proof continuation-accepts-nonempty-blank-lead:
+  (first-len: I64) ->
+  (h: Eq (gt-i64 first-len 0) True) ->
+  Eq (should-continue-line first-len True 32) True
+  && Eq (should-continue-line first-len True 9) True
+continuation-accepts-nonempty-blank-lead first-len h = by bv_decide
+
+-- | In every active MIME header-reading phase (`start` or `field`), an empty physical line
+-- immediately terminates the header block (`mime-act-done`).
+proof mime-blank-line-terminates:
+  (lead: U8) -> (has-colon: Bool) ->
+  Eq (step-mime-line mime-phase-start 0 lead has-colon) mime-act-done
+  && Eq (step-mime-line mime-phase-field 0 lead has-colon) mime-act-done
+mime-blank-line-terminates lead has-colon = by bv_decide
+
+-- | Once the blank line terminates the MIME header block (`mime-phase-done`), no subsequent line
+-- (even one starting with SP or HTAB and carrying a colon) can ever begin or continue a header.
+proof mime-done-is-absorbing:
+  (line-len: I64) -> (lead: U8) -> (has-colon: Bool) ->
+  Eq (step-mime-line mime-phase-done line-len lead has-colon) mime-act-done
+  && Eq (mime-next-phase (step-mime-line mime-phase-done line-len lead has-colon)) mime-phase-done
+mime-done-is-absorbing line-len lead has-colon = by bv_decide
+
+-- | An initial continuation line (leading SP or HTAB at `mime-phase-start`) is always rejected (`mime-act-error`).
+proof mime-rejects-initial-fold:
+  (line-len: I64) -> (has-colon: Bool) ->
+  (h: Eq (gt-i64 line-len 0) True) ->
+  Eq (step-mime-line mime-phase-start line-len 32 has-colon) mime-act-error
+  && Eq (step-mime-line mime-phase-start line-len 9 has-colon) mime-act-error
+mime-rejects-initial-fold line-len has-colon h = by bv_decide
+
+-- | Any non-continuation non-empty line lacking a colon is always rejected (`mime-act-error`),
+-- preventing colon smuggling across continuation lines.
+proof mime-rejects-missing-colon:
+  (line-len: I64) -> (lead: U8) ->
+  (h1: Eq (gt-i64 line-len 0) True) ->
+  (h2: Eq (ne-u8 lead 32) True) ->
+  (h3: Eq (ne-u8 lead 9) True) ->
+  Eq (step-mime-line mime-phase-start line-len lead False) mime-act-error
+  && Eq (step-mime-line mime-phase-field line-len lead False) mime-act-error
+mime-rejects-missing-colon line-len lead h1 h2 h3 = by bv_decide
+
+-- | Two-step header-to-body boundary proof: across any non-error parser `phase0` and any blank
+-- separator line (`le-i64 len1 0`), advancing past that blank line and inspecting ANY subsequent
+-- line `(len2, lead2, colon2)` — even one starting with SP/HTAB (`32`/`9`) or containing `':'` —
+-- always yields `mime-act-done` and stays in `mime-phase-done`, never `mime-act-begin` or `mime-act-continue`.
+proof mime-blank-blocks-any-following-line:
+  (phase0: U8) -> (len1: I64) -> (lead1: U8) -> (colon1: Bool) ->
+  (len2: I64) -> (lead2: U8) -> (colon2: Bool) ->
+  (h-not-err: Eq (ne-u8 phase0 mime-phase-error) True) ->
+  (h-blank: Eq (le-i64 len1 0) True) ->
+  Eq (step-mime-line (mime-next-phase (step-mime-line phase0 len1 lead1 colon1)) len2 lead2 colon2) mime-act-done
+  && Eq (mime-next-phase (step-mime-line (mime-next-phase (step-mime-line phase0 len1 lead1 colon1)) len2 lead2 colon2)) mime-phase-done
+mime-blank-blocks-any-following-line phase0 len1 lead1 colon1 len2 lead2 colon2 h-not-err h-blank = by bv_decide
+
+-- | Clamp a natural length to signed 64-bit range while preserving zero versus positive classification.
+nat-to-i64-clamped: Nat -> I64
+nat-to-i64-clamped n =
+  if n <= 9223372036854775807 then to-i64 n else 9223372036854775807
+
+-- | Copy `[start, stop)` from `src` into `dst` starting at `di`, returning the advanced destination offset.
+copy-span: Bytes -> Nat -> Bytes -> Nat -> Nat -> Nat
+copy-span dst di src start stop =
+  if start <= stop then
+    let count = stop - start in
+    if di + count <= len dst && start + count <= len src then
+      let _ = copy-range dst src di start count in
+      di + count
+    else di
+  else di
+
+-- | Write one machine byte at `di` in `dst`, returning the advanced destination offset.
+write-u8: Bytes -> Nat -> U8 -> Nat
+write-u8 dst di byte =
+  if di < len dst then
+    let _ = set-u8 dst di byte in
+    di + 1
+  else di
+
+-- | Remove leading and trailing spaces and tabs, as header values and continuation lines require.
+trim-blanks: Bytes -> Bytes
+trim-blanks input =
+  let
+    n = len input
+    start = skip-blank-span input 0 n
+    stop = back-blank-span input n start
+  in slice input start stop
+
+-- | First offset in `[i, stop)` that is not a space or tab.
+skip-blank-span: Bytes -> Nat -> Nat -> Nat
+skip-blank-span input i stop =
+  if i < stop && i < len input && blank-u8 (get-u8 input i) then skip-blank-span input (i + 1) stop
+  else i
+
+-- | End offset in `[start, end]` after the last byte that is not a space or tab.
+back-blank-span: Bytes -> Nat -> Nat -> Nat
+back-blank-span input end start =
+  if end > start then
+    let prev = end - 1 in
+    if prev < len input && blank-u8 (get-u8 input prev) then back-blank-span input prev start
+    else end
+  else end
+
+-- | Saturating subtraction.
+minus: Nat -> Nat -> Nat
+minus a b = if b <= a then a - b else 0
+
+-- | Remove leading and trailing ASCII whitespace (space, tab, CR, LF).
+trim-bytes: Bytes -> Bytes
+trim-bytes input =
+  let start = skip-space input 0 in
+  slice input start (back-space input (len input) start)
+
+-- | First non-whitespace offset.
+skip-space: Bytes -> Nat -> Nat
+skip-space input i = if i < len input && space (get input i) then skip-space input (i + 1) else i
+
+-- | End after the last non-whitespace byte, not before start.
+back-space: Bytes -> Nat -> Nat -> Nat
+back-space input end start = if end > start && space (at input (minus end 1)) then back-space input (minus end 1) start else end
+
+-- | Whether a byte is ASCII whitespace for trimming.
+space: Nat -> Bool
+space b = b == 32 || b == 9 || b == 13 || b == 10
+
+-- | Locate one LF- or CRLF-terminated physical line starting at `start` without allocating.
+-- Returns the content end offset (excluding trailing CR/LF) and the offset after the LF.
+scan-line-span: Bytes -> Nat -> Result Error (Nat, Nat)
+scan-line-span input start =
+  if start > len input then Err (UnexpectedEnd start)
+  else
+    let lf-i = find-byte-from input (to-i64 start) (len-i64 input) 10 in
+    if 0 <= lf-i then
+      let
+        lf = from-i64 lf-i
+        content-end = if lf > start && at input (minus lf 1) == 13 then minus lf 1 else lf
+      in Ok (content-end, lf + 1)
+    else Err (UnexpectedEnd start)
+
+-- | Read one line without its line ending (LF or CRLF); returns the line and the offset after the LF.
+read-line: Bytes -> Nat -> Result Error (Bytes, Nat)
+read-line input start = case scan-line-span input start of
+  Err error -> Err error
+  Ok (end, next) -> Ok (slice input start end, next)
+
+-- | Read a line and any continuation lines (beginning with space or tab), joined by single spaces,
+-- with surrounding whitespace removed. An empty line returns immediately without inspecting following bytes.
+read-continued-line: Bytes -> Nat -> Result Error (Bytes, Nat)
+read-continued-line input start = case scan-line-span input start of
+  Err error -> Err error
+  Ok (end, next) ->
+    let first-len = nat-to-i64-clamped (minus end start) in
+    unfold-continued-span input first-len start end next
+
+-- | Unfold an initial span `[span-start, span-end)` plus any continuation lines starting at `after-first`
+-- gated by `should-continue-line first-len`, using at most two zero-allocation scans and one exact allocation.
+unfold-continued-span: Bytes -> I64 -> Nat -> Nat -> Nat -> Result Error (Bytes, Nat)
+unfold-continued-span input first-len span-start span-end after-first =
+  let
+    s0 = skip-blank-span input span-start span-end
+    e0 = back-blank-span input span-end s0
+    w0 = minus e0 s0
+    has-next = after-first < len input
+    next-u8 = if after-first < len input then get-u8 input after-first else 0
+  in
+  if bool/not (should-continue-line first-len has-next next-u8) then
+    Ok (slice input s0 e0, after-first)
+  else
+    let fuel = len input + 1 in
+    case measure-continuations fuel input first-len after-first w0 (w0 > 0) of
+      Err error -> Err error
+      Ok (total-len, end-offset) ->
+        let
+          out = new total-len
+          pos1 = copy-span out 0 input s0 e0
+          _ = fill-continuations fuel out pos1 input first-len after-first (w0 > 0)
+        in Ok (out, end-offset)
+
+-- | Measure total unfolded byte length and final offset across continuation lines without allocating.
+measure-continuations: Nat -> Bytes -> I64 -> Nat -> Nat -> Bool -> Result Error (Nat, Nat)
+measure-continuations fuel input first-len pos acc-len has-prior =
+  if fuel == 0 then Ok (acc-len, pos)
+  else
+    let
+      has-next = pos < len input
+      next-u8 = if pos < len input then get-u8 input pos else 0
+    in
+    if should-continue-line first-len has-next next-u8 then
+      case scan-line-span input pos of
+        Err error -> Err error
+        Ok (end, next) ->
+          let
+            s = skip-blank-span input pos end
+            e = back-blank-span input end s
+            w = minus e s
+          in
+          if w == 0 then measure-continuations (fuel - 1) input first-len next acc-len has-prior
+          else
+            let sep = if has-prior then 1 else 0 in
+            measure-continuations (fuel - 1) input first-len next (acc-len + sep + w) True
+    else Ok (acc-len, pos)
+
+-- | Copy trimmed continuation spans forward into pre-sized `out`, separated by single spaces.
+fill-continuations: Nat -> Bytes -> Nat -> Bytes -> I64 -> Nat -> Bool -> Nat
+fill-continuations fuel out write-pos input first-len pos has-prior =
+  if fuel == 0 then write-pos
+  else
+    let
+      has-next = pos < len input
+      next-u8 = if pos < len input then get-u8 input pos else 0
+    in
+    if should-continue-line first-len has-next next-u8 then
+      case scan-line-span input pos of
+        Err _ -> write-pos
+        Ok (end, next) ->
+          let
+            s = skip-blank-span input pos end
+            e = back-blank-span input end s
+            w = minus e s
+          in
+          if w == 0 then fill-continuations (fuel - 1) out write-pos input first-len next has-prior
+          else
+            let
+              wp1 = if has-prior then write-u8 out write-pos 32 else write-pos
+              wp2 = copy-span out wp1 input s e
+            in fill-continuations (fuel - 1) out wp2 input first-len next True
+    else write-pos
+
+-- | Read header lines up to and including the blank line that ends them.
+read-mime-header: Bytes -> Nat -> Result Error (MimeHeader, Nat)
+read-mime-header input start =
+  if start < len input && blank-u8 (get-u8 input start) then Err (MalformedHeader start)
+  else header-lines (len input + 1) input start mime-phase-start 0 0 0 0 mime-header
+
+-- | Step through MIME header lines via `step-mime-line`, tracking the open field purely by source offsets.
+header-lines: Nat -> Bytes -> Nat -> U8 -> Nat -> Nat -> Nat -> Nat -> MimeHeader -> Result Error (MimeHeader, Nat)
+header-lines fuel input pos phase field-start colon-pos first-end after-first header =
+  if fuel == 0 then Err (UnexpectedEnd pos)
+  else case scan-line-span input pos of
+    Err error -> Err error
+    Ok (line-end, next) ->
+      let
+        line-len = nat-to-i64-clamped (minus line-end pos)
+        lead = if pos < line-end && pos < len input then get-u8 input pos else 0
+        colon-opt = find-colon-span input pos line-end
+        has-colon = case colon-opt of Some _ -> True; None -> False
+        act = step-mime-line phase line-len lead has-colon
+        next-phase = mime-next-phase act
+      in
+      if eq-u8 act mime-act-done then
+        if eq-u8 phase mime-phase-field then
+          case commit-field-range input field-start colon-pos first-end after-first pos header of
+            Err error -> Err error
+            Ok done-header -> Ok (done-header, next)
+        else Ok (header, next)
+      else if eq-u8 act mime-act-continue then
+        header-lines (fuel - 1) input next next-phase field-start colon-pos first-end after-first header
+      else if eq-u8 act mime-act-begin then
+        let prev-res = (if eq-u8 phase mime-phase-field then
+              commit-field-range input field-start colon-pos first-end after-first pos header
+            else Ok header) in
+        case prev-res of
+          Err error -> Err error
+          Ok prev-header ->
+            case colon-opt of
+              None -> Err (MalformedHeader pos)
+              Some c ->
+                if c == pos || bool/not (key-bytes-span input pos c) then Err (MalformedHeader pos)
+                else header-lines (fuel - 1) input next next-phase pos c line-end next prev-header
+      else
+        if eq-u8 phase mime-phase-field then
+          case commit-field-range input field-start colon-pos first-end after-first pos header of
+            Err error -> Err error
+            Ok _ -> Err (MalformedHeader pos)
+        else Err (MalformedHeader pos)
+
+-- | Validate and insert one header field whose first line is `[field-start, first-end)` (colon at `colon-pos`)
+-- and whose folded continuation lines span `[after-first, stop-pos)`.
+commit-field-range: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> MimeHeader -> Result Error MimeHeader
+commit-field-range input field-start colon-pos first-end after-first stop-pos header =
+  let
+    s0 = skip-blank-span input (colon-pos + 1) first-end
+    e0 = back-blank-span input first-end s0
+    w0 = minus e0 s0
+  in
+  if after-first >= stop-pos then
+    if bool/not (value-bytes-span input s0 e0) then Err (MalformedHeader field-start)
+    else Ok (header-add header (slice input field-start colon-pos) (slice input s0 e0))
+  else
+    let
+      fuel = minus stop-pos after-first + 1
+      total-len = measure-range-lines fuel input after-first stop-pos w0 (w0 > 0)
+      value = new total-len
+      pos1 = copy-span value 0 input s0 e0
+      _ = fill-range-lines fuel value pos1 input after-first stop-pos (w0 > 0)
+    in
+    if bool/not (value-bytes-span value 0 (len value)) then Err (MalformedHeader field-start)
+    else Ok (header-add header (slice input field-start colon-pos) value)
+
+-- | Measure unfolded byte count across already-scanned continuation lines in `[pos, stop-pos)`.
+measure-range-lines: Nat -> Bytes -> Nat -> Nat -> Nat -> Bool -> Nat
+measure-range-lines fuel input pos stop-pos acc-len has-prior =
+  if fuel == 0 || pos >= stop-pos then acc-len
+  else case scan-line-span input pos of
+    Err _ -> acc-len
+    Ok (end, next) ->
+      let
+        s = skip-blank-span input pos end
+        e = back-blank-span input end s
+        w = minus e s
+      in
+      if w == 0 then measure-range-lines (fuel - 1) input next stop-pos acc-len has-prior
+      else
+        let sep = if has-prior then 1 else 0 in
+        measure-range-lines (fuel - 1) input next stop-pos (acc-len + sep + w) True
+
+-- | Copy already-scanned continuation lines in `[pos, stop-pos)` forward into `out`.
+fill-range-lines: Nat -> Bytes -> Nat -> Bytes -> Nat -> Nat -> Bool -> Nat
+fill-range-lines fuel out write-pos input pos stop-pos has-prior =
+  if fuel == 0 || pos >= stop-pos then write-pos
+  else case scan-line-span input pos of
+    Err _ -> write-pos
+    Ok (end, next) ->
+      let
+        s = skip-blank-span input pos end
+        e = back-blank-span input end s
+        w = minus e s
+      in
+      if w == 0 then fill-range-lines (fuel - 1) out write-pos input next stop-pos has-prior
+      else
+        let
+          wp1 = if has-prior then write-u8 out write-pos 32 else write-pos
+          wp2 = copy-span out wp1 input s e
+        in fill-range-lines (fuel - 1) out wp2 input next stop-pos True
+
+-- | Whether every byte in `[i, stop)` is a token byte or a space; keys with spaces are accepted
+-- as given (and left uncanonicalized), and any other byte makes the line malformed.
+key-bytes-span: Bytes -> Nat -> Nat -> Bool
+key-bytes-span input i stop =
+  if i < stop && i < len input then
+    let b = get input i in
+    (token-byte b || b == 32) && key-bytes-span input (i + 1) stop
+  else True
+
+-- | Whether every byte in `[i, stop)` has no control bytes other than tab.
+value-bytes-span: Bytes -> Nat -> Nat -> Bool
+value-bytes-span input i stop =
+  if i < stop && i < len input then
+    let b = get input i in
+    ((b >= 32 && bool/not (b == 127)) || b == 9) && value-bytes-span input (i + 1) stop
+  else True
+
+-- | Offset of the first colon inside `[i, stop)` via SIMD byte search.
+find-colon-span: Bytes -> Nat -> Nat -> Option Nat
+find-colon-span input i stop =
+  if i <= stop && stop <= len input then
+    let hit = find-byte-from input (to-i64 i) (to-i64 stop) 58 in
+    if 0 <= hit then Some (from-i64 hit) else None
+  else None
+
+-- | The code of a status line span `[start, stop)` of at least four bytes whose fourth byte is a space
+-- or hyphen, if its first three bytes are digits forming a code of at least 100.
+code-of-span: Bytes -> Nat -> Nat -> Option Nat
+code-of-span input start stop =
+  if start + 4 <= stop && stop <= len input
+     && (at input (start + 3) == 32 || at input (start + 3) == 45)
+     && digit (at input start) && digit (at input (start + 1)) && digit (at input (start + 2)) then
+    let code = (minus (at input start) 48) * 100 + (minus (at input (start + 1)) 48) * 10 + minus (at input (start + 2)) 48 in
+    if code >= 100 then Some code else None
+  else None
+
+-- | Whether a byte is a decimal digit.
+digit: Nat -> Bool
+digit b = b >= 48 && b <= 57
+
+-- | Whether a code matches an expected prefix: 0 accepts any code, one to three digits must match its leading digits.
+code-matches: Nat -> Nat -> Bool
+code-matches expected code =
+  if expected == 0 then True
+  else if expected < 10 then div code 100 == expected
+  else if expected < 100 then div code 10 == expected
+  else code == expected
+
+-- | Read a single status line "ddd message" and check its code against an expected prefix (0 accepts any);
+-- a continuation line "ddd-message" is malformed here. Returns the code, message and next offset.
+read-code-line: Bytes -> Nat -> Nat -> Result Error (Nat, Bytes, Nat)
+read-code-line input start expected = case scan-line-span input start of
+  Err error -> Err error
+  Ok (end, next) -> case code-of-span input start end of
+    None -> Err (MalformedCode start)
+    Some code ->
+      if at input (start + 3) == 45 then Err (MalformedCode start)
+      else if bool/not (code-matches expected code) then Err (UnexpectedCode expected code)
+      else Ok (code, slice input (start + 4) end, next)
+
+-- | Read a possibly multi-line response: lines "ddd-text" continue it, and a line "ddd text" with the same
+-- code ends it; other lines inside are kept verbatim. Message lines are joined with LF in one exact allocation.
+read-response: Bytes -> Nat -> Nat -> Result Error (Nat, Bytes, Nat)
+read-response input start expected = case scan-line-span input start of
+  Err error -> Err error
+  Ok (end0, next0) -> case code-of-span input start end0 of
+    None -> Err (MalformedCode start)
+    Some code ->
+      if at input (start + 3) == 45 then
+        let
+          first-msg-len = minus end0 (start + 4)
+          fuel = len input + 1
+        in
+        case measure-response-lines fuel input next0 code first-msg-len of
+          Err error -> Err error
+          Ok (total-len, final-next) ->
+            if bool/not (code-matches expected code) then Err (UnexpectedCode expected code)
+            else
+              let
+                out = new total-len
+                wp1 = copy-span out 0 input (start + 4) end0
+                _ = fill-response-lines fuel out wp1 input next0 code
+              in Ok (code, out, final-next)
+      else if code-matches expected code then
+        Ok (code, slice input (start + 4) end0, next0)
+      else Err (UnexpectedCode expected code)
+
+-- | Measure total message length and ending offset of a multi-line response without allocating.
+measure-response-lines: Nat -> Bytes -> Nat -> Nat -> Nat -> Result Error (Nat, Nat)
+measure-response-lines fuel input pos code acc-len =
+  if fuel == 0 then Err (UnexpectedEnd pos)
+  else case scan-line-span input pos of
+    Err error -> Err error
+    Ok (end, next) -> case code-of-span input pos end of
+      Some c ->
+        if c == code then
+          let seg-len = minus end (pos + 4) in
+          if at input (pos + 3) == 32 then Ok (acc-len + 1 + seg-len, next)
+          else measure-response-lines (fuel - 1) input next code (acc-len + 1 + seg-len)
+        else measure-response-lines (fuel - 1) input next code (acc-len + 1 + minus end pos)
+      None -> measure-response-lines (fuel - 1) input next code (acc-len + 1 + minus end pos)
+
+-- | Copy multi-line response message spans forward into pre-sized `out`, separated by LF.
+fill-response-lines: Nat -> Bytes -> Nat -> Bytes -> Nat -> Nat -> Nat
+fill-response-lines fuel out write-pos input pos code =
+  if fuel == 0 then write-pos
+  else case scan-line-span input pos of
+    Err _ -> write-pos
+    Ok (end, next) ->
+      let wp1 = write-u8 out write-pos 10 in
+      case code-of-span input pos end of
+        Some c ->
+          if c == code then
+            let wp2 = copy-span out wp1 input (pos + 4) end in
+            if at input (pos + 3) == 32 then wp2
+            else fill-response-lines (fuel - 1) out wp2 input next code
+          else
+            let wp2 = copy-span out wp1 input pos end in
+            fill-response-lines (fuel - 1) out wp2 input next code
+        None ->
+          let wp2 = copy-span out wp1 input pos end in
+          fill-response-lines (fuel - 1) out wp2 input next code
+
+-- | The dot decoder's state between bytes.
+data DotReadState
+  -- | At the start of a line, where a dot may begin stuffing or the terminator.
+  | ReadLineStart: DotReadState
+  -- | After a dot at the start of a line.
+  | ReadDot: DotReadState
+  -- | After a dot and a CR at the start of a line.
+  | ReadDotCR: DotReadState
+  -- | After a CR inside a line.
+  | ReadCR: DotReadState
+  -- | Inside a line.
+  | ReadData: DotReadState
+
+-- | Decode a dot-encoded body up to the terminating ".\r\n" or ".\n": a leading dot is removed from each
+-- line, CRLF becomes LF, and a CR not followed by LF is kept. Returns the body and the offset after the terminator.
+read-dot-bytes: Bytes -> Nat -> Result Error (Bytes, Nat)
+read-dot-bytes input start =
+  let fuel = len input * 2 + 2 in
+  case dot-measure fuel input start ReadLineStart 0 of
+    Err error -> Err error
+    Ok (out-len, end-offset) ->
+      let
+        out = new out-len
+        _ = dot-fill fuel out 0 input start ReadLineStart
+      in Ok (out, end-offset)
+
+-- | Count decoded bytes and locate the offset after the terminating dot line without allocating.
+dot-measure: Nat -> Bytes -> Nat -> DotReadState -> Nat -> Result Error (Nat, Nat)
+dot-measure fuel input i state count =
+  if fuel == 0 || i >= len input then Err (UnexpectedEnd i)
+  else
+    let
+      c = get input i
+      next-fuel = fuel - 1
+      step-data = (\n ->
+        if c == 13 then dot-measure next-fuel input (i + 1) ReadCR n
+        else if c == 10 then dot-measure next-fuel input (i + 1) ReadLineStart (n + 1)
+        else dot-measure next-fuel input (i + 1) ReadData (n + 1))
+    in
+    case state of
+      ReadLineStart -> if c == 46 then dot-measure next-fuel input (i + 1) ReadDot count else step-data count
+      ReadDot ->
+        if c == 13 then dot-measure next-fuel input (i + 1) ReadDotCR count
+        else if c == 10 then Ok (count, i + 1)
+        else step-data count
+      ReadDotCR -> if c == 10 then Ok (count, i + 1) else dot-measure next-fuel input i ReadData (count + 1)
+      ReadCR -> if c == 10 then dot-measure next-fuel input (i + 1) ReadLineStart (count + 1) else dot-measure next-fuel input i ReadData (count + 1)
+      ReadData -> step-data count
+
+-- | Write decoded dot-body bytes forward into pre-sized `out`.
+dot-fill: Nat -> Bytes -> Nat -> Bytes -> Nat -> DotReadState -> Nat
+dot-fill fuel out wp input i state =
+  if fuel == 0 || i >= len input then wp
+  else
+    let
+      c = get-u8 input i
+      next-fuel = fuel - 1
+      step-data = (\pos ->
+        if eq-u8 c 13 then dot-fill next-fuel out pos input (i + 1) ReadCR
+        else if eq-u8 c 10 then dot-fill next-fuel out (write-u8 out pos 10) input (i + 1) ReadLineStart
+        else dot-fill next-fuel out (write-u8 out pos c) input (i + 1) ReadData)
+    in
+    case state of
+      ReadLineStart -> if eq-u8 c 46 then dot-fill next-fuel out wp input (i + 1) ReadDot else step-data wp
+      ReadDot ->
+        if eq-u8 c 13 then dot-fill next-fuel out wp input (i + 1) ReadDotCR
+        else if eq-u8 c 10 then wp
+        else step-data wp
+      ReadDotCR -> if eq-u8 c 10 then wp else dot-fill next-fuel out (write-u8 out wp 13) input i ReadData
+      ReadCR ->
+        if eq-u8 c 10 then dot-fill next-fuel out (write-u8 out wp 10) input (i + 1) ReadLineStart
+        else dot-fill next-fuel out (write-u8 out wp 13) input i ReadData
+      ReadData -> step-data wp
+
+-- | The dot encoder's state between bytes.
+data DotWriteState
+  -- | Before any byte.
+  | WriteBegin: DotWriteState
+  -- | At the start of a line.
+  | WriteLineStart: DotWriteState
+  -- | Inside a line.
+  | WriteData: DotWriteState
+  -- | After a CR.
+  | WriteCR: DotWriteState
+
+-- | Dot-encode a body: a dot doubled at the start of each line, a lone LF expanded to CRLF, existing
+-- CRLF kept, and the body closed with CRLF (unless it already ended a line) and ".\r\n".
+dot-encode: Bytes -> Bytes
+dot-encode body =
+  let
+    fuel = len body + 1
+    (end-state, body-len) = dot-encode-measure fuel body 0 WriteBegin 0
+    total-len = body-len + dot-close-len end-state
+    out = new total-len
+    wp = dot-encode-fill fuel out 0 body 0 WriteBegin
+    _ = dot-close-fill out wp end-state
+  in out
+
+-- | Measure encoded payload byte count and final encoder state without allocating.
+dot-encode-measure: Nat -> Bytes -> Nat -> DotWriteState -> Nat -> (DotWriteState, Nat)
+dot-encode-measure fuel body i state count =
+  if fuel == 0 || i >= len body then (state, count)
+  else
+    let
+      c = get-u8 body i
+      next-fuel = fuel - 1
+      step-data = (\n ->
+        if eq-u8 c 13 then dot-encode-measure next-fuel body (i + 1) WriteCR (n + 1)
+        else if eq-u8 c 10 then dot-encode-measure next-fuel body (i + 1) WriteLineStart (n + 2)
+        else dot-encode-measure next-fuel body (i + 1) WriteData (n + 1))
+    in
+    case state of
+      WriteCR -> dot-encode-measure next-fuel body (i + 1) (if eq-u8 c 10 then WriteLineStart else WriteData) (count + 1)
+      WriteData -> step-data count
+      _ -> step-data (if eq-u8 c 46 then count + 1 else count)
+
+-- | Exact number of closing terminator bytes required for the final dot-encoder state.
+dot-close-len: DotWriteState -> Nat
+dot-close-len state = case state of
+  WriteLineStart -> 3
+  WriteCR -> 4
+  WriteBegin -> 5
+  WriteData -> 5
+
+-- | Write dot-encoded body bytes forward into pre-sized `out`.
+dot-encode-fill: Nat -> Bytes -> Nat -> Bytes -> Nat -> DotWriteState -> Nat
+dot-encode-fill fuel out wp body i state =
+  if fuel == 0 || i >= len body then wp
+  else
+    let
+      c = get-u8 body i
+      next-fuel = fuel - 1
+      step-data = (\pos ->
+        if eq-u8 c 13 then dot-encode-fill next-fuel out (write-u8 out pos 13) body (i + 1) WriteCR
+        else if eq-u8 c 10 then
+          let wp1 = write-u8 out (write-u8 out pos 13) 10 in
+          dot-encode-fill next-fuel out wp1 body (i + 1) WriteLineStart
+        else dot-encode-fill next-fuel out (write-u8 out pos c) body (i + 1) WriteData)
+    in
+    case state of
+      WriteCR -> dot-encode-fill next-fuel out (write-u8 out wp c) body (i + 1) (if eq-u8 c 10 then WriteLineStart else WriteData)
+      WriteData -> step-data wp
+      _ ->
+        let wp1 = if eq-u8 c 46 then write-u8 out wp 46 else wp in
+        step-data wp1
+
+-- | Write the closing `[CRLF].\r\n` sequence for the final dot-encoder state.
+dot-close-fill: Bytes -> Nat -> DotWriteState -> Nat
+dot-close-fill out wp state = case state of
+  WriteLineStart -> write-u8 out (write-u8 out (write-u8 out wp 46) 13) 10
+  WriteCR -> write-u8 out (write-u8 out (write-u8 out (write-u8 out wp 10) 46) 13) 10
+  WriteBegin -> write-u8 out (write-u8 out (write-u8 out (write-u8 out (write-u8 out wp 13) 10) 46) 13) 10
+  WriteData -> write-u8 out (write-u8 out (write-u8 out (write-u8 out (write-u8 out wp 13) 10) 46) 13) 10
+
+-- | Render header fields as "Key: value\r\n" lines in order, followed by the blank line, in one exact allocation.
+render-header: MimeHeader -> Bytes
+render-header header = case header of
+  Header fields ->
+    let
+      total-len = rendered-fields-len fields 2
+      out = new total-len
+      wp = write-rendered-fields out 0 fields
+      _ = write-u8 out (write-u8 out wp 13) 10
+    in out
+
+-- | Sum wire byte count across all header fields.
+rendered-fields-len: List (Bytes, List Bytes) -> Nat -> Nat
+rendered-fields-len fields acc = case fields of
+  Nil -> acc
+  Cons field rest -> case field of
+    (key, values) -> rendered-fields-len rest (rendered-values-len (len key) values acc)
+
+-- | Sum wire byte count (`key + ": " + value + "\r\n"`) for each value of a single key.
+rendered-values-len: Nat -> List Bytes -> Nat -> Nat
+rendered-values-len key-len values acc = case values of
+  Nil -> acc
+  Cons value rest -> rendered-values-len key-len rest (acc + key-len + len value + 4)
+
+-- | Write each field's `"Key: value\r\n"` lines forward into pre-sized `out`.
+write-rendered-fields: Bytes -> Nat -> List (Bytes, List Bytes) -> Nat
+write-rendered-fields out wp fields = case fields of
+  Nil -> wp
+  Cons field rest -> case field of
+    (key, values) -> write-rendered-fields out (write-rendered-values out wp key values) rest
+
+-- | Write one `"Key: value\r\n"` line per value forward into `out`.
+write-rendered-values: Bytes -> Nat -> Bytes -> List Bytes -> Nat
+write-rendered-values out wp key values = case values of
+  Nil -> wp
+  Cons value rest ->
+    let
+      wp1 = copy-span out wp key 0 (len key)
+      wp2 = write-u8 out (write-u8 out wp1 58) 32
+      wp3 = copy-span out wp2 value 0 (len value)
+      wp4 = write-u8 out (write-u8 out wp3 13) 10
+    in write-rendered-values out wp4 key rest

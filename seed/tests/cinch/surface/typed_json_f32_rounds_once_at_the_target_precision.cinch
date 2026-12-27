@@ -1,0 +1,4 @@
+value: F32
+import data "number.json" as value
+main: Int
+main = if {{predicate}} then 0 else 1

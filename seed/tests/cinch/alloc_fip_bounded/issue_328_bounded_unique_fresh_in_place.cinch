@@ -1,0 +1,15 @@
+-- expect: run 0
+#![global-allocator("pool")]
+import data/list as list
+
+#[alloc("in-place")]
+app: list/List Int -> list/List Int -> list/List Int
+app xs ys = case xs of
+  list/Nil -> ys
+  list/Cons x rest -> list/Cons x (app rest ys)
+
+#[alloc("bounded(1)")]
+main: Int
+main = case app (list/Cons 1 list/Nil) list/Nil of
+  list/Nil -> 1
+  list/Cons x _ -> x - 1

@@ -28,38 +28,10 @@ fn global_identity_boundaries_and_utf8() {
         ("#kernel.ForeignIO", "IO|-"),
         ("main", "Main.main|-"),
     ];
-    let rows = cases
-        .iter()
-        .map(|(name, _)| format!("inspect \"{name}\""))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let source = r#"module Main where
-  import Cinch.ExportType (export-global)
-  import Cinch.Nominal (raw-interface-global)
-  import Data.String
-  import Data.Path (path-from-string)
-  import Effect.Fs (fs-write)
-
-  inspect :: String -> String
-  inspect name =
-    let exported = (case export-global name of Ok text -> text; Err message -> string-concat "!" message) in
-    let admitted = (case raw-interface-global name of Some text -> text; None -> "-") in
-    string-concat-all [exported, "|", admitted, "\n"]
-
-  report :: String
-  report = string-concat-all [ROWS]
-  main :: Unit ->{IO r} Int
-  main u = with (io = newIO ()) in case fs-write (path-from-string "report.txt") (string-to-bytes report) of Ok done -> 0; Err error -> 1
-"#
-    .replace("ROWS", &rows);
-    let dir = common::project(
-        "identity_decode",
-        &[
-            ("Cinch.ExportType.cinch", include_str!("../../compiler/Cinch.ExportType.cinch")),
-            ("Cinch.Nominal.cinch", include_str!("../../compiler/Cinch.Nominal.cinch")),
-            ("Main.cinch", &source),
-        ],
+    let source = common::cinch_corpus::source(
+        "bootstrap_identity_decode", "global_identity_boundaries_and_utf8",
     );
+    let dir = common::project("identity_decode", &[("Main.cinch", source)]);
     let exe = common::build_executable(&dir, "Main.cinch", "decode").expect("build identity readers");
     let run = std::process::Command::new(exe)
         .current_dir(&dir)

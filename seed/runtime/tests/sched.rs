@@ -25,7 +25,7 @@ use std::hint::black_box;
 use std::process::{Command, Output};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, Once};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -50,11 +50,18 @@ const WATCHDOG_SECS: u64 = 120;
 // Layouts and blocks
 // ---------------------------------------------------------------------------
 
-// Closure captures here are raw. Ok owns one tagged payload.
-const OK: u32 = shape_field(1, 1);
+/// Closure shapes: `{ code; arity; filled; saved... }`.
+const CLO_NONE: u64 = shape_field(0, 0) as u64; // nothing saved
+const CLO_TWO: u64 = shape_field(0, 0) as u64; // saved: two raw words
+/// The prelude `Ok`: tag 1, `{ TObj payload }`.
+const OK: u64 = shape_field(1, 0b1) as u64;
 
+/// Enable reference counting, as a reclaiming program's global constructor does.
 fn setup() {
-    cinch_reclaim_enable();
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        cinch_reclaim_enable();
+    });
 }
 
 type Stub = unsafe extern "C" fn(i64, i64, *mut i64) -> i64;
@@ -73,7 +80,7 @@ fn field(block: i64, k: usize) -> i64 {
 
 /// A heap closure owning `saved` (raw words).
 fn closure(code: Stub, saved: &[i64]) -> i64 {
-    let shape = shape_field(0, 0);
+    let shape = if saved.is_empty() { CLO_NONE } else { CLO_TWO };
     assert!(saved.is_empty() || saved.len() == 2);
     let size = ((3 + saved.len()) * 8) as i64;
     let p = unsafe { cinch_alloc_shaped(size, i64::from(KIND_CLOSURE), shape as i64) }.cast::<i64>();
@@ -668,6 +675,51 @@ extern "C" fn scenario_main() -> i64 {
     0
 }
 
+// ---------------------------------------------------------------------------
+// Work stealing across workers: recursive fork-join spawned from one thread
+// ---------------------------------------------------------------------------
+
+static STEAL_THREADS: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
+
+unsafe extern "C" fn worksteal_leaf(clo: i64, _argc: i64, _argv: *mut i64) -> i64 {
+    let i = unimm(saved(clo, 0));
+    let mut acc = i;
+    for k in 0..2000u64 {
+        acc = black_box(acc.wrapping_mul(6364136223846793005).wrapping_add(k));
+    }
+    let tid = thread_id();
+    let mut seen = STEAL_THREADS.lock().unwrap();
+    if !seen.contains(&tid) {
+        seen.push(tid);
+    }
+    drop(seen);
+    ok(clo, i * 2 + 1)
+}
+
+fn worksteal() {
+    setup();
+    let base = live();
+    let scope = cinch_scope_open();
+    // Spawn 512 CPU-bound fibers from a single thread: fills the 256-slot
+    // local ring, triggers batch overflow, and lets peer workers steal half
+    // of the local ring.
+    let handles: Vec<i64> = (0..512u64).map(|i| spawn(scope, worksteal_leaf, &[imm(i), 0])).collect();
+    let results = join(scope, &handles);
+    unsafe { cinch_scope_close(scope) };
+    let in_order = results.iter().enumerate().all(|(i, r)| *r == i as u64 * 2 + 1);
+    let distinct_threads = STEAL_THREADS.lock().unwrap().len();
+    let stats = sched::stats();
+    println!(
+        "sched: in_order={} distinct_threads={} steals={} queued={} leaked={} exit_check={}",
+        u8::from(in_order),
+        distinct_threads,
+        sched::steals(),
+        stats.queued,
+        live() as i64 - base as i64,
+        cinch_exit_check(0),
+    );
+}
+
 fn run_scenario(name: &str) {
     match name.trim_end_matches("@main") {
         "single" => single(),
@@ -680,6 +732,7 @@ fn run_scenario(name: &str) {
         "sleep" => sleep(),
         "bench" => bench(),
         "suspended" => suspended(),
+        "worksteal" => worksteal(),
         other => panic!("unknown scenario {other}"),
     }
 }
@@ -889,4 +942,18 @@ fn what_tasks_cost() {
         "suspended: fibers={} {} tasks suspended after {} ms, {} KiB resident for them, {} stacks mapped, cancelled and joined in {} ms",
         r["fibers"], r["count"], r["started_ms"], r["resident_kib"], r["stacks"], r["closed_ms"]
     );
+}
+
+#[test]
+fn work_stealing_balances_fork_join_tasks_across_workers() {
+    if !sched::FIBERS {
+        return;
+    }
+    let r = report("worksteal@main", "4", &[("CINCH_LEAK_CHECK", "1")]);
+    assert_eq!(r["in_order"], "1", "{r:?}");
+    assert_eq!(r["leaked"], "0", "{r:?}");
+    assert_eq!(r["exit_check"], "0", "{r:?}");
+    assert_eq!(r["queued"], "0", "{r:?}");
+    assert!(number(&r, "distinct_threads") >= 2, "expected multiple workers to execute fibers: {r:?}");
+    assert!(number(&r, "steals") > 0, "expected work-stealing transfers across workers: {r:?}");
 }
