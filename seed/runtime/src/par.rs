@@ -32,12 +32,11 @@
 //!
 //! # Publication
 //!
-//! Work is published only when it can be taken at once: when more
-//! participants are idle than jobs are queued ([`wants_work`]). Otherwise
-//! `parBoth` runs `f ()` then `g ()` inline, and a range runs its next
-//! index inline. A range splits off its upper half only when, in
-//! addition, the splitting participant's deque is empty (lazy binary
-//! splitting). A full deque also runs inline.
+//! `parBoth` and the first split of a range require more idle participants
+//! than queued jobs ([`wants_work`]). Ranges also wait for an empty local
+//! deque. Large ranges keep these checks on every split. Once a short
+//! range has split, each participant exposes its remaining siblings before
+//! entering a potentially long callback. A full deque always runs inline.
 //!
 //! Before a job becomes stealable, the publishing thread marks the
 //! callback closure (and `parMap`'s input array) with
@@ -95,8 +94,7 @@ const UNIT_WORD: i64 = 0;
 pub const MAX_PARTICIPANTS: usize = 256;
 
 /// Jobs one deque holds; a power of two. A participant whose deque is
-/// full runs the work inline. Publication needs an idle participant per
-/// queued job, so a deque rarely holds more than the budget.
+/// full runs the work inline.
 const DEQUE_CAP: usize = 1024;
 const DEQUE_MASK: usize = DEQUE_CAP - 1;
 
@@ -1004,9 +1002,8 @@ unsafe fn exec_range(job: *const JobHeader, me: &'static Participant) {
     }
 }
 
-/// Invoke `ctx` at every index of `lo..hi`, splitting the upper half off
-/// as a job whenever some participant is idle and the caller's deque is
-/// empty (lazy binary splitting), and join the splits before returning.
+/// Invoke `ctx` at every index of `lo..hi`, splitting off upper halves
+/// and joining all splits before returning.
 ///
 /// # Safety
 ///
@@ -1016,6 +1013,12 @@ unsafe fn run_range(me: &'static Participant, ctx: &RangeCtx, lo: usize, hi: usi
     let mut splits: [MaybeUninit<RangeJob>; MAX_SPLITS] = [const { MaybeUninit::uninit() }; MAX_SPLITS];
     let mut made = 0;
     let (mut i, mut end) = (lo, hi);
+    // At most two items per participant (e.g. parser batches): a worker
+    // can finish its entire share while another is still in callback 0.
+    // After the first demand-driven split, keep siblings stealable. Use
+    // the whole call length so the tails of large maps stay lazy.
+    let len = unsafe { arrays::cinch_array_len(ctx.out) } as usize;
+    let short = len <= 2 * budget();
     // Build the stack-local immortal closure shadow once per range so repeated
     // invocations never write to `ctx.f`'s header cache line.
     let mut local = if rc::reclaiming() {
@@ -1024,7 +1027,14 @@ unsafe fn run_range(me: &'static Participant, ctx: &RangeCtx, lo: usize, hi: usi
         LocalClosure { buf: [0; 2 + LOCAL_CLOSURE_MAX_WORDS], active: false }
     };
     while i < end {
-        if end - i >= 2 && made < MAX_SPLITS && me.deque.is_empty() && wants_work() && me.deque.has_room() {
+        // Only the original frame starts at zero. Every upper half has
+        // already been published, even if its owner popped it back.
+        let shared = lo != 0 || made != 0;
+        if end - i >= 2
+            && made < MAX_SPLITS
+            && ((short && shared) || (me.deque.is_empty() && wants_work()))
+            && me.deque.has_room()
+        {
             let mid = i + (end - i) / 2;
             ctx.mark();
             // If `ctx.mark()` promoted captures, refresh the local shadow so
