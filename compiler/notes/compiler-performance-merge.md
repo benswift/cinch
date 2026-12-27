@@ -502,3 +502,59 @@ In 11 additional four-worker pairs it moved from 270 to 282 ms, with
 six faster releases. Parsing improved from 1.580 to 1.407 seconds
 (10/11 faster) and process wall time from 1.863 to 1.810 (9/11 faster).
 The parser gain repeated, while the magnitude of the teardown cost varied.
+
+## Returning inline byte storage
+
+The allocator trace on the frozen 445-file compiler input found a single
+walk releasing 8,336,934 small blocks. Constructor blocks could return
+to another thread's heap in batches. Most strings still required an
+individual return. The checkout runtime now uses the byte destructor's
+storage check to let inline buffers join the existing batch. A buffer
+owning an external allocation still runs its destructor.
+
+In a two-worker trace there were exactly 4,108,195 remote blocks in both
+runs. Individual remote frees fell from 683,457 to 938. Including batches,
+the total number of publications to remote lists fell from 736,969 to
+65,114 (91.2% fewer). The module and span report matched. These counts
+measure teardown only.
+
+In a stress test, one thread allocated 1,024 lists of 1,024 constructor
+cells, each with a 1–32 byte inline buffer. Four other threads released
+the lists. Median time over 11 pairs fell from 29.0 ms to 9.4 ms,
+including synchronization and excluding the owner's subsequent drain.
+In 12 paired single-worker runs of the compiler parser on separate cores
+with placement swapped, medians were 3.754 s and 3.762 s. Timing noise
+exceeded the difference. The prototype measurements used the
+same parser object linked against each checkout runtime. The bootstrap
+pins are unchanged.
+
+## Source scans and task sizes
+
+When both passes agree on comment and quote boundaries, the parser can
+often establish in one scan that neither Unicode normalization nor island
+masking will change the source. Ambiguous apostrophes, dash operators and
+unquoted special bytes still take the original ordered passes. Line
+comments use bounded byte search for LF.
+
+A model of the section partitioner used 334 compiler sources (14.24 MB
+including bundle framing). The sample follows imports from the 37 changed
+modules under `compiler/cinch/` on the performance lane at `9cb8c138a`
+relative to `4c816d18e`, excluding three imports absent from the checkout. All 334
+files qualified individually for skipping both rewrites in the model.
+The partitioner keeps files in source order and compares the distances
+to the boundaries before and after the target, breaking ties early.
+
+| Tasks | Largest group / mean before | After |
+| ---: | ---: | ---: |
+| 4 | 1.019 | 1.007 |
+| 8 | 1.035 | 1.021 |
+| 16 | 1.176 | 1.041 |
+| 32 | 1.605 | 1.108 |
+| 64 | 2.149 | 1.391 |
+
+The largest byte group was unchanged on the 256-file skewed workload.
+On the eight-file short-range workload at two workers, four groups had
+a largest-to-mean ratio of 1.995 before and 1.008 after. At four workers
+each of the eight files already gets its own task. File sizes are a
+proxy for work. Parser timings and process CPU are still needed to
+quantify the impact on scaling.

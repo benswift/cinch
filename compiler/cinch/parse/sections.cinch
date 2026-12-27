@@ -60,9 +60,20 @@ split-source-sections entry-name src =
   in if first == len src then []
     else scan-source-sections (path-basename entry-name) marker src first (line-at src 0 first 1) []
 
+-- Stop at the closer of two adjacent file boundaries. Compare their
+-- midpoint with the remaining bytes per task without rounding either
+-- side. Always rounding up can leave a tiny last task and give one
+-- worker an extra large file.
+close-section-group: Nat -> Nat -> Nat -> Nat -> List (String, Nat, Nat, Nat) -> Bool
+close-section-group size start remaining end rest = case rest of
+  [] -> True
+  (_, _, next-end, _) : _ ->
+    let here = saturating-sub end start
+        there = saturating-sub next-end start
+    in (here + there) * remaining >= 2 * saturating-sub size start
+
 -- Keep sections in source order so diagnostics and duplicate names are
--- deterministic. Divide the remaining bytes among the remaining tasks.
--- Recompute the target after a large file overshoots a boundary.
+-- deterministic. Recompute the target after each cut.
 section-groups:
   Nat -> Nat -> Nat -> List (String, Nat, Nat, Nat) ->
   List (String, Nat, Nat, Nat) -> List (List (String, Nat, Nat, Nat)) ->
@@ -73,7 +84,7 @@ section-groups size start remaining sections group acc = case sections of
     _ -> reverse (reverse group : acc)
   first : rest -> case first of
     (_, _, end, _) ->
-      if remaining > 1 && (saturating-sub end start) * remaining >= saturating-sub size start then
+      if remaining > 1 && close-section-group size start remaining end rest then
         section-groups size end (remaining - 1) rest [] (reverse (first : group) : acc)
       else section-groups size start remaining rest (first : group) acc
 
