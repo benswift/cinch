@@ -13,6 +13,29 @@ import bench_compiler_parsing as bench
 
 
 class ParserStage(unittest.TestCase):
+    def test_missing_local_runtime_never_falls_back_to_the_pin(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            pinned = stage / "pinned.a"
+            pinned.touch()
+            (stage / "base-objects.json").write_text(json.dumps({
+                "object": "base.o", "runtime_archive": str(pinned),
+            }))
+            with self.assertRaisesRegex(FileNotFoundError, "missing.a"):
+                bench.build_probe(stage, stage, {}, runtime_archive=stage / "missing.a")
+
+    def test_local_lexer_preserves_the_pinned_token_module(self):
+        source = (bench.ROOT / "compiler/cinch/parse.cinch").read_bytes()
+        overrides = bench.lexer_sources(source, bench.ROOT / "packages/stdlib")
+        parser = overrides["cinch/parse.cinch"]
+        self.assertIn(b"import local/scan (", parser)
+        self.assertIn(b"import local/scan as lex", parser)
+        self.assertIn(b"import text/lex/token (Span)", parser)
+        self.assertIn(b"import local/lay as layout", overrides["local/scan.cinch"])
+        self.assertIn(b"import text/lex/token ", overrides["local/lay.cinch"])
+        with self.assertRaisesRegex(RuntimeError, "could not redirect"):
+            bench.lexer_sources(b"", bench.ROOT / "packages/stdlib")
+
     def test_modular_snapshot_uses_only_manifest_sources_and_orders_shards(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp)

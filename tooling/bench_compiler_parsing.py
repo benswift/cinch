@@ -10,6 +10,10 @@ seconds across all threads and the return that releases the tree. Saved
 probes leave columns empty for intervals they did not measure.
 Use --alloc-stats for a separate, leak-checked run reporting process-wide
 allocation counts. The runtime counters affect timings.
+To test changes outside the pinned provider, use --lexer-root packages/stdlib,
+--runtime-archive path/to/libcinchruntime.a or both. Use the same options,
+stage and input for each revision. The lexer override recompiles the parser
+entry point.
 """
 import argparse
 import csv
@@ -83,7 +87,20 @@ def probe_layers(stage, sources):
     return list(layers.values()), objects
 
 
-def build_probe(stage, directory, files):
+def lexer_sources(parser, root):
+    """Rebuild the parser's scanner and layout with the stage's token types."""
+    scanner = (root / "text/lex.cinch").read_bytes()
+    layout = (root / "text/lex/layout.cinch").read_bytes()
+    # Give the two modules private names to avoid shadowing the pinned
+    # library. Other parser shards still import the original token API.
+    parser, imports = re.subn(rb"(?m)^import text/lex ", b"import local/scan ", parser)
+    scanner, layouts = re.subn(rb"(?m)^import text/lex/layout ", b"import local/lay ", scanner)
+    if not imports or not layouts:
+        raise RuntimeError("could not redirect the parser's lexer and layout imports")
+    return {"cinch/parse.cinch": parser, "local/scan.cinch": scanner, "local/lay.cinch": layout}
+
+
+def build_probe(stage, directory, files, *, lexer_root=None, runtime_archive=None):
     stage = stage.resolve()
     sources = probe_sources(files)
     source = directory / "Main.cinch"
@@ -92,11 +109,17 @@ def build_probe(stage, directory, files):
     objects = stage / "base-objects.json"
     manifest = json.loads(objects.read_text())
     library = Path(manifest["object"])
-    runtime = Path(manifest["runtime_archive"])
+    runtime = runtime_archive.resolve() if runtime_archive else Path(manifest["runtime_archive"])
+    if not runtime.is_file():
+        raise FileNotFoundError(f"missing runtime archive: {runtime}")
+    overrides = {}
+    if lexer_root:
+        overrides = lexer_sources(sources.pop("cinch/parse.cinch"), lexer_root)
     shards = []
     try:
         if (stage / "modules.json").is_file():
-            source.write_bytes(sources.pop("Main.cinch"))
+            main = sources.pop("Main.cinch")
+            source.write_bytes(bundle({"Main.cinch": main, **overrides}) if overrides else main)
             layers, shards = probe_layers(stage, sources)
             request = dict(name=source.name, source=str(source), ir=str(ir), layers=layers,
                            client="release-ir")
@@ -109,7 +132,7 @@ def build_probe(stage, directory, files):
             if ready != "ready" or json.loads(status)["status"] != 0:
                 raise RuntimeError(f"stage refused parser probe: {status}")
         else:
-            source.write_bytes(bundle(sources))
+            source.write_bytes(bundle({**sources, **overrides}))
             subprocess.run([stage / "cinch", "--emit-ir-only", "--interfaces", stage / "base.cpk",
                             "--objects", objects, source, ir], check=True)
     except (subprocess.CalledProcessError, RuntimeError, ValueError):
@@ -217,6 +240,8 @@ def main():
     parser.add_argument("--samples", type=positive, default=3)
     parser.add_argument("--baseline", type=Path, help="previously built parser probe")
     parser.add_argument("--save-probe", type=Path, help="keep the executable for later comparisons")
+    parser.add_argument("--lexer-root", type=Path, help="stdlib tree providing text/lex.cinch and text/lex/layout.cinch")
+    parser.add_argument("--runtime-archive", type=Path, help="link the probe with this runtime archive")
     workload = parser.add_mutually_exclusive_group()
     workload.add_argument("--source", type=Path, help="measure only this source file")
     workload.add_argument("--skewed", action="store_true", help="measure a bundle with clustered large files")
@@ -234,7 +259,8 @@ def main():
         parser.error(f"missing compiler snapshot in {args.stage}. Build the selected stage first")
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
-        probe = build_probe(args.stage, directory, files)
+        probe = build_probe(args.stage, directory, files, lexer_root=args.lexer_root,
+                            runtime_archive=args.runtime_archive)
         probes = [("current", probe)]
         if args.baseline:
             probes.insert(0, ("baseline", args.baseline.resolve()))
