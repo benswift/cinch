@@ -21,6 +21,9 @@ on x86_64 Linux, arm64 Linux and arm64 macOS.
 | `//:ci` | Package and web for the current host |
 | `//:publication-tests` | Offline tests for the publication tool |
 
+The hosted macOS VM lacks an OpenCL GPU. Its checkout runtime suite
+excludes the two tests that require that device. Local runs include them.
+
 Inspect dependencies with `buck2 uquery 'deps(//:ci)'`. The rule in
 pipeline.bzl walks dependencies in declaration order and removes repeated
 steps. Each RunInfo invokes run.sh once. Commands run in the checkout and
