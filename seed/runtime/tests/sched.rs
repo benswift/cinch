@@ -25,15 +25,15 @@ use std::hint::black_box;
 use std::process::{Command, Output};
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize};
-use std::sync::{Condvar, Mutex, Once};
+use std::sync::{Condvar, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use cinchruntime::abi::{
-    cinch_alloc_ctor, cinch_alloc_shaped, cinch_io_sleep, cinch_layouts_register, cinch_scope_close,
+    cinch_alloc_ctor, cinch_alloc_shaped, cinch_io_sleep, cinch_scope_close,
     cinch_scope_open, cinch_task_join_all_or_cancel, cinch_task_poll_cancel, cinch_task_spawn,
 };
-use cinchruntime::block::{ctor_id, layout_entry, scan_slot, KIND_CLOSURE, SCAN_RAW, SCAN_TOBJ};
+use cinchruntime::block::{shape_field, KIND_CLOSURE};
 use cinchruntime::park::{self, Parker};
 use cinchruntime::platform::cinch_run_main;
 use cinchruntime::rc::{cinch_drop, cinch_exit_check, cinch_reclaim_enable};
@@ -50,42 +50,11 @@ const WATCHDOG_SECS: u64 = 120;
 // Layouts and blocks
 // ---------------------------------------------------------------------------
 
-const R: u64 = SCAN_RAW;
-const T: u64 = SCAN_TOBJ;
+// Closure captures here are raw. Ok owns one tagged payload.
+const OK: u32 = shape_field(1, 1);
 
-/// Closure shapes: `{ code; arity; filled; saved... }`.
-const CLO_NONE: u64 = 1; // nothing saved
-const CLO_TWO: u64 = 2; // saved: two raw words
-/// The prelude `Ok`: tag 1 of its group, `{ TObj payload }`.
-const OK: u64 = ctor_id(3, 1);
-const TABLE_LEN: usize = 256;
-
-const fn entry(codes: &[u64]) -> u64 {
-    let mut map = 0;
-    let mut i = 0;
-    while i < codes.len() {
-        map |= scan_slot(codes[i], i as u64);
-        i += 1;
-    }
-    layout_entry(codes.len() as u64, map)
-}
-
-static TABLE: [u64; TABLE_LEN] = {
-    let mut t = [0u64; TABLE_LEN];
-    t[CLO_NONE as usize] = entry(&[R, R, R]);
-    t[CLO_TWO as usize] = entry(&[R, R, R, R, R]);
-    t[OK as usize] = entry(&[T]);
-    t
-};
-
-/// Register the layouts and count references, as a reclaiming program's
-/// global constructor does.
 fn setup() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| unsafe {
-        cinch_layouts_register(TABLE.as_ptr(), TABLE_LEN as i64);
-        cinch_reclaim_enable();
-    });
+    cinch_reclaim_enable();
 }
 
 type Stub = unsafe extern "C" fn(i64, i64, *mut i64) -> i64;
@@ -104,7 +73,7 @@ fn field(block: i64, k: usize) -> i64 {
 
 /// A heap closure owning `saved` (raw words).
 fn closure(code: Stub, saved: &[i64]) -> i64 {
-    let shape = if saved.is_empty() { CLO_NONE } else { CLO_TWO };
+    let shape = shape_field(0, 0);
     assert!(saved.is_empty() || saved.len() == 2);
     let size = ((3 + saved.len()) * 8) as i64;
     let p = unsafe { cinch_alloc_shaped(size, i64::from(KIND_CLOSURE), shape as i64) }.cast::<i64>();

@@ -15,17 +15,17 @@ use std::collections::{HashMap, HashSet};
 use std::hint::black_box;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use cinchruntime::abi::{
-    cinch_alloc, cinch_alloc_ctor, cinch_alloc_shaped, cinch_layouts_register, cinch_panic, cinch_scope_close,
+    cinch_alloc, cinch_alloc_ctor, cinch_alloc_shaped, cinch_panic, cinch_scope_close,
     cinch_scope_open, cinch_task_join_all_or_cancel, cinch_task_spawn,
 };
 use cinchruntime::arrays::{cinch_array_from_list, cinch_array_len};
 use cinchruntime::block::{
-    ctor_id, layout_entry, read_header, scan_slot, static_header, KIND_CLOSURE, SCAN_OBJ, SCAN_RAW, SCAN_TOBJ,
+    read_header, shape_field, static_header, KIND_CLOSURE,
 };
 use cinchruntime::coop::{cinch_coop_par_both, cinch_coop_par_map_array, cinch_coop_par_tabulate};
 use cinchruntime::par::{cinch_par_both, cinch_par_map_array, cinch_par_set_workers, cinch_par_tabulate, stats};
@@ -37,53 +37,18 @@ const SCENARIO: &str = "CINCH_PAR_SCENARIO";
 // Layouts and blocks
 // ---------------------------------------------------------------------------
 
-const R: u64 = SCAN_RAW;
-const O: u64 = SCAN_OBJ;
-const T: u64 = SCAN_TOBJ;
+// Shape masks describe saved fields only. The closure prefix is raw.
+const CLO_LIST: u32 = shape_field(0, 0b1);
+const CLO_NODE: u32 = shape_field(0, 0b10); // packed depth and path, shared list
+const CLO_NONE: u32 = shape_field(0, 0);
+const NIL: u32 = shape_field(0, 0);
+const CONS: u32 = shape_field(1, 0b11);
+const LEAF: u32 = shape_field(0, 0b11);
+const BOXED: u32 = shape_field(1, 1);
+const OK: u32 = shape_field(1, 1);
 
-/// Closure shapes: `{ code; arity; filled; saved... }`.
-const CLO_LIST: u64 = 1; // saved: the shared list
-const CLO_NODE: u64 = 2; // saved: depth and path (raw), the shared list
-const CLO_NONE: u64 = 3; // nothing saved
-/// Constructors: one group per type, the tag in the low bits.
-const NIL: u64 = ctor_id(1, 0);
-const CONS: u64 = ctor_id(1, 1); // { TObj head; Obj tail }
-const LEAF: u64 = ctor_id(2, 0); // { TObj value; Obj shared cell }
-const BOXED: u64 = ctor_id(2, 1); // { TObj value }
-const OK: u64 = ctor_id(3, 1); // the prelude `Ok` tag, { TObj payload }
-const TABLE_LEN: usize = 256;
-
-const fn entry(codes: &[u64]) -> u64 {
-    let mut map = 0;
-    let mut i = 0;
-    while i < codes.len() {
-        map |= scan_slot(codes[i], i as u64);
-        i += 1;
-    }
-    layout_entry(codes.len() as u64, map)
-}
-
-static TABLE: [u64; TABLE_LEN] = {
-    let mut t = [0u64; TABLE_LEN];
-    t[CLO_LIST as usize] = entry(&[R, R, R, O]);
-    t[CLO_NODE as usize] = entry(&[R, R, R, R, O]);
-    t[CLO_NONE as usize] = entry(&[R, R, R]);
-    t[NIL as usize] = entry(&[]);
-    t[CONS as usize] = entry(&[T, O]);
-    t[LEAF as usize] = entry(&[T, O]);
-    t[BOXED as usize] = entry(&[T]);
-    t[OK as usize] = entry(&[T]);
-    t
-};
-
-/// Register the layouts and count references, as a reclaiming program's
-/// global constructor does.
 fn setup() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| unsafe {
-        cinch_layouts_register(TABLE.as_ptr(), TABLE_LEN as i64);
-        cinch_reclaim_enable();
-    });
+    cinch_reclaim_enable();
 }
 
 type Stub = unsafe extern "C" fn(i64, i64, *mut i64) -> i64;
@@ -100,7 +65,7 @@ fn field(block: i64, k: usize) -> i64 {
     unsafe { (block as usize as *const i64).add(k).read() }
 }
 
-fn ctor(desc: u64, fields: &[i64]) -> i64 {
+fn ctor(desc: u32, fields: &[i64]) -> i64 {
     let p = unsafe { cinch_alloc_ctor((fields.len() * 8) as i64, desc as i64) }.cast::<i64>();
     for (i, f) in fields.iter().enumerate() {
         unsafe { p.add(i).write(*f) };
@@ -109,7 +74,7 @@ fn ctor(desc: u64, fields: &[i64]) -> i64 {
 }
 
 /// A heap closure of `shape` owning `saved`.
-fn closure(shape: u64, code: Stub, saved: &[i64]) -> i64 {
+fn closure(shape: u32, code: Stub, saved: &[i64]) -> i64 {
     let size = ((3 + saved.len()) * 8) as i64;
     let p = unsafe { cinch_alloc_shaped(size, i64::from(KIND_CLOSURE), shape as i64) }.cast::<i64>();
     unsafe {
@@ -126,7 +91,7 @@ fn closure(shape: u64, code: Stub, saved: &[i64]) -> i64 {
 /// An immortal closure with nothing saved, like a global function's
 /// static `.clo` block: counting it is a no-op.
 fn static_closure(code: Stub) -> i64 {
-    let b = Box::new([static_header(KIND_CLOSURE, CLO_NONE as u16) as i64, code as usize as i64, 1, 0]);
+    let b = Box::new([static_header(KIND_CLOSURE, CLO_NONE) as i64, code as usize as i64, 1, 0]);
     Box::into_raw(b) as usize as i64 + 8
 }
 

@@ -573,7 +573,8 @@ impl Drop for Teardown {
 /// writable statics (`HEAPS`, `SHARED`) so `local()` and `owns()` read one
 /// clean cache line with zero false sharing.
 ///
-/// The program's thread ([`crate::platform::cinch_run_main`] claims it
+/// On Linux all threads access the heap through TLS directly. Elsewhere
+/// the program's thread ([`crate::platform::cinch_run_main`] claims it
 /// with [`claim_sole`]) finds its heap through `sole_thread` and
 /// `sole_heap`: a compare of its thread register
 /// ([`crate::sys::thread_word`]) with a global word, instead of a
@@ -604,6 +605,9 @@ const SOLE_RETIRED: usize = 4;
 /// Give the calling thread the sole heap's fast path, if no thread has
 /// had it.
 pub(crate) fn claim_sole() {
+    if cfg!(target_os = "linux") {
+        return;
+    }
     let word = crate::sys::thread_word();
     if word == crate::sys::NO_THREAD_WORD {
         return;
@@ -627,17 +631,20 @@ pub(crate) fn claim_sole() {
 /// system allocator.
 #[inline(always)]
 pub(crate) fn local() -> Option<&'static Heap> {
-    if crate::sys::thread_word() == HOT.sole_thread.load(Relaxed) {
+    // On Linux the linker can relax this TLS access to a direct load.
+    // All workers get the same fast path, including a thief executing
+    // a range of allocation-heavy jobs.
+    if !cfg!(target_os = "linux") && crate::sys::thread_word() == HOT.sole_thread.load(Relaxed) {
         return Some(unsafe { &*HOT.sole_heap.load(Relaxed) });
     }
-    local_slow()
+    local_current()
 }
 
-/// [`local`] through the thread-local variable. Kept out-of-line so the
-/// sole-thread fast path in callers stays leaf-sized and free of TLS spills.
-#[cold]
-#[inline(never)]
-fn local_slow() -> Option<&'static Heap> {
+/// Keep TLS out of the sole-thread fast path on targets using it.
+#[cfg_attr(not(target_os = "linux"), cold)]
+#[cfg_attr(not(target_os = "linux"), inline(never))]
+#[cfg_attr(target_os = "linux", inline(always))]
+fn local_current() -> Option<&'static Heap> {
     let h = CURRENT.with(Cell::get);
     if h as usize > GONE {
         return Some(unsafe { &*h });
