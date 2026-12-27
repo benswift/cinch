@@ -450,6 +450,10 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
                 &dir, &exe, Some((tag, "worker-comparison", input)), Some(workers),
             );
             assert_eq!(code, Some(0), "{tag}, {workers} workers: {stderr}");
+            assert!(
+                stderr.split_whitespace().any(|word| word == "leaked=0"),
+                "{tag}, {workers} workers: {stderr}"
+            );
             if tag == "GROUPS" {
                 let names: Vec<_> = report.lines().filter_map(|s| s.strip_prefix("D GROUPS ")).collect();
                 assert_eq!(names.len(), 2400);

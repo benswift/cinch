@@ -235,17 +235,14 @@ flatten-module-submodules file-root m = case m of
 flatten-modules-submodules: List Module -> List Module
 flatten-modules-submodules = foldr (\m acc -> flatten-module-submodules True m <> acc) []
 
-source-header: Bytes
-source-header = to-bytes "-- source: "
-
-has-source-header-at: Bytes -> Nat -> Bool
-has-source-header-at bs pos =
-  if pos <= 9223372036854775807 then match-range bs (to-i64 pos) source-header 0 (len-i64 source-header)
+has-source-header-at: Bytes -> Bytes -> Nat -> Bool
+has-source-header-at header bs pos =
+  if pos <= 9223372036854775807 then match-range bs (to-i64 pos) header 0 (len-i64 header)
   else False
 
 #[decreases(len bs - pos)]
-scan-source-sections: String -> Bytes -> Nat -> Nat -> Option (String, Nat, Nat) -> List (String, Nat, Nat, Nat) -> List (String, Nat, Nat, Nat)
-scan-source-sections entry-base bs pos line cur acc =
+scan-source-sections: String -> Bytes -> Bytes -> Nat -> Nat -> Option (String, Nat, Nat) -> List (String, Nat, Nat, Nat) -> List (String, Nat, Nat, Nat)
+scan-source-sections entry-base header bs pos line cur acc =
   let n = len bs in
   if pos >= n then
     let done = case cur of
@@ -262,20 +259,22 @@ scan-source-sections entry-base bs pos line cur acc =
       reverse done
     else
       let next-line = line + 1 in
-      if has-source-header-at bs pos then
+      if has-source-header-at header bs pos then
         let acc1 = case cur of
               None -> acc
               Some (mname, start-b, start-l) -> (mname, start-b, pos, start-l) : acc in
-        let raw = slice-src bs (Span (nat-to-u64-clamped (pos + len source-header)) (nat-to-u64-clamped eol) 1 1)
+        let raw = slice-src bs (Span (nat-to-u64-clamped (pos + len header)) (nat-to-u64-clamped eol) 1 1)
             mname = source-section-module-name entry-base raw
-        in scan-source-sections entry-base bs next-pos next-line (Some (mname, next-pos, next-line)) acc1
+        in scan-source-sections entry-base header bs next-pos next-line (Some (mname, next-pos, next-line)) acc1
       else
-        scan-source-sections entry-base bs next-pos next-line cur acc
+        scan-source-sections entry-base header bs next-pos next-line cur acc
 
 split-source-sections: String -> Bytes -> List (String, Nat, Nat, Nat)
 split-source-sections entry-name src =
-  if find-substring-from src 0 source-header < 0 then []
-  else scan-source-sections (path-basename entry-name) src 0 1 None []
+  -- Allocate one marker for the bundle and reuse it across lines.
+  let header = to-bytes "-- source: " in
+  if find-substring-from src 0 header < 0 then []
+  else scan-source-sections (path-basename entry-name) header src 0 1 None []
 
 lex-and-header-sections:
   String ->
