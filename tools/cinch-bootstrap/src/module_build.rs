@@ -520,6 +520,8 @@ fn delta_of_from_layers(
     let mut delta = json::obj([
         ("module", s(module)),
         ("iface_hash", s(identity)),
+        // Legacy layers cannot prove that they leave caller-owned values local.
+        ("requires_shared_rc", Json::Bool(!matches!(facts.get("requires_shared_rc"), Some(Json::Bool(false))))),
         ("units", field(produced, "units")?.clone()),
     ]);
     for name in MAPS {
@@ -1014,6 +1016,11 @@ fn merge_manifest_refs(
                 ]),
             );
     }
+    // Match the incremental worker's extend-runtime-object, including for
+    // old cached deltas. A later sequential layer cannot undo publication.
+    let shared = matches!(base.get("requires_shared_rc"), Some(Json::Bool(true)))
+        || deltas.iter().any(|d| !matches!(d.get("requires_shared_rc"), Some(Json::Bool(false))));
+    set(&mut merged, "requires_shared_rc", Json::Bool(shared));
     set(&mut merged, "method_families", array(families));
     set(&mut merged, "self_describing", Json::Bool(true));
     set(&mut merged, "object_content_hash", s(stub_fnv));
@@ -3531,6 +3538,34 @@ mod tests {
             diff_passes(&base, &diverged),
             vec!["beta (unit.ll differs)".to_string()]
         );
+    }
+
+    #[test]
+    fn merged_objects_keep_shared_rc_across_sequential_and_legacy_layers() {
+        let base = json::obj([
+            ("method_families", array([])),
+            ("interfaces", array([])),
+            ("units", array([])),
+            ("constructors", json::obj([])),
+            ("dictionaries", json::obj([])),
+        ]);
+        let mut rows = BTreeMap::new();
+        let mut layer = |name: &str, shared: bool| {
+            rows.insert(name.to_string(), (name.to_string(), name.to_string(), json::obj([])));
+            let facts = json::obj([("requires_shared_rc", Json::Bool(shared))]);
+            let produced = json::obj([("facts", facts), ("units", array([]))]);
+            delta_of(name, name, &produced, &base).unwrap()
+        };
+        let local = layer("Local", false);
+        let mut parallel = layer("Parallel", true);
+        let check = |layers: &[Json], expected| {
+            let merged = merge_manifest(&base, layers, &rows, "stub").unwrap();
+            assert_eq!(merged.get("requires_shared_rc"), Some(&Json::Bool(expected)));
+        };
+        check(std::slice::from_ref(&local), false);
+        check(&[parallel.clone(), local.clone()], true);
+        parallel.as_object_mut().unwrap().remove("requires_shared_rc");
+        check(&[parallel, local], true);
     }
 
     #[test]

@@ -579,7 +579,8 @@ library-object-facts w = case w of
     let datas = program-data (writer-program w) in
     let dictionary-demand = (case context of RuntimeContext info bounds rigids (WorkerQueue pending keys emitted scope serial unit-mode _) inlining -> emitted) in
     JObj "dictionaries" (library-factory-facts w ((writer-program w).instances)) (JObj "method_families" (library-method-family-facts w ((writer-program w).classes)) (JObj "unpublished_dictionaries" (JBool dictionary-demand)
-      (JObj "constructors" (library-constructor-layout-facts names datas) JObjEnd)))
+      (JObj "constructors" (library-constructor-layout-facts names datas)
+        (JObj "requires_shared_rc" (JBool (program-is-concurrent (writer-program w))) JObjEnd))))
 
 -- The alias in each root is a physical symbol chosen by the caller from
 -- checked export identities. The pipeline owns that source-name authority.

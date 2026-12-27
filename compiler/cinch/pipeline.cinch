@@ -553,11 +553,12 @@ object-manifest provider interfaces units facts ir code =
   let actual = (object-set "method_families" (object-merge-families (object-field "method_families" facts) (object-field "method_families" provider))
     (object-set "constructors" (object-merge-fields (object-field "constructors" facts) (object-field "constructors" provider))
       (object-set "self_describing" (JBool True) (object-delete "interfaces" provider)))) in
-  object-set "interface_refs" interfaces
+  object-set "requires_shared_rc" (object-field "requires_shared_rc" facts)
+    (object-set "interface_refs" interfaces
     (object-set "dictionaries" (object-merge-fields (object-field "dictionaries" facts) (object-field "dictionaries" provider))
     (object-set "units" (object-append (object-field "units" provider) units)
       (object-set "ir_content_hash" (JStr (fnv-source-hash (to-bytes ir)))
-        (object-set "object_content_hash" (JStr (fnv-source-hash code)) actual))))
+        (object-set "object_content_hash" (JStr (fnv-source-hash code)) actual)))))
 compile-source-library-object: Bool -> String -> String -> String -> Path -> Path -> Path -> [IO] Int
 compile-source-library-object inlining manifest configuration source ir object abi =
   compile-source-library-object-at inlining host-profile manifest configuration source ir object abi

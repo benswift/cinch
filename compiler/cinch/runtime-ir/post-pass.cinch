@@ -1352,7 +1352,10 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
     imported-unique = if allow-cross-mod then (case info.object of Some provider -> object-unique-fns provider; None -> hash-map/empty) else hash-map/empty
     anf-bundle = (case prebuilt-anf of Some b -> b; None -> anf-build-bundle definitions)
     anf-sum = anf-bundle.abun-summary
-    new-concurrent = (program-ownership info).concurrent || anf-summary-uses-concurrency anf-sum
+    -- A separately compiled callee can mark arguments shared. The caller
+    -- must still count those references after the callee joins its workers.
+    imported-concurrent = case info.object of Some obj -> obj.requires-shared-rc; None -> False
+    new-concurrent = imported-concurrent || (program-ownership info).concurrent || anf-summary-uses-concurrency anf-sum || anf-summary-uses-par anf-sum
     has-vp-anf = anf-summary-uses-view-proxies anf-sum
     has-par-anf = anf-summary-uses-par anf-sum
     anf-own = anf-compute-all-ownership anf-bundle allow-cross-def new-tails imported-borrows frame-unsafe imported-unique (program-returns-unique info)
