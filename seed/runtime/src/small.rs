@@ -43,8 +43,8 @@
 //!
 //! Cinch blocks cross threads (a task's result moves to its joiner, and
 //! a block shared across tasks dies on whichever thread drops it last).
-//! A block freed by a thread other than its page's owner is pushed onto
-//! the owning heap's remote list with one compare-and-swap. The list is
+//! A thread freeing blocks from another heap pushes one block or a short
+//! chain onto the owner's remote list with one compare-and-swap. The list is
 //! a stack with many pushers and one consumer that takes the whole list
 //! at once, which is free of ABA. The owner drains it before taking a
 //! new page, freeing each block as its own. A block's page cannot change
@@ -290,6 +290,56 @@ pub(crate) unsafe fn class_at(p: *const u8) -> usize {
     unsafe { (*page_of(p)).class as usize }
 }
 
+/// A release walk often frees a whole list built by another worker. Link
+/// those dead blocks privately, then publish the chain in one operation.
+/// The pending blocks still count as used on their pages, so the owner
+/// cannot recycle a page before draining its chain, even if it parks.
+#[derive(Default)]
+pub(crate) struct RemoteBatch {
+    owner: *mut Heap,
+    head: *mut Free,
+    tail: *mut Free,
+    len: usize,
+}
+
+impl RemoteBatch {
+    // At most 32 KiB of small blocks awaiting publication per walk.
+    const LIMIT: usize = 64;
+
+    /// `b` is exclusively ours to free and belongs to `owner`. Both
+    /// remain valid until publication. Heaps outlive their threads.
+    #[cold]
+    #[inline(never)]
+    unsafe fn add(&mut self, owner: *mut Heap, b: *mut Free) {
+        if self.owner != owner || self.len == Self::LIMIT {
+            self.flush();
+            self.owner = owner;
+            // push_remote writes the tail's link on each CAS attempt.
+            self.tail = b;
+        } else {
+            unsafe { (*b).next = self.head };
+        }
+        self.head = b;
+        self.len += 1;
+    }
+
+    fn flush(&mut self) {
+        if !self.head.is_null() {
+            unsafe { (*self.owner).push_remote(self.head, self.tail) };
+            self.head = null_mut();
+            self.owner = null_mut();
+            self.tail = null_mut();
+            self.len = 0;
+        }
+    }
+}
+
+impl Drop for RemoteBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /// Free `p`, a live block of this allocator. `local` is the calling
 /// thread's heap ([`local`]), when it has one.
 ///
@@ -298,6 +348,17 @@ pub(crate) unsafe fn class_at(p: *const u8) -> usize {
 /// `p` is a live block this allocator handed out, not used again.
 #[inline(always)]
 pub(crate) unsafe fn free(p: *mut u8, local: Option<&Heap>) {
+    unsafe { free_in_batch(p, local, None) }
+}
+
+/// Like [`free`], but a graph release can collect remote frees until
+/// the walk ends. Local blocks always go straight to their own page.
+///
+/// # Safety
+///
+/// As for [`free`].
+#[inline(always)]
+pub(crate) unsafe fn free_in_batch(p: *mut u8, local: Option<&Heap>, batch: Option<&mut RemoteBatch>) {
     let page = page_of(p);
     let owner = unsafe { (*page).heap.load(Relaxed) };
     // Every live page has a non-null `owner`, so one pointer compare handles
@@ -305,8 +366,10 @@ pub(crate) unsafe fn free(p: *mut u8, local: Option<&Heap>) {
     let local_ptr = local.map_or(std::ptr::null(), |h| h as *const Heap);
     if std::ptr::eq(local_ptr, owner) {
         unsafe { (*owner).free_local(page, p.cast()) }
+    } else if let Some(batch) = batch {
+        unsafe { batch.add(owner, p.cast()) }
     } else {
-        unsafe { (*owner).push_remote(p.cast()) }
+        unsafe { (*owner).push_remote(p.cast(), p.cast()) }
     }
 }
 
@@ -537,15 +600,16 @@ impl Heap {
         }
     }
 
-    /// Push `b`, a block of one of this heap's pages, from a thread that
-    /// does not own the heap.
+    /// Publish an exclusively held, nonempty chain of this heap's blocks.
+    /// Only the tail link changes on retry. On success the owner can
+    /// drain and reuse every block immediately.
     #[cold]
     #[inline(never)]
-    unsafe fn push_remote(&self, b: *mut Free) {
+    unsafe fn push_remote(&self, first: *mut Free, tail: *mut Free) {
         let mut head = self.remote.0.load(Relaxed);
         loop {
-            unsafe { (*b).next = head };
-            match self.remote.0.compare_exchange_weak(head, b, Release, Relaxed) {
+            unsafe { (*tail).next = head };
+            match self.remote.0.compare_exchange_weak(head, first, Release, Relaxed) {
                 Ok(_) => return,
                 Err(h) => head = h,
             }
@@ -1129,6 +1193,43 @@ mod tests {
     }
 
     #[test]
+    fn remote_batches_flush_on_capacity_owner_change_and_drop() {
+        // Model just the remote stacks. As in create(), zero is a valid
+        // empty heap. No page allocation or drain uses these test heaps.
+        let mut a: Heap = unsafe { std::mem::zeroed() };
+        let mut b: Heap = unsafe { std::mem::zeroed() };
+        let owner_a = &raw mut a;
+        let owner_b = &raw mut b;
+        const N: usize = RemoteBatch::LIMIT;
+        let mut blocks = [const { Free { next: null_mut() } }; N + 3];
+        let ptr = blocks.as_mut_ptr();
+        let mut batch = RemoteBatch::default();
+        unsafe {
+            for i in 0..N {
+                batch.add(owner_a, ptr.add(i));
+            }
+            assert!(a.remote.0.load(Acquire).is_null());
+            batch.add(owner_a, ptr.add(N));
+            assert_eq!(a.remote.0.load(Acquire), ptr.add(N - 1));
+            batch.add(owner_b, ptr.add(N + 1));
+            assert_eq!(a.remote.0.load(Acquire), ptr.add(N));
+            batch.add(owner_b, ptr.add(N + 2));
+            assert!(b.remote.0.load(Acquire).is_null());
+            drop(batch);
+            // The one-block second publication must preserve the older
+            // chain. No block can occur twice or under the wrong owner.
+            for (heap, range) in [(&a, 0..N + 1), (&b, N + 1..N + 3)] {
+                let mut next = heap.remote.0.swap(null_mut(), Acquire);
+                for i in range.rev() {
+                    assert_eq!(next, ptr.add(i));
+                    next = (*next).next;
+                }
+                assert!(next.is_null());
+            }
+        }
+    }
+
+    #[test]
     fn concurrent_cross_thread_frees_keep_every_block_intact() {
         // Each thread allocates, stamps and hands blocks to the next
         // thread, which checks the stamp and frees them.
@@ -1154,9 +1255,14 @@ mod tests {
                         tx.send(batch).unwrap();
                         let got = rx.recv().unwrap();
                         let from = (t + threads - 1) % threads;
+                        let mut pending = RemoteBatch::default();
                         for (i, p) in got.into_iter().enumerate() {
                             assert_eq!(unsafe { (p as *const u64).read() }, (from * 1_000_000 + i) as u64);
-                            give(p as *mut u8);
+                            if r % 2 == 0 {
+                                give(p as *mut u8);
+                            } else {
+                                unsafe { free_in_batch(p as *mut u8, local(), Some(&mut pending)) };
+                            }
                         }
                     }
                 })

@@ -808,11 +808,15 @@ pub(crate) unsafe fn free_raw_system(ptr: *mut u8, layout: Layout) {
 /// `base` is the start of a live block [`alloc_block`] returned, not
 /// used again.
 #[inline(always)]
-pub(crate) unsafe fn try_free_small_fast(local: Option<&Heap>, base: *mut u8) -> bool {
+pub(crate) unsafe fn try_free_small_fast(
+    local: Option<&Heap>,
+    base: *mut u8,
+    batch: Option<&mut small::RemoteBatch>,
+) -> bool {
     if fast_free_enabled() && small::owns(base) {
         count_freed(local);
         discharge(local, unsafe { small::block_size(base) });
-        unsafe { small::free(base, local) };
+        unsafe { small::free_in_batch(base, local, batch) };
         true
     } else {
         false

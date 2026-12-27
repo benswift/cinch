@@ -876,7 +876,7 @@ pub(crate) unsafe fn take_field(word: i64, slot: usize) -> i64 {
 unsafe fn release(root: *mut u8, h: u64, debug: bool) {
     let local = crate::small::local();
     if block::kind(h) == block::KIND_FINALIZED || unsafe { is_leaf_block(root, h) } {
-        unsafe { dispose_fast(root, h, debug, local) };
+        unsafe { dispose_fast(root, h, debug, local, None) };
         return;
     }
     unsafe { release_graph(root, h, debug, local) };
@@ -904,6 +904,9 @@ unsafe fn release_graph(
     if !live_kind(block::kind(h)) {
         corrupt();
     }
+    // Batch only the return of dead small blocks to other heaps. Counts,
+    // finalizers and local reuse retain the walk's normal order.
+    let mut batch = crate::small::RemoteBatch::default();
     let mut cur = root;
     let mut parent: *mut u8 = std::ptr::null_mut();
     // The slots of `cur` still to visit, or `None` on a fresh visit.
@@ -950,14 +953,14 @@ unsafe fn release_graph(
                 };
                 if let Some(ch) = dying {
                     if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
-                        unsafe { dispose_fast(c, ch, debug, local) };
+                        unsafe { dispose_fast(c, ch, debug, local, Some(&mut batch)) };
                         continue;
                     }
                     if !live_kind(block::kind(ch)) {
                         corrupt();
                     }
                     if !debug && !recording_disposal_order() && mask == 0 {
-                        unsafe { dispose_fast(cur, h, debug, local) };
+                        unsafe { dispose_fast(cur, h, debug, local, Some(&mut batch)) };
                         cur = c;
                         h = ch;
                         continue 'outer;
@@ -1062,7 +1065,7 @@ unsafe fn release_graph(
             h = ch;
             continue;
         }
-        unsafe { dispose_fast(cur, h, debug, local) };
+        unsafe { dispose_fast(cur, h, debug, local, Some(&mut batch)) };
         if parent.is_null() {
             return;
         }
@@ -1087,7 +1090,13 @@ unsafe fn release_graph(
 /// `p` is a dead heap block whose children have been released; `debug`
 /// and `local` are as [`block::free_in`] takes them.
 #[inline(always)]
-unsafe fn dispose_fast(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::Heap>) {
+unsafe fn dispose_fast(
+    p: *mut u8,
+    h: u64,
+    debug: bool,
+    local: Option<&crate::small::Heap>,
+    batch: Option<&mut crate::small::RemoteBatch>,
+) {
     let k = block::kind(h);
     // A finalized block is shaped too, but its reclaimer runs in `dispose`.
     if !debug
@@ -1095,7 +1104,7 @@ unsafe fn dispose_fast(p: *mut u8, h: u64, debug: bool, local: Option<&crate::sm
         && block::kind_has_shape(k)
         && k != block::KIND_FINALIZED
         && !block::shape_escaped(block::layout(h))
-        && unsafe { crate::heap::try_free_small_fast(local, p.sub(block::HEADER_BYTES)) }
+        && unsafe { crate::heap::try_free_small_fast(local, p.sub(block::HEADER_BYTES), batch) }
     {
         return;
     }

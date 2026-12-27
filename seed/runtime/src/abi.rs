@@ -732,7 +732,9 @@ pub unsafe extern "C" fn cinch_free(word: i64) {
         && crate::block::kind_has_shape(k)
         && k != crate::block::KIND_FINALIZED
         && !crate::block::shape_escaped(crate::block::layout(h))
-        && unsafe { crate::heap::try_free_small_fast(crate::small::local(), p.sub(crate::block::HEADER_BYTES)) }
+        && unsafe {
+            crate::heap::try_free_small_fast(crate::small::local(), p.sub(crate::block::HEADER_BYTES), None)
+        }
     {
         return;
     }
