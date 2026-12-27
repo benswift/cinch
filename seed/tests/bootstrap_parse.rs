@@ -357,9 +357,10 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
         .collect();
     let markers = common::cinch_corpus::source("bootstrap_parse", "module_markers");
     let islands = common::cinch_corpus::source("bootstrap_parse", "section_islands");
+    let operators = common::cinch_corpus::source("bootstrap_parse", "section_operators");
     for (tag, input) in [
         ("GROUPS", large.as_str()), ("BUNDLE", sections), ("REC", recovery), ("MARKERS", markers),
-        ("ISLANDS", islands),
+        ("ISLANDS", islands), ("OPERATORS", operators),
     ] {
         let mut reports = BTreeSet::new();
         for workers in ["1", "2", "4"] {
@@ -379,10 +380,22 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
                     assert_eq!(pair, [name.as_str(), name.as_str()]);
                 }
             }
+            if tag == "OPERATORS" {
+                // Each importer parses successfully without the later module,
+                // but gets a different tree. Check both direct and reexported
+                // fixity, plus an unaffected file between the two retries.
+                assert_eq!(parse_report(&report).0[tag].unmodeled, 0, "{report}");
+                let chains: Vec<_> = report.lines()
+                    .filter_map(|s| s.strip_prefix("B OPERATORS "))
+                    .collect();
+                assert_eq!(chains, [
+                    "direct + right", "ordinary + left", "indirect + right",
+                ], "{report}");
+            }
             if tag == "ISLANDS" {
                 // The first real bang follows a complete 16-byte scan window
                 // starting at the preceding newline. Keep the padding in the
-                // fixture. Eighteen sections exceed the default 16 tasks,
+                // fixture. Eighteen sections exceed the worker task budget,
                 // exercising source-size partitioning and ordered reassembly.
                 assert_eq!(parse_report(&report).0[tag].unmodeled, 0, "{report}");
                 let names: Vec<_> = report.lines()
@@ -412,6 +425,20 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
         }
         assert_eq!(reports.len(), 1, "{tag} changed with worker count");
     }
+    // Both files fail lexing. The earlier unterminated string must win
+    // over the later block comment, regardless of which worker returns first.
+    let errors = common::cinch_corpus::source("bootstrap_parse", "section_errors");
+    let mut reports = BTreeSet::new();
+    for workers in ["1", "2", "4"] {
+        let (code, stderr, report) = run_with_workers(
+            &dir, &exe, Some(("ERROR", "worker-errors", errors)), Some(workers),
+        );
+        assert_eq!(code, Some(5), "{workers} workers: {stderr}\n{report}");
+        assert!(stderr.split_whitespace().any(|word| word == "leaked=0"), "{stderr}");
+        assert!(report.contains("ERROR failed ERROR:4:17:"), "{report}");
+        reports.insert(report);
+    }
+    assert_eq!(reports.len(), 1, "first lexical error changed with worker count");
     common::cleanup(&dir);
 }
 

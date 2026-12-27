@@ -1,0 +1,6 @@
+-- source: src/first.cinch
+start = 1
+-- source: src/early.cinch
+broken = "no end
+-- source: src/later.cinch
+{- missing
