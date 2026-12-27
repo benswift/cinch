@@ -653,7 +653,7 @@ data DecPartScan
   | DecErr: DecPartScan
 
 data RadixScan
-  | RadixOk: Scan -> String -> RadixScan
+  | RadixOk: Scan -> Nat -> List Nat -> RadixScan
   | RadixErr: RadixScan
 
 -- Result of rare multi-character slow sub-scanners (floats/radix, escaped/triple strings, ticks, attrs).
@@ -1207,7 +1207,7 @@ lex-number-slow-sub s =
   case radix-prefix s of
     Some radix ->
       case scan-radix-digits (skip-char (skip-char s)) radix 0 Nil False False of
-        RadixOk s3 digits -> SubOk s3 (TInt digits)
+        RadixOk s3 low high -> SubOk s3 (TInt (radix-text low high Nil))
         RadixErr -> SubErr sp0 MalformedNumber
     None ->
       case scan-dec-part s Nil False False of
@@ -1261,15 +1261,19 @@ radix-carry radix carry limbs = case limbs of
 
 radix-text: Nat -> List Nat -> List String -> String
 radix-text low high acc = case high of
-  Nil -> concat-all (Cons (nat-to-string low) acc)
+  Nil -> case acc of
+    Nil -> nat-to-string low
+    _ -> concat-all (Cons (nat-to-string low) acc)
   Cons next rest ->
     let padded = nat-to-string (1000000000 + low) in
     radix-text next rest (Cons (slice padded 1 10) acc)
 
+-- Return the limbs to the caller for formatting. The scanner owns the
+-- changing carry list, including when a later digit invalidates the token.
 #[diverges]
 scan-radix-digits: Scan -> Nat -> Nat -> List Nat -> Bool -> Bool -> RadixScan
 scan-radix-digits s radix acc high any prev-us = case peek-char s of
-  None -> if prev-us || not any then RadixErr else RadixOk s (radix-text acc high Nil)
+  None -> if prev-us || not any then RadixErr else RadixOk s acc high
   Some c ->
     case digit-val-radix radix c of
       Some n ->
@@ -1282,7 +1286,7 @@ scan-radix-digits s radix acc high any prev-us = case peek-char s of
           if not any || prev-us then RadixErr
           else scan-radix-digits (skip-char s) radix acc high any True
         else if prev-us || not any || is-ascii-alpha c || is-ascii-digit c then RadixErr
-        else RadixOk s (radix-text acc high Nil)
+        else RadixOk s acc high
 
 #[diverges]
 scan-dec-part: Scan -> List Char -> Bool -> Bool -> DecPartScan
