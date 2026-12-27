@@ -189,3 +189,97 @@ yields waiting for the page lock. Idle workers now park after searching
 and recheck retirement while registering for a wakeup. Linux page-lock
 waiters use a futex-backed mutex. Three repeat traces recorded no yields.
 The fiber scheduler's timer handling is independent of these waits.
+
+## Returning remote blocks and emitting spans at the lexer
+
+A join can leave one thread releasing tokens and trees made by several
+heaps. In an instrumented four-worker parse of the frozen 445-file input,
+the number of publications to other heaps during parsing fell from
+9,162,178 to 849,908. During teardown it fell from 5,549,917 to
+2,706,760. These counts measure pushes, excluding retries. Work
+distribution can change which heap allocated a block. One worker made
+zero remote pushes in both versions.
+
+The RC walk in `d8dec454b` links up to 64 dead small blocks for one
+owner before publishing them. The pending chain holds at most 32 KiB.
+Switching owners and leaving the walk both flush it. Reference counts
+and finalizers still run at their original positions. A stress test
+released 1,024 lists of 1,024 pairs of constructor blocks allocated by
+one thread. Median release time over 11 pairs fell from 46.3 to 15.3 ms
+with four other threads releasing the lists. The allocating thread
+releasing its own lists took 24.9 and 28.1 ms respectively. Local
+releases merit separate measurement.
+
+The scanner in `7044d0385` keeps byte indexing local to the slice and
+adds the origin when constructing successful token spans. Lexical errors
+are shifted once on return. Layout sees the final spans and copies them
+to virtual tokens. Extremely large line origins retain the old path so
+wrapping cannot change layout decisions. The new path avoids rebuilding
+the entire list after layout. Moving just the list reversals had left
+allocation counts unchanged.
+
+### Measuring changes outside the pinned provider
+
+Both the runtime and lexer are normally pinned inputs. For local
+comparisons, build both probes with the same Stage 3 executable and the
+same options, pointing at the two checkouts. The following measures the
+compiler snapshot in that stage plus the two synthetic inputs.
+
+```sh
+# Set old and new to the two checkout directories.
+for tree in "$old" "$new"; do
+    cargo build --locked --release --manifest-path "$tree/seed/runtime/Cargo.toml"
+done
+python3 tooling/bench_compiler_parsing.py --lexer-root "$old/packages/stdlib" \
+    --runtime-archive "$old/seed/runtime/target/release/libcinchruntime.a" \
+    --workers 1 --samples 1 --save-probe /tmp/old-parser
+python3 tooling/bench_compiler_parsing.py --lexer-root "$new/packages/stdlib" \
+    --runtime-archive "$new/seed/runtime/target/release/libcinchruntime.a" \
+    --workers 1 2 4 --samples 5 --phase-times --baseline /tmp/old-parser
+```
+
+The lexer option recompiles the parser entry, scanner and layout
+together. Other modules use the stage's token vocabulary and compiled
+dependencies. This changes inlining opportunities, so compare two
+similarly built probes. Use `--alloc-stats` separately to count
+allocations and check leaks.
+
+### Matched local probes
+
+The following measurements use the same Stage 3 compiler, 445 files
+(16,115,304 bytes) and Linux host with a four-CPU quota. Each comparison
+changes only the inputs named in its row. The first two rows are medians
+of five alternating pairs, in seconds. The runtime run retains the
+pinned lexer. The scanner run builds both versions of `source-slice`
+from source against the updated runtime.
+
+| Change | 1 worker | 2 workers | 4 workers |
+| --- | ---: | ---: | ---: |
+| RC batching | 7.708 → 7.448 | 4.746 → 4.748 | 4.129 → 3.428 |
+| Direct spans | 8.435 → 6.644 | 5.178 → 4.949 | 3.957 → 3.662 |
+
+Using both options on the same input, `9c0d3bcbc` versus `7044d0385`
+saved 8,805,866 allocations and 282 MB of cumulative allocation at
+both one and four workers. Four-worker peak live bytes were similar
+(593 MB and 594 MB). Leak checks were clean. A separate token-by-token
+comparison over 445 compiler files and 11 lexer fixtures matched
+spellings, virtual flags, spans and lexical or layout errors.
+
+The combined comparison used the two saved probes above and seven
+alternating pairs per worker count. Each child inherited an affinity
+mask of CPUs 0 through N−1 for N workers. Medians are in seconds.
+CPU includes teardown and all threads. The last column counts pairs
+with a shorter parse in the new version.
+
+| Workers | Parse before → after | Process CPU | Tree teardown | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 8.425 → 7.800 | 8.750 → 8.099 | 0.332 → 0.277 | 6/7 |
+| 2 | 5.156 → 4.706 | 9.484 → 8.944 | 0.355 → 0.310 | 5/7 |
+| 4 | 3.948 → 3.590 | 10.069 → 8.993 | 0.356 → 0.309 | 6/7 |
+
+The four-worker parse was 9.1% faster. Speedup over one worker moved
+from 2.13× to 2.17×. Most of the gain also benefited one worker.
+The parser still has to publish the token groups to workers after
+indexing headers, then release the retained groups after the join.
+The figures describe parsing the compiler sources, not an end-to-end
+bootstrap.
