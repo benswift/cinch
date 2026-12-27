@@ -53,6 +53,13 @@ class ParserStage(unittest.TestCase):
 
 
 class ParserTimings(unittest.TestCase):
+    def test_skewed_bundle_keeps_large_files_in_one_count_based_batch(self):
+        sections = bench.skewed_bundle().split(b"-- source: ")[1:]
+        self.assertEqual(len(sections), 256)
+        self.assertEqual([s.splitlines()[0] for s in sections],
+                         [f"src/file{i:03d}.cinch".encode() for i in range(256)])
+        self.assertGreater(sum(map(len, sections[:32])), 10 * sum(map(len, sections[32:])))
+
     def measure(self, phases, timed_probe="new", teardown_probe="new", stats=None):
         def run(command, *, cwd, **kwargs):
             (cwd / "result.txt").write_text("M 0 15 1\n")

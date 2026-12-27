@@ -133,6 +133,13 @@ def generated(count, size):
     return "".join(f"module {name}\n{body}" for name in names).encode()
 
 
+def skewed_bundle():
+    # Eight batches of 32 files used to leave one task with nearly all
+    # the declarations. Keep the heavy files contiguous in bundle order.
+    heavy, light = generated(1, 2600), generated(1, 30)
+    return bundle({f"src/file{i:03d}.cinch": heavy if i < 32 else light for i in range(256)})
+
+
 def child_cpu_seconds():
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     return usage.ru_utime + usage.ru_stime
@@ -210,7 +217,9 @@ def main():
     parser.add_argument("--samples", type=positive, default=3)
     parser.add_argument("--baseline", type=Path, help="previously built parser probe")
     parser.add_argument("--save-probe", type=Path, help="keep the executable for later comparisons")
-    parser.add_argument("--source", type=Path, help="measure only this source file")
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--source", type=Path, help="measure only this source file")
+    workload.add_argument("--skewed", action="store_true", help="measure a bundle with clustered large files")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--phase-times", action="store_true", help="include parse, process CPU and tree teardown times")
     mode.add_argument("--alloc-stats", action="store_true", help="measure process allocations and check leaks without timing")
@@ -244,6 +253,8 @@ def main():
         writer.writerow(columns)
         if args.source:
             measure(directory, args, probes, args.source.name, args.source.read_bytes(), writer)
+        elif args.skewed:
+            measure(directory, args, probes, "skewed", skewed_bundle(), writer)
         else:
             measure(directory, args, probes, "balanced", generated(128, 120), writer)
             measure(directory, args, probes, "single", generated(1, 12000), writer)
