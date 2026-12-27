@@ -13,7 +13,7 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const cases = ['facts', 'callbacks', 'lattice', 'skewed'];
+const cases = ['facts', 'callbacks', 'lattice', 'skewed', 'positivity'];
 
 function source(name, count) {
   function rows(make) {
@@ -49,6 +49,13 @@ data Pet = { name: String, legs: Int }
 
 ` + rows(i => `names${i}: list/List Person -> list/List String
 names${i} people = map (\\p -> p.name) people
+`);
+      break;
+    case 'positivity':
+      // Strict positivity must follow the checked List parameter.
+      body = 'import data/list as list\n\n' + rows(i => `data Rose${i}
+  | Tip${i}: Rose${i}
+  | Branch${i}: list/List Rose${i} -> Rose${i}
 `);
       break;
     case 'lattice':
