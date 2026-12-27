@@ -421,3 +421,84 @@ Module names, byte ranges and line numbers matched across all runs.
 Separate leak-checked runs of the compiler input saved 1,334 allocations
 and 32,023 allocated bytes at both one and four workers. Four-worker
 peak live bytes varied from 405 to 409 MB across those two runs.
+
+## Layout state and lookahead ownership
+
+The checkout layout pass in `00f8f6938` keeps one previous input token.
+It appends a token and updates that reference together. Virtual
+punctuation and leading inner attributes only change the output stack.
+The pass now inspects the remaining input directly for field and header
+lookahead, skips resetting flags that are already clear and avoids
+counting delimiter frames when there are no active handlers or tries.
+
+The frozen input, runtime archive and affinity policy match the preceding
+experiment. These probes use `--lexer-root packages/stdlib` with the same
+Stage 3 compiler. The library provider pin is unchanged, so a compiler
+linked solely against that pin still uses its bundled lexer.
+
+### Layout alone
+
+Nine alternating pairs against `0040681ec` gave these medians in seconds.
+Each worker count had eight faster parses. On `--skewed`, five pairs
+gave 2.023 → 1.948 seconds at one worker and 0.784 → 0.669 at four.
+
+| Workers | Parse before → after | Process CPU | Process wall |
+| ---: | ---: | ---: | ---: |
+| 1 | 5.067 → 4.588 | 5.336 → 4.847 | 5.401 → 4.882 |
+| 2 | 3.092 → 2.626 | 6.037 → 5.270 | 3.449 → 2.948 |
+| 4 | 1.894 → 1.532 | 6.246 → 5.417 | 2.197 → 1.930 |
+
+In seven additional four-worker pairs, thread CPU clocks around the
+calls in `source-slice` and `lex-and-header-sections` measured each
+phase across 445 files. Median layout CPU fell from 1.722 to 1.106
+seconds. Scanning took 0.597 → 0.657 seconds and building token columns
+took 0.115 → 0.123. The timers were confined to the instrumented probes.
+
+### Leak checks and scanner coverage
+
+A temporary Stage 3 harness ran both layout implementations on the same
+raw tokens. It compared token values, byte and line coordinates, virtual
+flags and layout errors across the frozen compiler, checkout compiler,
+546 standard-library files and 8,877 test inputs. Of the test inputs, 22
+failed in the common scanner before layout, and 42 produced matching
+layout errors. The previous lookahead rebuilt a list to skip an effect
+argument. For a matched parenthesis the specialized drop loop kept a
+reference to the first token. The new path uses the existing tail and
+advances through qualified names once. The 128 cases that tripped leak
+checks in the combined harness were clean with the new layout alone.
+
+The Stage 3 lexer tests now compile the checkout scanner and layout as
+separate modules and check for leaks when comparing rendered tokens.
+This exposed another lifetime issue on large radix literals. For example,
+`0x9E3779B9` leaked one block in the modular build. In that IR the
+borrowed scan loop overwrote its high digits with a fresh carry list.
+The combined parser probe emitted an owning loop and passed. In
+`5078b65e1` the scanner returns the digits for formatting by its caller.
+The modular lexer passed checks for 252 spellings up to 1,024 bits and
+seven malformed inputs. These fixes change the lexer source. The general
+compiler question of when a specialized loop can safely borrow an
+argument that changes across iterations remains open.
+
+The final checkout lexer saved 10,263,745 allocations and 254,332,648
+cumulative bytes at both one and four workers. One-worker peak live
+memory stayed at 551 MB. Four-worker peaks varied with scheduling.
+
+### Both lexer changes
+
+Seven new pairs against the same baseline gave the following compiler
+medians. Compare within each run because absolute timings varied across
+runs. The four-worker parse speedup relative to a single worker rose
+from 2.88× to 3.02×. Including tree release and the rest of the probe,
+the new process wall speedup was 2.55×.
+
+| Workers | Parse before → after | Process CPU | Process wall | Faster parses |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 4.933 → 4.405 | 5.287 → 4.705 | 5.329 → 4.737 | 6/7 |
+| 2 | 2.944 → 2.529 | 5.938 → 5.093 | 3.301 → 2.851 | 7/7 |
+| 4 | 1.712 → 1.457 | 5.901 → 5.306 | 2.018 → 1.857 | 6/7 |
+
+The four-worker release interval went from 275 to 358 ms in this run.
+In 11 additional four-worker pairs it moved from 270 to 282 ms, with
+six faster releases. Parsing improved from 1.580 to 1.407 seconds
+(10/11 faster) and process wall time from 1.863 to 1.810 (9/11 faster).
+The parser gain repeated, while the magnitude of the teardown cost varied.
