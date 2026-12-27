@@ -19,8 +19,12 @@ for step in "$@"; do
     diagnostics)
       # The bootstrap ladder links the pinned runtime. Check the checkout's
       # allocator and release paths directly, including isolated fast frees.
-      cargo test --offline --locked --manifest-path seed/runtime/Cargo.toml -j 2 \
-        --lib --test small_heap --test finalized_fast_free --test bytes_compare --test rc_overflow
+      runtime_dir="$PWD/seed/runtime/target"
+      runtime_args=(--offline --locked --manifest-path seed/runtime/Cargo.toml --target-dir "$runtime_dir" -j 2)
+      cargo build "${runtime_args[@]}" --lib
+      CINCH_TEST_RUNTIME_ARCHIVE="$runtime_dir/debug/libcinchruntime.a" \
+        cargo test "${runtime_args[@]}" --lib --test small_heap --test finalized_fast_free \
+          --test bytes_compare --test rc_overflow
       cargo test --offline --manifest-path tools/cinch-bootstrap/Cargo.toml -j 2 \
         --lib --test bootstrap_tests --test concurrent_bootstrap_tests \
         --test filter_tests --test nightly_tests --test shard_ir_tests \
