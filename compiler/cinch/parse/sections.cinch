@@ -1,0 +1,139 @@
+-- Partition source bundles and assemble worker results in file order.
+import cinch/ast (Module)
+import cinch/parallel (flatten-lists)
+import cinch/parse/boundary (skip-line-comment)
+import cinch/parse/token (Fix, slice-src)
+import cinch/soa/index (nat-to-u64-clamped)
+import cinch/source-label (path-basename, source-section-module-name)
+import data/bool
+import data/bytes
+import data/list (List, reverse)
+import data/nat
+import data/option (None, Option, Some)
+import data/string (from-bytes, to-bytes)
+import text/lex/token (Span)
+import text/parse (ErrorBundle)
+
+export SectionBody, LocalBody, RetryBody, collect-sections, section-groups, section-sources
+export split-source-sections, plan-sections, finish-sections
+
+has-source-header-at: Bytes -> Bytes -> Nat -> Bool
+has-source-header-at header bs pos =
+  if pos <= 9223372036854775807 then match-range bs (to-i64 pos) header 0 (len-i64 header)
+  else False
+
+#[decreases(len bs - pos)]
+scan-source-sections: String -> Bytes -> Bytes -> Nat -> Nat -> Option (String, Nat, Nat) -> List (String, Nat, Nat, Nat) -> List (String, Nat, Nat, Nat)
+scan-source-sections entry-base header bs pos line cur acc =
+  let n = len bs in
+  if pos >= n then
+    let done = case cur of
+          None -> acc
+          Some (mname, start-b, start-l) -> (mname, start-b, n, start-l) : acc in
+    reverse done
+  else
+    let eol = skip-line-comment bs pos n
+        next-pos = if eol < n then eol + 1 else n
+    in if next-pos <= pos then
+      let done = case cur of
+            None -> acc
+            Some (mname, start-b, start-l) -> (mname, start-b, n, start-l) : acc in
+      reverse done
+    else
+      let next-line = line + 1 in
+      if has-source-header-at header bs pos then
+        let acc1 = case cur of
+              None -> acc
+              Some (mname, start-b, start-l) -> (mname, start-b, pos, start-l) : acc in
+        let raw = slice-src bs (Span (nat-to-u64-clamped (pos + len header)) (nat-to-u64-clamped eol) 1 1)
+            mname = source-section-module-name entry-base raw
+        in scan-source-sections entry-base header bs next-pos next-line (Some (mname, next-pos, next-line)) acc1
+      else
+        scan-source-sections entry-base header bs next-pos next-line cur acc
+
+split-source-sections: String -> Bytes -> List (String, Nat, Nat, Nat)
+split-source-sections entry-name src =
+  -- Allocate one marker for the bundle and reuse it across lines.
+  let header = to-bytes "-- source: " in
+  if find-substring-from src 0 header < 0 then []
+  else scan-source-sections (path-basename entry-name) header src 0 1 None []
+
+-- Keep sections in source order so diagnostics and duplicate names are
+-- deterministic. Divide the remaining bytes among the remaining tasks.
+-- Recompute the target after a large file overshoots a boundary.
+section-groups:
+  Nat -> Nat -> Nat -> List (String, Nat, Nat, Nat) ->
+  List (String, Nat, Nat, Nat) -> List (List (String, Nat, Nat, Nat)) ->
+  List (List (String, Nat, Nat, Nat))
+section-groups size start remaining sections group acc = case sections of
+  [] -> case group of
+    [] -> reverse acc
+    _ -> reverse (reverse group : acc)
+  first : rest -> case first of
+    (_, _, end, _) ->
+      if remaining > 1 && (saturating-sub end start) * remaining >= saturating-sub size start then
+        section-groups size end (remaining - 1) rest [] (reverse (first : group) : acc)
+      else section-groups size start remaining rest (first : group) acc
+
+-- When there is no island to mask, copy the source just once per
+-- task. Both consumers read it without mutating it.
+section-sources: Bytes -> Bytes -> Option (String, Option String)
+section-sources src lex-src = case from-bytes src of
+  None -> None
+  Some text ->
+    if content-eq src lex-src then Some (text, None)
+    else case from-bytes lex-src of
+      None -> None
+      Some masked -> Some (text, Some masked)
+
+-- A body consults headers only in parse-module-block, to select its
+-- fixities. Record that input before flattening the layout wrapper.
+data SectionBody
+  | LocalBody: String -> List (String, Fix) -> List Module -> SectionBody
+  | RetryBody: SectionBody
+
+same-fixes: List (String, Fix) -> List (String, Fix) -> Bool
+same-fixes left right = case left of
+  [] -> case right of [] -> True; _ -> False
+  (x, Fix a p) : xs -> case right of
+    (y, Fix b q) : ys -> x == y && a == b && p == q && same-fixes xs ys
+    [] -> False
+
+-- Section tasks finish in any order. Collect in source order so the first
+-- lexical error and the precedence of duplicate module names are stable.
+collect-sections:
+  List (Result ErrorBundle (List SectionBody, List Module)) ->
+  List (List SectionBody) ->
+  List (List Module) ->
+  Result ErrorBundle (List SectionBody, List Module)
+collect-sections results groups headers = case results of
+  [] -> Ok (flatten-lists (reverse groups), flatten-lists (reverse headers))
+  Err bundle : _ -> Err bundle
+  Ok (bodies, modules) : rest -> collect-sections rest (bodies : groups) (modules : headers)
+
+-- Don't hand the tree back to the scheduler. Only ranges requiring a
+-- fresh parse enter the retry queue. Empty slots keep the original order.
+plan-sections:
+  (String -> List (String, Fix)) -> List (String, Nat, Nat, Nat) -> List SectionBody ->
+  List (Option (List Module)) -> List (String, Nat, Nat, Nat) ->
+  Option (List (Option (List Module)), List (String, Nat, Nat, Nat))
+plan-sections resolve sections bodies slots retry = case sections of
+  [] -> case bodies of
+    [] -> Some (reverse slots, reverse retry)
+    _ -> None
+  section : rest -> case bodies of
+    [] -> None
+    body : more -> case body of
+      LocalBody name fixes ms | same-fixes fixes (resolve name) ->
+        plan-sections resolve rest more (Some ms : slots) retry
+      _ -> plan-sections resolve rest more (None : slots) (section : retry)
+
+finish-sections: List (Option (List Module)) -> List (List Module) -> List (List Module) -> Option (List Module)
+finish-sections slots replacements acc = case slots of
+  [] -> case replacements of
+    [] -> Some (flatten-lists (reverse acc))
+    _ -> None
+  Some ms : rest -> finish-sections rest replacements (ms : acc)
+  None : rest -> case replacements of
+    [] -> None
+    ms : more -> finish-sections rest more (ms : acc)
