@@ -1319,6 +1319,6 @@ run-rel-pipeline fn-env is-late-lint parse-insts prog store0 =
               attr-hints = map typed-attr-hint-decl (filter (\a -> a.tad-mod == m.name) attr-defs)
               wits = case hash-map/lookup m.name wit-map1 of Some ws -> ws; None -> []
               ds2 = ensure-rel-helper-imports m.span (attr-hints <> ds1 <> wits)
-          in Module m.span m.name (decl-spine m.span ds2)) lowered-ms
+          in Module m.span m.name ds2) lowered-ms
       all-errs = attr-errs <> ins-errs <> meta-strat-errs <> conflict-errs <> query-strat-errs
   in (Program prog.span final-ms, store3, all-errs)
