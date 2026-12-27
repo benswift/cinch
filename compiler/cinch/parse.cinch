@@ -331,7 +331,7 @@ parser-width tuning count =
   else
     let workers = if tuning.workers == 0 then 8 else tuning.workers
         budget = workers * 2
-        minimum = (count + budget - 1) / budget
+        minimum = case checked-div (saturating-sub (count + budget) 1) budget of Some n -> n; None -> count
         width = tuning-chunk-size tuning count
     in if minimum > width then minimum else width
 
