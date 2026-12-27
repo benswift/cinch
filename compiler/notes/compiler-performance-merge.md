@@ -39,7 +39,14 @@ python3 tooling/bench_compiler_parsing.py --stage /path/to/main/stage3 \
     --workers 1 2 4 --samples 3 --phase-times --save-probe /tmp/main-parser
 python3 tooling/bench_compiler_parsing.py --stage build/bootstrap/stage3 \
     --workers 1 2 4 --samples 3 --phase-times --baseline /tmp/main-parser
+python3 tooling/bench_compiler_parsing.py --stage build/bootstrap/stage3 \
+    --workers 1 4 --samples 1 --alloc-stats --baseline /tmp/main-parser
 ```
+
+The allocation run enables runtime counting and leak checks separately
+from timing. Counts cover the whole probe, including I/O and reporting.
+`header_blocks` counts allocations with runtime headers, including blocks
+freed before the parser returned. It does not count reference operations.
 
 The pinned library and runtime are independent inputs to the ladder.
 Use a matching local library artifact when measuring changes under

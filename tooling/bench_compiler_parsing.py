@@ -8,6 +8,8 @@ the same input. Times include process startup, file I/O and AST teardown.
 --phase-times also reports wall time inside parse-program, process CPU
 seconds across all threads and the return that releases the tree. Saved
 probes leave columns empty for intervals they did not measure.
+Use --alloc-stats for a separate, leak-checked run reporting process-wide
+allocation counts. The runtime counters affect timings.
 """
 import argparse
 import csv
@@ -144,6 +146,17 @@ def read_interval(path, label, phase):
     return ""
 
 
+def allocations(directory, probe, env):
+    run = subprocess.run([probe], cwd=directory, env=dict(env, CINCH_ALLOC_STATS="1", CINCH_LEAK_CHECK="1"),
+                         stderr=subprocess.PIPE, text=True)
+    stats = re.search(r"^cinch-alloc: blocks=(\d+) bytes=(\d+) peak=(\d+) header-blocks=(\d+) ", run.stderr, re.M)
+    clean = re.search(r"^cinch-leak: live=\d+ immortal=\d+ leaked=0$", run.stderr, re.M)
+    if run.returncode or not stats or not clean:
+        raise RuntimeError(f"expected allocation counts and zero leaks from {probe} (exit {run.returncode})\n"
+                           f"{run.stderr}")
+    return stats.groups()
+
+
 def measure(directory, args, probes, case, data, writer):
     (directory / "input.cinch").write_bytes(data)
     report = directory / "result.txt"
@@ -164,10 +177,13 @@ def measure(directory, args, probes, case, data, writer):
                     timing.unlink(missing_ok=True)
                     teardown.unlink(missing_ok=True)
                     cpu_start = child_cpu_seconds()
-                start = time.monotonic()
-                subprocess.run([probe], cwd=directory, env=env, check=True)
-                elapsed = time.monotonic() - start
-                row = [label, workers, trial + 1, f"{elapsed:.6f}"]
+                row = [label, workers, trial + 1]
+                if args.alloc_stats:
+                    row.extend(allocations(directory, probe, env))
+                else:
+                    start = time.monotonic()
+                    subprocess.run([probe], cwd=directory, env=env, check=True)
+                    row.append(f"{time.monotonic() - start:.6f}")
                 if args.phase_times:
                     cpu = child_cpu_seconds() - cpu_start
                     parse = read_interval(timing, label, "parse")
@@ -195,7 +211,9 @@ def main():
     parser.add_argument("--baseline", type=Path, help="previously built parser probe")
     parser.add_argument("--save-probe", type=Path, help="keep the executable for later comparisons")
     parser.add_argument("--source", type=Path, help="measure only this source file")
-    parser.add_argument("--phase-times", action="store_true", help="include parse, process CPU and tree teardown times")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--phase-times", action="store_true", help="include parse, process CPU and tree teardown times")
+    mode.add_argument("--alloc-stats", action="store_true", help="measure process allocations and check leaks without timing")
     args = parser.parse_args()
     soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
     stack = 256 << 20
@@ -204,7 +222,7 @@ def main():
         resource.setrlimit(resource.RLIMIT_STACK, (limit, hard))
     files = stage_sources(args.stage)
     if "cinch/parse.cinch" not in files:
-        parser.error(f"missing compiler snapshot in {frozen}. Build the selected stage first")
+        parser.error(f"missing compiler snapshot in {args.stage}. Build the selected stage first")
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         probe = build_probe(args.stage, directory, files)
@@ -216,7 +234,11 @@ def main():
                 out.write(probe.read_bytes())
             args.save_probe.chmod(0o755)
         writer = csv.writer(sys.stdout)
-        columns = ["case", "bytes", "modules", "revision", "workers", "trial", "seconds"]
+        columns = ["case", "bytes", "modules", "revision", "workers", "trial"]
+        if args.alloc_stats:
+            columns.extend(["blocks", "allocated_bytes", "peak_bytes", "header_blocks"])
+        else:
+            columns.append("seconds")
         if args.phase_times:
             columns.extend(["parse_seconds", "cpu_seconds", "teardown_seconds"])
         writer.writerow(columns)

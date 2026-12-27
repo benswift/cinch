@@ -36,6 +36,14 @@ class ParserStage(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "missing stage objects"):
                 bench.probe_layers(stage, files)
 
+    def test_missing_stage_reports_requested_path(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "argv", ["bench", "--stage", tmp]), \
+                patch.object(sys, "stderr", io.StringIO()) as errors:
+            with self.assertRaises(SystemExit) as result:
+                bench.main()
+            self.assertEqual(result.exception.code, 2)
+            self.assertIn(f"missing compiler snapshot in {tmp}", errors.getvalue())
+
     def test_legacy_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp)
@@ -45,16 +53,20 @@ class ParserStage(unittest.TestCase):
 
 
 class ParserTimings(unittest.TestCase):
-    def measure(self, phases, timed_probe="new", teardown_probe="new"):
+    def measure(self, phases, timed_probe="new", teardown_probe="new", stats=None):
         def run(command, *, cwd, **kwargs):
             (cwd / "result.txt").write_text("M 0 15 1\n")
+            for key in ("CINCH_ALLOC_STATS", "CINCH_LEAK_CHECK"):
+                self.assertEqual(kwargs["env"].get(key), "1" if stats is not None else None)
+            if stats is not None:
+                return bench.subprocess.CompletedProcess(command, 0, stderr=stats)
             if command == [timed_probe]:
                 (cwd / "parse-ns.txt").write_text("125000000")
             if command == [teardown_probe]:
                 (cwd / "teardown-ns.txt").write_text("10000000")
 
         out = io.StringIO()
-        args = Namespace(workers=[1], samples=2, phase_times=phases)
+        args = Namespace(workers=[1], samples=2, phase_times=phases, alloc_stats=stats is not None)
         probes = [("baseline", "old"), ("current", "new")]
         with tempfile.TemporaryDirectory() as tmp, patch.object(bench.subprocess, "run", run):
             bench.measure(Path(tmp), args, probes, "test", b"module M where\n", csv.writer(out))
@@ -76,3 +88,12 @@ class ParserTimings(unittest.TestCase):
 
     def test_default_csv_shape_is_unchanged(self):
         self.assertTrue(all(len(r) == 7 for r in self.measure(False)))
+
+    def test_allocation_run_requires_both_reports_and_omits_timings(self):
+        counts = "cinch-alloc: blocks=41 bytes=2048 peak=512 header-blocks=39 header-bytes=2000 live=0\n"
+        clean = "cinch-leak: live=0 immortal=0 leaked=0\n"
+        rows = self.measure(False, stats=clean + counts)
+        self.assertEqual([r[6:] for r in rows], [["41", "2048", "512", "39"]] * 4)
+        for invalid in [counts, clean, clean.replace("leaked=0", "leaked=1") + counts]:
+            with self.assertRaisesRegex(RuntimeError, "zero leaks"):
+                self.measure(False, stats=invalid)
