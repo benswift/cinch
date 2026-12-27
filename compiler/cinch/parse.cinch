@@ -11,7 +11,7 @@ import cinch/parse/expr (parse-expr, parse-record-expr-fields)
 import cinch/parse/groups (parse-simple-groups)
 import cinch/parse/island (
   IslandChunk, IslandHole, IslandText, SyntaxIslandRow, extract-module-syntax-islands,
-  extract-program-syntax-islands, mask-island-source
+  extract-program-syntax-islands, prepare-source
 )
 import cinch/parse/pragma (
   derive-marker-owner, json-marker-owner, parse-csv-nonempty, parse-fields-with-evidence
@@ -22,7 +22,6 @@ import cinch/parse/sections (
 )
 import cinch/parse/shapes (derive-lib)
 import cinch/parse/shapes (lower-shapes)
-import cinch/parse/source (normalize-unicode-source)
 import cinch/parse/temporal-attribute (unchecked-attributes)
 import cinch/parse/token (
   Fix, attach-module-hotpatch-name, recover-decl
@@ -327,8 +326,7 @@ parse-sections tuning name src lex-src interfaces sections =
 parse-program-with-index-tuned: CompileTuning -> String -> Bytes -> HashMap String Module -> Outcome Program
 parse-program-with-index-tuned tuning name raw-src interfaces =
   let default-name = default-module-name name
-      src = normalize-unicode-source raw-src
-      lex-src = mask-island-source src
+      (src, lex-src) = prepare-source raw-src
       sections = split-source-sections name src
   in case sections of
     _ : _ ->

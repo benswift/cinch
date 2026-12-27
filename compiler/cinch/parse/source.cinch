@@ -21,8 +21,8 @@ export normalize-unicode-source, source-candidate
 -- that cannot start a token of interest. The overlapping load checks the
 -- second dash of -- and the dash of {- even at the last lane.
 #[decreases(len src - i)]
-source-candidate: Bytes -> Nat -> Bool -> Nat
-source-candidate src i islands =
+source-candidate: Bytes -> Nat -> Bool -> Bool -> Nat
+source-candidate src i islands unicode =
   if i + 17 <= len src then
     let x = load-u128 src i
         y = load-u128 src (i + 1)
@@ -33,9 +33,10 @@ source-candidate src i islands =
         comments = bit-and-u32 starts (simd-u8x16-movemask (simd-u8x16-cmpeq y (simd-u8x16-splat 45)))
         special = if islands then bit-or-u32 (simd-u8x16-movemask (simd-u8x16-cmpeq x (simd-u8x16-splat 96)))
           (simd-u8x16-movemask (simd-u8x16-cmpeq x (simd-u8x16-splat 33)))
-          else simd-u8x16-movemask x
-        hits = bit-or-u32 quotes (bit-or-u32 comments special)
-    in if hits == 0 then source-candidate src (i + 16) islands
+          else 0
+        markers = if unicode then bit-or-u32 special (simd-u8x16-movemask x) else special
+        hits = bit-or-u32 quotes (bit-or-u32 comments markers)
+    in if hits == 0 then source-candidate src (i + 16) islands unicode
        else i + u64-to-nat-clamped (u32-to-u64 (trailing-zeros-u32 hits))
   else i
 
@@ -65,7 +66,7 @@ source-run src start end = slice-src src (Span (nat-to-u64-clamped start) (nat-t
 #[diverges]
 normalize-runs: Bytes -> Nat -> Nat -> List String -> Bytes
 normalize-runs src start pos acc =
-  let i = source-candidate src pos False
+  let i = source-candidate src pos False True
       end = len src in
   if i >= end then case acc of
     [] -> src
