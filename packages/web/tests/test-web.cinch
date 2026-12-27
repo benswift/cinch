@@ -643,10 +643,18 @@ test-web-live-browser-frames _ =
     csrf-only = join-with (JObj "_csrf_token" csrf-token JObjEnd)
     forged-csrf = join-with (JObj "session" session-token (JObj "_csrf_token" (JStr "forged") JObjEnd))
     joined = join-with (JObj "session" session-token JObjEnd)
+    (from-browser, _) = live-handle-frame mini-live-spec joined (browser-frame "info" JObjEnd)
+    (from-server, pushed) = live-handle-info mini-live-spec joined JObjEnd
+    (before-join, unsent) = live-handle-info mini-live-spec page JObjEnd
   in not no-token.lvs-joined
     && not csrf-only.lvs-joined
     && not forged-csrf.lvs-joined
     && joined.lvs-joined
+    && live-session-state from-browser == 0
+    && live-session-state from-server == 10
+    && w-list/length-nat pushed == 1
+    && live-session-state before-join == 0
+    && w-list/length-nat unsent == 0
 
 main: [IO, MVar] Int
 main =
