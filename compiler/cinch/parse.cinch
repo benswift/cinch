@@ -21,7 +21,7 @@ import cinch/parse/shapes (derive-lib)
 import cinch/parse/shapes (lower-shapes)
 import cinch/parse/temporal-attribute (unchecked-attributes)
 import cinch/parse/token (
-  Fix, attach-module-hotpatch-name, is-boundary-tok, recover-decl, take-region
+  Fix, attach-module-hotpatch-name, recover-decl
 )
 import cinch/parse/token (hotpatch-attribute, indexed-module-scope-fixes, is-word-t)
 import cinch/parse/token (module-fix-errors, profile-attribute, scan-fixities-table, slice-src)
@@ -418,7 +418,7 @@ parse-file-body tuning name toks table src indexed =
   if len src < 65536 || tuning.workers == 1 then ordinary ()
   else case parse-simple-groups table src tuning.workers (indexed-module-scope-fixes name indexed []) of
     None -> ordinary ()
-    Some (ds, eof) -> case finish-module-block name toks src ds [eof] of
+    Some (ds, eof) -> case finish-module-block False name toks src ds [eof] of
       POk ready tail ->
         let start = sp-of (token-at table 0)
             sp = Span (span-start start) (span-start (sp-of eof)) (lex/span-line start) (span-col start)
@@ -513,12 +513,19 @@ parse-module-rest start profiles toks src headers fix =
       [] -> PBad
     PBad -> PBad
 
--- Only inspect tokens belonging to this module. Header and body passes
--- need the same implicit imports for the generated witness helpers.
-with-witness-decls: String -> List LToken -> List LToken -> List Decl -> Ps (List Decl)
-with-witness-decls name toks tail ds =
-  let (region, _) = take-region is-boundary-tok toks in
-  let source = witness-source ds region in
+-- Layout adds delimiters and island masking preserves offsets. Neither
+-- introduces @ or #. A byte hit (including in a string or comment) only
+-- requests a token check. On unknown bounds always check the tokens.
+block-has-byte: Bytes -> List LToken -> U64 -> U8 -> Bool
+block-has-byte src toks end marker = case toks of
+  [] -> False
+  first : _ -> case (checked-u64-to-i64 (span-start (sp-of first)), checked-u64-to-i64 end) of
+    (Some lo, Some hi) -> find-byte-from src lo hi marker >= 0
+    _ -> True
+
+-- Header and body passes need the same implicit witness imports.
+with-witness-decls: String -> String -> List LToken -> List Decl -> Ps (List Decl)
+with-witness-decls name source tail ds =
   if source == "" then POk (expand-module-deriving name ds) tail
   else let bytes = to-bytes source in
     case lex/source bytes of
@@ -536,17 +543,21 @@ parse-module-block name toks src headers fix =
         _ -> False
       scope = if prescan then fix else indexed-module-scope-fixes name headers fix
   in case parse-block toks src scope of
-    POk ds tail | prescan -> with-witness-decls name toks tail ds
-    POk ds tail -> finish-module-block name toks src ds tail
+    POk ds tail -> finish-module-block prescan name toks src ds tail
     PBad -> PBad
 
-finish-module-block: String -> List LToken -> Bytes -> List Decl -> List LToken -> Ps (List Decl)
-finish-module-block name toks src ds tail =
+-- The parser already found the end of this block. Borrow its tokens up
+-- to that offset instead of copying and reversing two whole token lists.
+finish-module-block: Bool -> String -> List LToken -> Bytes -> List Decl -> List LToken -> Ps (List Decl)
+finish-module-block prescan name toks src ds tail =
   let end = case tail of next : _ -> span-start (sp-of next); [] -> nat-to-u64-clamped (len src)
-      (block, _) = break (\t -> span-start (sp-of t) >= end) toks
-  in with-witness-decls name toks tail (case unchecked-attributes block ds of
-    [] -> lower-shapes ds
-    errors -> errors)
+      ready = if prescan then ds
+        else if block-has-byte src toks end 35 then case unchecked-attributes end toks ds of
+          [] -> lower-shapes ds
+          errors -> errors
+        else lower-shapes ds
+      source = if block-has-byte src toks end 64 then witness-source end ready toks else ""
+  in with-witness-decls name source tail ready
 
 -- The contextual heads whose declarations the prescan must build rather
 -- than skip: a meta form carries no fixity, but its body is a term the
@@ -1741,7 +1752,11 @@ trace-declarations original pending traced masks import-at = case pending of
 
 expand-module-deriving: String -> List Decl -> List Decl
 expand-module-deriving mod-name ds =
-  expand-decls-deriving (trace-declarations ds ds [] [] None) []
+  -- Trace and deriving requests are carried by generated groups. Keep
+  -- the original declaration list when there is nothing to expand.
+  if any (\d -> case d of DGeneratedGroup _ _ _ _ -> True; _ -> False) ds then
+    expand-decls-deriving (trace-declarations ds ds [] [] None) []
+  else ds
 
 -- An attribute can wrap a deriving clause. Keep the attribute on its
 -- declaration and expose the generated requests to the module pass.

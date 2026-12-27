@@ -355,7 +355,10 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
     let large: String = (0..1200)
         .map(|i| common::cinch_corpus::fill(template, &[("index", &i.to_string())]))
         .collect();
-    for (tag, input) in [("GROUPS", large.as_str()), ("BUNDLE", sections), ("REC", recovery)] {
+    let markers = common::cinch_corpus::source("bootstrap_parse", "module_markers");
+    for (tag, input) in [
+        ("GROUPS", large.as_str()), ("BUNDLE", sections), ("REC", recovery), ("MARKERS", markers),
+    ] {
         let mut reports = BTreeSet::new();
         for workers in ["1", "2", "4"] {
             let (code, stderr, report) = run_with_workers(
@@ -373,6 +376,20 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
                     let name = format!("function{i}");
                     assert_eq!(pair, [name.as_str(), name.as_str()]);
                 }
+            }
+            if tag == "MARKERS" {
+                // A quoted marker contributes nothing. Only the second module
+                // requests witnesses, and only the third has an unchecked
+                // invariant. Neither may affect the surrounding declarations.
+                assert_eq!(parse_report(&report).0[tag].unmodeled, 1, "{report}");
+                let names: Vec<_> = report.lines()
+                    .filter_map(|s| s.strip_prefix("D MARKERS "))
+                    .collect();
+                assert_eq!(names, [
+                    "keep-first", "capture", "effect/throw", "data/trace", "data/option",
+                    "data/list", "packTraceRetryable", "packTraceRetryable",
+                    "visitTraceRetryable", "visitTraceRetryable", "keep-last",
+                ], "{report}");
             }
             reports.insert(report);
         }
