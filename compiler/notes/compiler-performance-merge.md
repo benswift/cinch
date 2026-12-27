@@ -558,3 +558,58 @@ a largest-to-mean ratio of 1.995 before and 1.008 after. At four workers
 each of the eight files already gets its own task. File sizes are a
 proxy for work. Parser timings and process CPU are still needed to
 quantify the impact on scaling.
+
+## Structural views and proof contexts
+
+Shape expansion sees string labels before symbol interning. Local views
+already have their labels in canonical order. For batches requesting at
+least 16 labels in total, the parser builds a 64-bit mask and a sorted
+field list once per candidate record. A missing bit rejects a candidate.
+A hit still requires an exact ordered scan. The index preserves record
+layout and the order of the class arguments. Noncanonical imported keys
+use direct lookup. The cutoff is a performance choice. Sorting 128 fields
+for three single-label requests cost 20.9 ms in the prototype, compared
+with 5.8 ms for direct lookup.
+
+These are median process wall times for nine alternating Stage 3 probe
+pairs on one CPU. The probe constructs declarations with descending
+numbered labels, calls `expand-shapes` and checks output counts. Each
+successive view shifts the requested label range by one. The measurement
+includes teardown and excludes lexing and type checking.
+
+| Case | Records × fields | Views × labels | Before (ms) | After (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Few requests | 400 × 128 | 3 × 1 | 6.14 | 5.54 |
+| Matching views | 200 × 48 | 10 × 24 | 43.66 | 19.68 |
+| Mostly missing | 500 × 24 | 96 × 10 | 302.16 | 37.22 |
+| Wide records | 250 × 128 | 12 × 96 | 376.46 | 90.58 |
+
+For a source workload, save a probe built against the old Stage 3 with
+`--save-probe` and pass it as `--baseline` after rebuilding. Each of eight
+files contains 96 records with 24 fields and 64 ten-field views. Fifteen
+views match every record in the file.
+
+```sh
+python3 tooling/bench_compiler_parsing.py --shapes --workers 1 4 --samples 7 --phase-times
+python3 tooling/bench_compiler_parsing.py --shapes --workers 1 4 --samples 1 --alloc-stats
+```
+
+In inference, `proof-env-after-term` can return immediately for a local,
+a literal or a lambda because evaluating these terms cannot write. Only
+`ref-set` can add a postcondition. It uses the pre-write context to derive
+the new fact and adds it to the environment after invalidation. Other
+terms with live evidence still use normalized Core to discover writes,
+including those through calls and implicit arguments.
+
+A separate Stage 3 probe applied the helper 5,000 times to one local in
+a scope of 64 locals and one live proof. Runtime allocation counts fell
+from 1,775,238 to 238 blocks. A tuple containing the local still takes
+the general path and fell from 1,800,241 to 30,241 blocks. Both versions
+returned 65 bindings with zero reported leaks. These counts isolate
+proof bookkeeping. They do not predict whole-compiler speedups.
+
+A cache of arbitrary refinement implications keyed only by two type
+IDs would lose information here. The checker uses `UType`, a store with
+mutable metavariables, and local assumptions that can be invalidated.
+The packed type pool currently serves ANF passes. Reuse in inference
+needs a restricted closed domain or keys that account for those inputs.

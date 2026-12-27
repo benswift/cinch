@@ -262,19 +262,35 @@ proof-env-after-writes: list/List CheckedBinding -> list/List (Span, Option UTyp
 proof-env-after-writes env writes st = case writes of
   [] -> env
   other -> if proof-env-invalidatable env then invalidate-proof-bindings (proof-context env st) env writes st else env
-is-ref-set-term: CoreTerm -> Bool
-is-ref-set-term term = case term of
-  CPrimitive _ _ op _ -> op == "ref-set"
-  other -> False
+
+-- Only a ref-set can add a postcondition. Other terms need a proof
+-- context only when there are both live facts and writes. These leaves
+-- have no writes, and a lambda's body runs only when it is applied.
 proof-env-after-term: list/List CheckedBinding -> CoreTerm -> Store -> list/List CheckedBinding
-proof-env-after-term env term st =
-  if proof-env-invalidatable env || is-ref-set-term term then
+proof-env-after-term env term st = case term of
+  CLocal _ _ _ _ _ -> env
+  CUse _ _ _ _ [] -> env
+  CLambda _ _ _ _ -> env
+  CInt _ _ _ -> env
+  CString _ _ _ -> env
+  CChar _ _ _ -> env
+  CSymbol _ _ _ -> env
+  CUnit _ _ -> env
+  CPrimitive _ _ "ref-set" _ ->
     let normalized = normalize-term-types st term
-        after = (if proof-env-invalidatable env then live-proof-env-after-writes env (core-mutable-writes normalized) st else env)
-    in (case scoped-ref-set-post-fact (proof-context env st) (proof-facts env) normalized of
+        gamma = proof-context env st
+        after = if proof-env-invalidatable env then
+          (case core-mutable-writes normalized of
+            [] -> env
+            writes -> invalidate-proof-bindings gamma env writes st)
+          else env
+    in case scoped-ref-set-post-fact gamma (proof-facts env) normalized of
       Some post -> (MkProofBinding zero None post) : after
-      None -> after)
-  else env
+      None -> after
+  _ -> if proof-env-invalidatable env then
+    live-proof-env-after-writes env (core-mutable-writes (normalize-term-types st term)) st
+    else env
+
 proof-abort-narrowing: Span -> list/List CoreEffect -> list/List CheckedBinding -> CoreTerm -> Store -> list/List CheckedBinding
 proof-abort-narrowing origin effects env value st = case value of
   CIf s ty cond yes no ->
