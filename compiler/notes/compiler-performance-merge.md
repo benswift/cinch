@@ -594,6 +594,19 @@ python3 tooling/bench_compiler_parsing.py --shapes --workers 1 4 --samples 7 --p
 python3 tooling/bench_compiler_parsing.py --shapes --workers 1 4 --samples 1 --alloc-stats
 ```
 
+The eight-file source workload (358,135 bytes) gave these medians over
+seven alternating pairs. The two probes used the same compiler modules
+apart from shape expansion. Allocation stats came from separate leak
+checks. Wall time includes startup and teardown.
+
+| Runtime workers | Parse (ms) | Wall (ms) | Teardown (ms) | Allocated (MB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 441.9 → 167.7 | 494.4 → 209.3 | 43.9 → 37.3 | 285.3 → 97.2 |
+| 4 | 227.2 → 88.9 | 276.5 → 137.3 | 44.4 → 34.6 | 288.7 → 100.5 |
+
+Four workers now parse this input 1.89 times as fast as one. Most of
+the improvement came from doing less work per record at both widths.
+
 In inference, `proof-env-after-term` can return immediately for a local,
 a literal or a lambda because evaluating these terms cannot write. Only
 `ref-set` can add a postcondition. It uses the pre-write context to derive
@@ -646,6 +659,7 @@ tests for invalidated evidence and mismatched calls separately.
 | `callbacks` | A later list argument determines which of two record types supplies a field to a lambda. |
 | `lattice` | Separate functions weaken the same pair of refinements under different local binders. |
 | `skewed` | A block of expensive tuple checks precedes many trivial definitions. Compare the tail at several worker counts. |
+| `positivity` | Each recursive type has a field under a list. Checking that field needs the checked declaration of the enclosing type. |
 
 ### Where the shortcuts fit
 
@@ -655,11 +669,11 @@ tests for invalidated evidence and mismatched calls separately.
   walk must use the original store to locate ordinary arrows. An earlier
   trial can solve a result variable and expose an arrow the original
   check would never reach. Keep actual argument checks in source order.
-* `proof.search-normal` and `search-omega-normal` prepare citations for
-  every nontrivial conjunct and again on fallback. One search can share
-  its ordered normalized hypotheses. Keep alternatives, negated goals
-  and derived rows local to each branch. The kernel must still reconstruct
-  evidence from the original hypotheses and goal.
+* `proof.search` prepares ordered normalized hypotheses once. Ordinary
+  and integer search now share `search-normal`. Exact sibling goals in a
+  conjunction can use the same proof. Alternatives, negated goals and
+  derived rows stay local to each branch. The kernel checks the result
+  against the original hypotheses and goal, including both siblings.
 * `infer/laws.check-body-work-parallel` already starts each definition
   from an independent logical store. `finish-body-items` threads a
   dictionary table in source order and stops at the first fatal error.
@@ -677,3 +691,114 @@ tests for invalidated evidence and mismatched calls separately.
   qualified-closure projections. Generic application would need a new
   checked Core rule and matching interface evidence. Function inputs
   reverse polarity and writable payloads must remain invariant.
+
+### Measuring proof reuse
+
+A native probe called the ordinary and integer provers directly. Each
+run counted successful proofs. The direct and mixed inputs put 24
+unrelated bounds before `x <= y` and `y <= z`. The transitive inputs
+used just those two bounds to prove `x <= z` once or twice in the same
+goal. Times are median process milliseconds over nine alternating pairs.
+Block counts came from separate leak-checked runs.
+
+| Goal | Searches | Before → after (ms) | Blocks before → after |
+| --- | ---: | ---: | ---: |
+| Direct | 15,000 | 124.54 → 125.25 | 4,185,176 → 4,170,176 |
+| Two conjuncts | 10,000 | 125.89 → 120.03 | 5,710,176 → 4,660,176 |
+| Four mixed conjuncts | 5,000 | 128.73 → 97.70 | 5,755,178 → 4,190,178 |
+| One transitive goal | 1,000 | 11.90 → 11.94 | 428,194 → 421,194 |
+| Repeated transitive goal | 1,000 | 39.70 → 24.49 | 861,195 → 511,195 |
+| Repeated goal with omega | 1,000 | 48.11 → 29.90 | 993,195 → 577,195 |
+
+For whole-checker comparisons, the control was a relink of the same
+Stage 2 objects. Rebuilding an unchanged proof module reproduced its IR
+and the control binary byte for byte. Swapping one module at a time
+isolated the two changes below. The table shows median `check_ns` in
+milliseconds over seven paired runs of 144 definitions. Block counts
+use a separate 96-definition run with one worker.
+
+| Change and case | One worker | Four workers | Blocks |
+| --- | ---: | ---: | ---: |
+| Deferred proof context, `facts` | 361.7 → 352.0 | 956.3 → 703.5 | 9,011,395 → 8,418,787 |
+| Local proof reuse, `lattice` | 591.9 → 558.5 | 966.3 → 967.2 | 12,455,997 → 12,440,924 |
+
+Single-worker checker time fell in five of seven pairs in each case.
+Four workers were still slower than one. The separate scopes in
+`lattice` limit the effect of reuse within a single search.
+
+### Checking nested parameters
+
+`infer/alloc.checked-positive-data` can rebuild a complete declaration
+and recheck its constructors for each lookup. `positivity.nested-positive`
+already needs the definition to check the kind and arity. Passing that
+definition to the parameter checks avoids another lookup at each level.
+The recursion guard still uses the nominal name and parameter position.
+The tests cover a two-parameter wrapper with an argument in a negative
+position, including a case where its other argument was already accepted.
+
+With 192 recursive types in `positivity`, one worker allocated 6,704,803
+blocks, down from 6,860,515 (811 fewer per type). Checker time fell in
+five of seven pairs, with medians of 225 and 156 ms. This workload selects
+the expensive path deliberately. It measures strict positivity checking,
+which provides no authority to weaken an applied type in Core.
+
+### Experiments left out
+
+* **Call hints.** A fused scan leaked 672 blocks for 96 callbacks. A
+  second version saved the inferred hints for the existing second pass
+  and passed leak checks. It saved only 288 of 6,337,853 blocks. With
+  144 callbacks it won three of five checker timings on one worker and
+  two of five on four workers. Keep the existing source-order checks.
+* **Worker stores.** Moving the clean starting store into a batch
+  closure leaked 4,318 blocks on 96 skewed definitions. Preparing the
+  store once before dispatch and passing it directly avoided that leak,
+  saving 192 of 6,408,492 blocks. With explicit jobs and 192 definitions,
+  four-worker wall time fell from 1,012 to 960 ms in the median of five
+  pairs. This small change left most of the cost of sharing the input
+  graph in place. The runtime experiment below isolates that cost.
+* **Header overlap.** Three alternating cold pairs built the 12-module
+  import closure of `cinch/parse/shapes` with four jobs and no shared
+  module cache, prebuilt modules or final link. The existing preview
+  let one or two consumers check ahead in each enabled run. All module
+  digests and entry IR hashes matched. Median elapsed time was 15.04 s
+  disabled and 15.27 s enabled, with only one faster pair. This small
+  graph gives no evidence for relaxing the final ABI barrier.
+
+### Sharing checker inputs
+
+The four-worker CPU profile for 240 `facts` definitions put 324 of
+994 sampled milliseconds in `rc::mark_mt_pointer_reversal`. The usual
+mark stack had already filled on deep inputs. Returning from a child of
+a wide block then scanned down from the top to find its tagged link, for
+quadratic work across the block. The fallback now keeps eight return
+cursors for blocks wider than 16 words. Longer chains still have the
+original scan. There is no heap allocation or change to destruction order.
+The same routine accounted for 18 of 742 sampled milliseconds in the
+follow-up profile. These two profiles used Stage 2 objects.
+
+To isolate the runtime in the final build, relink Stage 3 using its
+`link-objects.json` order, base object and pinned archive first. This
+reproduced the bootstrap binary byte for byte. Then swap only the archive
+for a release build of the checkout runtime before and after the cursor
+change. The bootstrap pin itself is unchanged. The table gives medians
+of 11 alternating pairs on this four-core quota with 240 definitions.
+Checker time comes from `--time-check-types`. Process CPU and wall time
+include startup, loading the base package and teardown.
+
+| Case | Workers | Check (ms) | Process CPU (ms) | Wall (ms) | Faster checks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Facts | 1 | 474 → 510 | 788 → 832 | 789 → 833 | 4/11 |
+| Facts | 4 | 825 → 357 | 1,862 → 1,068 | 1,432 → 688 | 9/11 |
+| Callbacks | 1 | 152 → 157 | 440 → 442 | 441 → 443 | 3/11 |
+| Callbacks | 4 | 639 → 168 | 1,002 → 540 | 931 → 469 | 11/11 |
+
+With four workers, checking `facts` now beats one worker. Callbacks
+still cost more in parallel. In separate leak-checked runs of all five
+cases with 144 definitions, both runtime versions allocated the same
+number of blocks at each worker count.
+
+Single-worker observations varied widely. In a separate 31-pair run
+pinned to one CPU, checker medians were 470 → 489 ms for `facts` and
+152 → 154 ms for `callbacks`. The new runtime won 16 and 15 pairs
+respectively. The samples do not establish a single-worker improvement
+and a small regression remains possible.
