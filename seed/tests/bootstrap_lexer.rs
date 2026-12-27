@@ -36,6 +36,22 @@ use std::path::Path;
 /// and writes each one's rendered token stream.
 const RUN: &str = include_str!("../../compiler/programs/Run.Lex.cinch");
 
+#[test]
+fn sliced_tokens_and_errors_keep_their_bundle_coordinates() {
+    // Stage 3 normally resolves text/lex from its pinned base library.
+    // Compile the checkout's scanner under a project name to test it
+    // before the next provider refresh.
+    let main = common::cinch_corpus::source("bootstrap_lexer", "source_slice")
+        .replace("text/lex", "current/scan");
+    let scanner = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib/text/lex.cinch"),
+    ).expect("read the checkout's lexer");
+    let dir = common::project("lexer-slice", &[("Main.cinch", &main), ("current/scan.cinch", &scanner)]);
+    let result = common::run_executable(&dir, "Main.cinch");
+    common::cleanup(&dir);
+    assert_eq!(result, Ok(0));
+}
+
 /// A synthetic source exercising every attribute form whose raw inner
 /// text the compiler's own `Attr` token reconstructs exactly.
 fn attrs_src() -> &'static str { common::cinch_corpus::source("bootstrap_lexer", "attrs") }
