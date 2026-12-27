@@ -845,6 +845,109 @@ LLVM IR for the frozen compiler bundle at four workers. With allocation
 and leak counters enabled, cumulative allocation fell from 26.80 GB to
 24.46 GB. Peak live memory remained 751 MB and both runs reported zero leaks.
 
+### Reference counting and serial work
+
+The release walk used to spread each pointer mask into two-bit scan codes
+and then search those codes. A shaped block always uses the same code for
+all counted fields. Fixed blocks with inline masks have at most one
+counted field. The runtime now stores one mask and its common code,
+covering up to 64 fields before using the wide path. This preserves the
+order of destruction, closure fill bounds, pointer tags and the atomic
+protocol for shared blocks. On Linux, workers now look up their heap
+directly through thread-local storage. The linker can turn that into a
+direct load. Other platforms retain the previous main-thread fast path.
+
+Before publishing jobs, the parser searches eight bytes at a time for
+CR or LF using a little-endian word. Only the earliest match matters.
+The scalar tail handles short reads. The first declaration window still
+targets 8 KiB. Subsequent windows target 16 KiB, down from 32 KiB.
+
+A 2 KiB first window cut through imports and exports on large compiler
+modules. That can invalidate speculative parses and force a retry. The
+following four runs on the same compiler input isolate the two settings.
+They measured cumulative parser allocations with counters enabled.
+
+| Initial window | Subsequent windows | Allocated |
+| ---: | ---: | ---: |
+| 2 KiB | 16 KiB | 2.680 GB |
+| 2 KiB | 32 KiB | 2.679 GB |
+| 8 KiB | 16 KiB | 1.732 GB |
+| 8 KiB | 32 KiB | 1.731 GB |
+
+#### Measuring parse time separately
+
+Run `python3 tooling/bench_compiler_parsing.py --phase-times --workers 1 2 4`.
+The two monotonic samples bracket `parse-program` with the input already
+loaded and the AST still live. The process wall and CPU columns include
+startup, input, reporting and teardown. CPU time sums across all threads.
+An older saved probe has no parse timestamp, so its parse column is blank.
+
+The baseline was `8b3092559`. Both versions used the same timed driver,
+the same baseline Stage 3 compiler and base object, and the respective
+release runtimes. The compiler source was a fixed 7,081,470-byte bundle.
+Tests alternated worker counts and probe order on a four-CPU quota. Cells
+report median seconds. Speedup divides the one-worker median by the
+four-worker median.
+
+| Parse only | Pairs | Old 1 | Old 2 | Old 4 | New 1 | New 2 | New 4 | 1→4 speedup, old → new |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12,000 functions in one module | 21 | 0.673 | 0.425 | 0.233 | 0.564 | 0.384 | 0.221 | 2.89× → 2.56× |
+| 128 modules of 120 functions | 11 | 0.646 | 0.411 | 0.242 | 0.665 | 0.420 | 0.232 | 2.67× → 2.87× |
+| Compiler, 87 modules | 7 | 3.715 | 2.392 | 1.341 | 3.234 | 2.116 | 1.230 | 2.77× → 2.63× |
+
+The four-worker median fell on every input. The one-worker improvement
+was larger on the compiler and the large module, reducing their scaling
+ratios. On the balanced modules, one worker took 2.9% longer in this run.
+A follow-up fixed both probes to the same CPU for each pair, with ten
+pairs on each of five available logical CPUs. The one-worker medians were
+0.729 seconds before and 0.716 after, with 25 wins each. The small
+one-worker difference on this input was inconclusive.
+
+#### Rebuilt toolchain
+
+Refreshing both bootstrap pins also rebuilds the base library. A second
+set of trials used each revision's own Stage 3 compiler, library and
+runtime. This measures the combined effect. Compare within each pair of
+columns because timing varied between runs.
+
+| Parse only | Pairs | Old 1 | Old 2 | Old 4 | New 1 | New 2 | New 4 | 1→4 speedup, old → new |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12,000 functions in one module | 11 | 0.610 | 0.406 | 0.253 | 0.560 | 0.396 | 0.219 | 2.41× → 2.56× |
+| 128 modules of 120 functions | 7 | 0.731 | 0.513 | 0.343 | 0.738 | 0.474 | 0.310 | 2.13× → 2.38× |
+| Compiler, 87 modules | 5 | 3.885 | 2.391 | 1.395 | 3.559 | 2.301 | 1.278 | 2.78× → 2.78× |
+
+The compiler bundle improved in all five pairs at four workers and
+only two of five at one. Treat the single-worker median cautiously.
+For the full process on that input, median wall time went from 4.266
+to 3.824 seconds with one worker and 1.674 to 1.581 with four.
+
+Both Stage 3 compilers emitted identical LLVM IR with the same frozen
+input, interfaces and object configuration. Both reported zero leaks,
+24.45 GB of cumulative allocations and 750 MB peak live memory. These
+are allocation counters across the compile, separate from the parser
+timings.
+
+#### What remains serial
+
+The large single module produced 53 declaration jobs, up from 27. In
+13 separate paired runs, a wrapper timed the declaration `parMap`
+inside the main call. At four workers the median time before it fell
+from 12.64 to 10.76 ms, time inside fell from 214.90 to 203.24 ms, and
+time after it fell from 35.56 to 32.41 ms. The latter includes assembly,
+reporting and tree release. Each interval has its own median.
+
+In the main timing runs, median CPU time divided by wall time at four
+workers rose from 2.97 to 3.18 on that input. Four workers still consumed
+0.812 CPU seconds versus 0.603 for one worker across the whole process.
+More workers staying busy does not guarantee proportional speedup.
+
+Across ten paired single-worker gperftools runs with frame pointers,
+`release_graph` appeared in 598 of 1,601 samples before (37.35%) and 497
+of 1,517 after (32.76%). This is an inclusive CPU share. It includes
+releases inside the worker, so it cannot be treated as a serial fraction.
+A separate experiment batching cross-thread frees provided no consistent
+benefit and was discarded.
+
 ## Remaining costs
 
 The native reference-count release walk still appears in 22.61% of CPU

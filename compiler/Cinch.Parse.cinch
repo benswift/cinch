@@ -48,6 +48,8 @@ module Cinch.Parse where
   import Data.Char
   import Data.List
   import Data.Nat
+  import Data.Machine (bit-and-u64, bit-or-u64, bit-not-u64, bit-xor-u64, wrapping-sub-u64,
+                       eq-u64, trailing-zeros-u64, u32-to-nat)
   import Data.Option (Option, None, Some)
   import Data.String
   import Text.Show (nat-to-string, char-string)
@@ -780,10 +782,24 @@ module Cinch.Parse where
     part :: Section
     cuts :: List (Nat, Nat)
 
+  -- A zero byte sets its high bit after subtracting one and masking
+  -- out bytes that already had that bit set. Borrow can flag a later
+  -- byte as well, so only use the first match in little-endian order.
+  zero-byte-mask :: U64 -> U64
+  zero-byte-mask x =
+    bit-and-u64 (wrapping-sub-u64 x 0x0101010101010101) (bit-and-u64 (bit-not-u64 x) 0x8080808080808080)
+
   line-end :: Bytes -> Nat -> Nat
-  line-end b i = if i < bytes-len b then
-    let c = bytes-get b i in
-    if c == 10 || c == 13 then i else line-end b (i + 1)
+  line-end b i = if i + 8 <= bytes-len b then
+    let word = bytes-load-le64 b i in
+    let lf = zero-byte-mask (bit-xor-u64 word 0x0a0a0a0a0a0a0a0a) in
+    let cr = zero-byte-mask (bit-xor-u64 word 0x0d0d0d0d0d0d0d0d) in
+    let hits = bit-or-u64 lf cr in
+    if eq-u64 hits 0 then line-end b (i + 8)
+    else i + nat-div (u32-to-nat (trailing-zeros-u64 hits)) 8
+    else if i < bytes-len b then
+      let c = bytes-get b i in
+      if c == 10 || c == 13 then i else line-end b (i + 1)
     else i
 
   decl-line :: Bytes -> Nat -> Bool
@@ -792,6 +808,9 @@ module Cinch.Parse where
       && bytes-get b (i + 2) >= 97 && bytes-get b (i + 2) <= 122
     else False
 
+  -- Leave 8 KiB for the initial scope. Splitting inside the imports
+  -- forces every declaration worker to finish before a module retry.
+  -- Subsequent 16 KiB groups give idle workers more ranges to steal.
   scan-sections :: Bytes -> Nat -> Nat -> Nat -> Nat -> Bool -> Nat -> List (Nat, Nat) -> List SectionPlan -> List SectionPlan
   scan-sections b from line start first seen limit cuts acc =
     let i = line-end b from in
@@ -809,7 +828,7 @@ module Cinch.Parse where
               None -> [])
           else scan-sections b pos next start first True limit cuts acc)
        else if i >= limit && decl-line b pos then
-         scan-sections b pos next start first seen (pos + 32768) ((saturating-sub pos start, next) : cuts) acc
+         scan-sections b pos next start first seen (pos + 16384) ((saturating-sub pos start, next) : cuts) acc
        else scan-sections b pos next start first seen limit cuts acc)
     else case acc of
       [] | i <= 65536 -> []

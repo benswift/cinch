@@ -589,6 +589,18 @@ fn parallel_parse_preserves_source_order_spans_and_recovery() {
         assert_eq!(got, expected, "windowed and whole-source parsing differ");
         got
     };
+    // Put the first CR of a CRLF at every byte in the eight-byte
+    // search word, including a pair straddling two words. Exercise
+    // the short final read with no newline after the last declaration.
+    for extra in 0..8 {
+        let prefix = format!("module Lane where\n  a = 1\n  -- {}", "x".repeat(4096 + extra));
+        let input = format!("{prefix}\r\nmodule End where\n  b = 2");
+        assert_eq!(
+            compare_whole(&input, 0),
+            format!("Lane 0 {} 1\na[]=1\nEnd {} {} 4\nb[]=2\n", prefix.len() + 2, prefix.len() + 2, input.len())
+        );
+    }
+
     // These cuts close nested case blocks. The last job has to use the
     // right-associative operator imported in the first window.
     let grouped = format!(
