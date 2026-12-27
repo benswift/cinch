@@ -1,4 +1,5 @@
 -- expect: run 42
+import data/wide (eq-i128)
 type family Large = I128
 
 type family Payload a {
@@ -19,4 +20,4 @@ fallback: Wrapped Bool -> Wrapped Bool
 fallback x = x
 
 main: Int
-main = if fallback True && preserve 18446744073709551616 == (18446744073709551616: I128) then 42 else 1
+main = if fallback True && eq-i128 (preserve 18446744073709551616) 18446744073709551616 then 42 else 1
