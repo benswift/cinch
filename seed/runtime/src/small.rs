@@ -63,8 +63,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, UnsafeCell};
 use std::ptr::null_mut;
+#[cfg(not(target_os = "linux"))]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicUsize,
+    AtomicPtr, AtomicU8, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
@@ -99,6 +101,8 @@ const RESERVATIONS: [usize; 3] = [64 << 30, 16 << 30, 4 << 30];
 const RESERVATIONS: [usize; 3] = [256 << 20, 64 << 20, 16 << 20];
 /// Empty pages a heap keeps for itself before pooling the rest.
 const CACHED_PAGES: usize = 8;
+/// Maximum number of fresh pages claimed per visit to the shared pool.
+const FRESH_PAGES: usize = 4;
 
 const PROT_READ: i32 = 1;
 const PROT_WRITE: i32 = 2;
@@ -179,6 +183,31 @@ fn page_of(p: *const u8) -> *mut Page {
 #[repr(align(128))]
 struct Remote(AtomicPtr<Free>);
 
+/// A private [next, end) range of accessible pages. Keep the reservation
+/// within the current commit so a refill never faults on protected memory.
+#[derive(Default)]
+struct FreshPages(Cell<(usize, usize)>);
+
+impl FreshPages {
+    fn claim(&self, next: &mut usize, committed: usize) -> *mut Page {
+        let start = *next;
+        *next += (committed - start).min(FRESH_PAGES * PAGE);
+        self.0.set((start + PAGE, *next));
+        start as *mut Page
+    }
+
+    /// Only the heap owner advances this range. Its zero initialization
+    /// represents an empty batch and no page header is touched in advance.
+    fn take(&self) -> *mut Page {
+        let (next, end) = self.0.get();
+        if next == end {
+            return null_mut();
+        }
+        self.0.set((next + PAGE, end));
+        next as *mut Page
+    }
+}
+
 /// One thread's allocator state ([module docs](self)). The `Cell` fields
 /// belong to the thread that owns the heap: its current thread, or the
 /// thread collecting it while it is parked. `remote` and `tally` are the
@@ -201,6 +230,8 @@ pub(crate) struct Heap {
     remote: Remote,
     /// Owned like pages. Zero initializes an unused allocation sampler.
     pub(crate) profile: Cell<crate::otel::Cursor>,
+    /// After all fields addressed directly by generated code.
+    unused: FreshPages,
 }
 
 // SAFETY: the `Cell` fields are only touched by the heap's one owner at a
@@ -450,7 +481,7 @@ impl Heap {
         }
     }
 
-    /// An empty page: from this heap's cache, the shared pool, a parked
+    /// An empty page: from this heap's cache or batch, the shared pool, a parked
     /// heap's remote frees, or the fresh range, in that order. Null when
     /// none is left.
     #[cold]
@@ -461,6 +492,10 @@ impl Heap {
             self.cache.set(unsafe { (*page).next });
             self.cached.set(self.cached.get() - 1);
             return page;
+        }
+        let unused = self.unused.take();
+        if !unused.is_null() {
+            return unused;
         }
         // Before growing the range, recycle what other threads freed into
         // parked heaps. A few collections at most: a heap whose frees
@@ -475,7 +510,7 @@ impl Heap {
                 }
                 match collect.then(|| unsafe { s.unpark_pending() }).flatten() {
                     Some(h) => (null_mut(), Some(h)),
-                    None => (unsafe { s.fresh() }, None),
+                    None => (s.fresh(&self.unused), None),
                 }
             });
             let Some(parked) = parked else {
@@ -542,6 +577,15 @@ impl Heap {
                 pooled = page;
                 page = next;
             }
+        }
+        // A short-lived worker must not strand the rest of its batch.
+        loop {
+            let page = self.unused.take();
+            if page.is_null() {
+                break;
+            }
+            unsafe { (*page).next = pooled };
+            pooled = page;
         }
         if !pooled.is_null() {
             SHARED.with(|s| {
@@ -874,7 +918,7 @@ impl Shared {
     /// A page from the unused part of the range, reserving the range on
     /// first use and committing it a chunk at a time. Null when the range
     /// is used up or cannot be had.
-    unsafe fn fresh(&mut self) -> *mut Page {
+    fn fresh(&mut self, unused: &FreshPages) -> *mut Page {
         if !self.reserved {
             self.reserved = true;
             self.reserve();
@@ -889,9 +933,7 @@ impl Shared {
             }
             self.committed += chunk;
         }
-        let page = self.next as *mut Page;
-        self.next += PAGE;
-        page
+        unused.claim(&mut self.next, self.committed)
     }
 
     fn reserve(&mut self) {
@@ -912,17 +954,39 @@ impl Shared {
     }
 }
 
+/// Only the shared page pool needs this lock. The Linux standard library
+/// uses an inline futex mutex, so a waiter can park without allocating or
+/// repeatedly yielding when a page commit stalls. Other targets can use
+/// allocating mutex implementations and must keep the spin lock below.
+#[cfg(target_os = "linux")]
+struct Locked<T>(std::sync::Mutex<T>);
+
+#[cfg(target_os = "linux")]
+impl<T> Locked<T> {
+    const fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut *guard)
+    }
+}
+
 /// A spin lock: the allocator cannot use a lock that might allocate, and
 /// every critical section here is a few pointer moves (or, rarely, one
 /// `mmap`/`mprotect`).
+#[cfg(not(target_os = "linux"))]
 struct Locked<T> {
     held: AtomicBool,
     value: UnsafeCell<T>,
 }
 
 // SAFETY: the value is only reached through `with`, under the lock.
+#[cfg(not(target_os = "linux"))]
 unsafe impl<T: Send> Sync for Locked<T> {}
 
+#[cfg(not(target_os = "linux"))]
 impl<T> Locked<T> {
     const fn new(value: T) -> Self {
         Locked { held: AtomicBool::new(false), value: UnsafeCell::new(value) }
@@ -961,6 +1025,26 @@ mod tests {
 
     fn give(p: *mut u8) {
         unsafe { free(p, local()) }
+    }
+
+    #[test]
+    fn fresh_page_batches_are_disjoint_and_stop_at_the_commit_boundary() {
+        // Model the last full batch and one short batch with page offsets.
+        // No memory at these addresses is read or written.
+        let a = FreshPages::default();
+        let b = FreshPages::default();
+        let mut next = PAGE;
+        let committed = (1 + FRESH_PAGES + 2) * PAGE;
+        assert!(a.take().is_null());
+        assert_eq!(a.claim(&mut next, committed) as usize, PAGE);
+        assert_eq!(b.claim(&mut next, committed) as usize, (1 + FRESH_PAGES) * PAGE);
+        assert_eq!(next, committed);
+        assert_eq!(b.take() as usize, committed - PAGE);
+        assert!(b.take().is_null());
+        for i in 2..=FRESH_PAGES {
+            assert_eq!(a.take() as usize, i * PAGE);
+        }
+        assert!(a.take().is_null());
     }
 
     #[test]
