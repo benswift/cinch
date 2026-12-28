@@ -235,3 +235,38 @@ fn self_hosted_phase4_anf_opt_cqc3_and_cpk_writer_zero_leaks() {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out.status.code(), Some(0), "phase4_soa_app must exit 0");
 }
+
+#[test]
+fn column_builder_is_consumed_by_freeze() {
+    let source = common::cinch_corpus::source("stage4_soa", "reuse_after_freeze");
+    let dir = common::project("column_reuse", &[("Main.cinch", source)]);
+    let error = common::check(&dir, "Main.cinch").expect_err("reused a frozen builder");
+    assert!(error.contains("exactly once") || error.contains("multiplicity %1"), "{error}");
+    common::cleanup(&dir);
+}
+
+#[test]
+fn column_growth_preserves_rows_and_persistent_snapshots() {
+    let source = common::cinch_corpus::source("stage4_soa", "column_growth");
+    let dir = common::project("column_growth", &[("Main.cinch", source)]);
+    let exe = common::build_executable(&dir, "Main.cinch", "column_growth").unwrap();
+    let out = Command::new(exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_ALLOC_STATS", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(42), "{stderr}");
+    assert!(stderr.contains("leaked=0"), "{stderr}");
+    if common::external_frontend::configured().unwrap().is_some() {
+        // Copying even just the live prefix on 4096 U64 pushes costs 64 MiB.
+        // Leave room for compiler-generated boxes and dictionary dispatch.
+        let bytes = stderr.lines()
+            .find(|line| line.starts_with("cinch-alloc:"))
+            .and_then(|line| line.split_whitespace().find_map(|s| s.strip_prefix("bytes=")))
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("missing allocation count");
+        assert!(bytes < 16 * 1024 * 1024, "column copied on append: {stderr}");
+    }
+    common::cleanup(&dir);
+}

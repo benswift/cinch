@@ -460,10 +460,12 @@ pcol-raw-bytes col = case col of
 -- ColBuilder idx a (%1 linear) -> freeze-col -> FrozenCol idx a (Share)
 -- ------------------------------------------------------------------
 
--- | Uniquely-owned (`%1`) builder for a contiguous flat byte column.
--- Because every mutation consumes `ColBuilder` linearly, `rc == 1` holds by
--- construction and `bytes-ensure-unique` never clones the backing buffer.
-data ColBuilder idx a
+-- Only fresh storage enters a builder. Give the type itself linear
+-- multiplicity so a caller cannot fork the write cursor or keep it
+-- after freezing. Temporary RC references from lowering can outlive
+-- a move, so an RC test here would copy whole columns on every push.
+-- PackedCol remains persistent and still needs copy-on-write.
+data %1 ColBuilder idx a
   | MkColBuilder: Bytes -> U64 -> U64 -> ColBuilder idx a
 
 -- | Immutable `Share`-safe zero-copy flat byte column view (`cap == 0`).
@@ -482,13 +484,13 @@ cbuild-with-capacity cap =
     buf = alloc-bytes-u64 (wrapping-mul-u64 cap stride)
   in MkColBuilder buf 0 cap
 
-cbuild-length: forall idx a. ColBuilder idx a -> U64
+cbuild-length: forall idx a. (ColBuilder idx a) %1 -> U64
 cbuild-length b = case b of MkColBuilder _ len _ -> len
 
 cbuild-length-keep: forall idx a. (ColBuilder idx a) %1 -> (ColBuilder idx a, U64)
 cbuild-length-keep b = case b of MkColBuilder buf len cap -> (MkColBuilder buf len cap, len)
 
-cbuild-is-empty: forall idx a. ColBuilder idx a -> Bool
+cbuild-is-empty: forall idx a. (ColBuilder idx a) %1 -> Bool
 cbuild-is-empty b = eq-u64 (cbuild-length b) 0
 
 cbuild-ensure-cap: forall idx a. Storable a => (ColBuilder idx a) %1 -> ColBuilder idx a
@@ -510,10 +512,9 @@ cbuild-push-fast builder val = case builder of
   MkColBuilder buf len cap ->
     let
       stride = storable-size (Proxy: Proxy a)
-      u = bytes-ensure-unique buf
       byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 len stride)
-      done = storable-poke u byte-off val
-    in MkColBuilder u (wrapping-add-u64 len 1) cap
+      done = storable-poke buf byte-off val
+    in MkColBuilder buf (wrapping-add-u64 len 1) cap
 
 cbuild-push-only: forall idx a. Storable a => (ColBuilder idx a) %1 -> a -> ColBuilder idx a
 cbuild-push-only builder val =
@@ -533,12 +534,11 @@ cbuild-set builder k val = case builder of
     let
       i = idx-to-u64 k
       stride = storable-size (Proxy: Proxy a)
-      u = bytes-ensure-unique buf
       done =
         if lt-u64 i len && ne-u64 cap 0 then
-          storable-poke u (wrapping-u64-to-i64 (wrapping-mul-u64 i stride)) val
+          storable-poke buf (wrapping-u64-to-i64 (wrapping-mul-u64 i stride)) val
         else ()
-    in MkColBuilder u len cap
+    in MkColBuilder buf len cap
 
 -- | Consume a linear `ColBuilder` in O(1) (zero copy) into an immutable
 -- `Share`-safe `FrozenCol`.
