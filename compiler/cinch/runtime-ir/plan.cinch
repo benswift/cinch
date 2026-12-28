@@ -57,7 +57,6 @@ import cinch/borrow (any-borrowed)
 import cinch/document
 import cinch/target (TargetProfile, host-profile, selection-arch)
 import data/array as array
-import data/array-list (ArrayList, arraylist-empty)
 import data/bytes (get)
 import data/hash-map (HashMap)
 import data/list (all, any, drop, elem, filter, find, foldl, lookup, map, reverse, take)
@@ -240,13 +239,15 @@ data UnfoldShape = {
   field0: Bool,
   field1: Nat,
 }
--- Keep emission order in the work list. The index covers both pending
+-- Push demands newest-first. Serial emission pops the head. Wave
+-- emission reverses once to recover discovery order at publication.
+-- The index covers both pending
 -- and emitted workers, so finishing a closure releases its Core body.
 -- The last two fields name things. `scope` is the unit being emitted,
 -- spelled so it can sit inside a quoted LLVM name, and empty between
 -- units; `serial` numbers what belongs to the module and to no unit.
 data WorkerQueue = {
-  field0: ArrayList Demand,
+  field0: list/List Demand,
   field1: HashMap String Unit,
   field2: Bool,
   field3: String,
@@ -255,7 +256,7 @@ data WorkerQueue = {
   call-sites: (Nat, String, list/List String),
 }
 empty-queue: WorkerQueue
-empty-queue = WorkerQueue arraylist-empty hash-map/empty False "" 13 False (0, "", [])
+empty-queue = WorkerQueue [] hash-map/empty False "" 13 False (0, "", [])
 
 data RuntimeContext = {
   info: ProgramInfo,

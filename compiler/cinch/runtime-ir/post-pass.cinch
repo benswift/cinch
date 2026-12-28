@@ -33,7 +33,6 @@ import text/lex/token (Span)
 import text/lex (span-line as span-line)
 import cinch/ast (DSource)
 import data/array as data-array
-import data/array-list (arraylist-empty, arraylist-to-list)
 import cinch/lowering-scope (lowering-scope-allows-cross-def, lowering-scope-allows-cross-module)
 import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size, tuning-lowering-scope, chunk-list, flatten-lists)
 import cinch/anf/ownership (anf-compute-all-ownership)
@@ -871,12 +870,12 @@ emit-one-demand definitions info plan demand =
   let base-version-count = length-nat (info.versions) in
   let emitted-dict = case plain-demand demand of DictionaryDemand name classes -> is-source-dict-name name && bool/not (is-published-monomorphic-dict info name classes); other -> False in
   let unit-writer = Writer 0 (GlobalOutput (sb-with-capacity 256) hash-map/empty [] (runtime-source-trace info)) (sb-with-capacity 512) [] (LayoutPlan [])
-        (RuntimeContext info [] [] (WorkerQueue arraylist-empty hash-map/empty emitted-dict (llvm-data-bytes key) 0 True (0, "", [])) plan) "entry" [] hash-map/empty in
+        (RuntimeContext info [] [] (WorkerQueue [] hash-map/empty emitted-dict (llvm-data-bytes key) 0 True (0, "", [])) plan) "entry" [] hash-map/empty in
   case dispatch-demand definitions demand unit-writer of
     Writer next (GlobalOutput own-globals defined shared source-trace) code errors (LayoutPlan layouts) (RuntimeContext after-info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) after-plan) blk ptrs ibounds ->
       let new-versions = drop-prefix-versions base-version-count (after-info.versions)
           allow-coalesce = case source-trace of None -> True; Some _ -> False
-      in EmittedUnit key (sb-finish own-globals) (reverse shared) (finalize-unit-ir allow-coalesce (sb-finish code)) serial (reverse errors) (reverse layouts) (arraylist-to-list pending) new-versions dict source-trace
+      in EmittedUnit key (sb-finish own-globals) (reverse shared) (finalize-unit-ir allow-coalesce (sb-finish code)) serial (reverse errors) (reverse layouts) (reverse pending) new-versions dict source-trace
 
 join-replaced-sb: String -> list/List String -> Builder %1 -> Builder
 join-replaced-sb replacement parts sb = case parts of
@@ -1075,11 +1074,11 @@ workers-frontier-loop tuning definitions plan cache dirty-names frontier state =
 workers-frontier-tuned: Bool -> CompileTuning -> list/List CoreDefinition -> HashMap String EmittedUnit -> HashMap String Nat -> Writer -> (Writer, Option (HashMap String EmittedUnit), Nat, Nat)
 workers-frontier-tuned retain tuning definitions cache dirty-names w = case w of
   Writer next globals code errors (LayoutPlan layouts) (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) plan) blk ptrs ibounds ->
-    let initial-frontier = arraylist-to-list pending
+    let initial-frontier = reverse pending
         start = FrontierState globals code errors layouts keys dict serial info (if retain then Some hash-map/empty else None) hash-map/empty 0 0
     in case workers-frontier-loop tuning definitions plan cache dirty-names initial-frontier start of
       FrontierState fg fc fe fl fs fd fserial finfo collected fdirty emitted-n reused-n ->
-        (Writer 0 fg fc fe (LayoutPlan fl) (RuntimeContext finfo [] [] (WorkerQueue arraylist-empty fs fd "" fserial False (0, "", [])) plan) "entry" [] hash-map/empty, collected, emitted-n, reused-n)
+        (Writer 0 fg fc fe (LayoutPlan fl) (RuntimeContext finfo [] [] (WorkerQueue [] fs fd "" fserial False (0, "", [])) plan) "entry" [] hash-map/empty, collected, emitted-n, reused-n)
 -- The four pooled parallel entries (runtime ABI 8). They are declared
 -- only when the program contains a parallel primitive, so a program that
 -- uses none emits the same IR bytes as before the builtins existed

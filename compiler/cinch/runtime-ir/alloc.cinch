@@ -79,7 +79,6 @@ import cinch/type/syntax (
   KType, Quant, UBound, UCon, UEnd, UForall, URigid, URow, UType, cell, quant-id-list, quants-of
 )
 import data/array as data-array
-import data/array-list (arraylist-push)
 import data/bytes (get, len)
 import data/bytes as bytes
 import data/hash-map as hash-map
@@ -129,7 +128,7 @@ request-demand demand w = case w of
   Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk ptrs ibounds ->
     let key = demand-key demand in case hash-map/lookup key keys of
       Some found -> w
-      None -> let queue = WorkerQueue (arraylist-push pending (runtime-source-demand demand w)) (hash-map/insert key () keys) dictionaries scope serial unit-mode sites in
+      None -> let queue = WorkerQueue (runtime-source-demand demand w : pending) (hash-map/insert key () keys) dictionaries scope serial unit-mode sites in
         Writer next globals code errors layouts (RuntimeContext datas bounds rigids queue inlining) blk ptrs ibounds
 demand-worker: String -> list/List Nat -> Writer -> Writer
 demand-worker name classes w = request-demand (Demand name classes) w

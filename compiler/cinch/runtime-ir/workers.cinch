@@ -62,7 +62,6 @@ import cinch/source-emission
 import cinch/type (scheme-body, scheme-params)
 import cinch/type/syntax (UType)
 import data/array as data-array
-import data/array-list (arraylist-empty, arraylist-pop)
 import data/hash-map as hash-map
 import text/lex/token (Span)
 import text/show (nat-to-string)
@@ -367,10 +366,10 @@ dispatch-demand-with-source definitions demand claimed = case demand of
 #[diverges]
 workers: list/List CoreDefinition -> Writer -> Writer
 workers definitions w = case w of
-  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode _) inlining) blk ptrs ibounds -> case arraylist-pop pending of
+  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode _) inlining) blk ptrs ibounds -> case pending of
     -- Between units nothing is in scope, so a later name is the module's.
-    None -> Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue arraylist-empty keys dictionaries "" serial unit-mode (0, "", [])) inlining) blk ptrs ibounds
-    Some (rest, demand) ->
+    [] -> Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue [] keys dictionaries "" serial unit-mode (0, "", [])) inlining) blk ptrs ibounds
+    demand : rest ->
       let emitted-dictionary = dictionaries || (case plain-demand demand of DictionaryDemand name classes -> is-source-dict-name name && bool/not (is-published-monomorphic-dict datas name classes); other -> False) in
       -- A unit starts its own numbering and names what it lifts by its
       -- demand key, which is what makes the unit unique in the queue.
