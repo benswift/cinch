@@ -30,7 +30,7 @@ import cinch/type (types-apart)
 import cinch/type/pretty (enter-level, restore-level, store-active-reprs)
 import cinch/type/subst (
   free-metas, kind-equal, normalize, normalized-free-metas, same-shape, transform-type, type-kind,
-  unify, unify-kind, valid-app-arg-kind, valid-type
+  try-unify, unify, unify-kind, valid-app-arg-kind, valid-type
 )
 import cinch/type/syntax (
   BufferLength, UCompare, UIndexMeasure, KEffect, KFun, KRegion, KRow, KType, Kind, Quant, ReplaceMeta, Store, UApp, UArg, UBound, UCon,
@@ -1044,11 +1044,15 @@ matching-heads context allowed sp wanted instances st = case instances of
   [] -> []
   (name, sc) : rest -> let more = matching-heads context allowed sp wanted rest st in
     case open-qualified False sc st of
-      (head, requirements, pairs, opened) -> let trial = unify sp wanted head opened in
-        if clean trial && valid-goal (context.classes) (normalize trial head)
-          && instance-parameters-scoped (instance-types pairs trial) wanted trial
-          && (if resolve-name-p name then ladder-enabled allowed sp trial name sc && resolve-requirements-ok context allowed sp requirements trial else valid-instance-context (context.classes) requirements trial)
-        then (name, sc) : more else more
+      (head, requirements, pairs, opened) -> case try-unify sp wanted head opened of
+        None -> more
+        Some trial ->
+          if valid-goal (context.classes) (normalize trial head)
+            && instance-parameters-scoped (instance-types pairs trial) wanted trial
+            && (if resolve-name-p name then
+                  ladder-enabled allowed sp trial name sc && resolve-requirements-ok context allowed sp requirements trial
+                else valid-instance-context (context.classes) requirements trial)
+          then (name, sc) : more else more
 valid-instance-context: list/List (String, Kind) -> list/List Requirement -> Store -> Bool
 valid-instance-context classes requirements st = case requirements of
   [] -> True

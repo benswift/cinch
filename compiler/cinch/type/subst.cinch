@@ -58,7 +58,7 @@ export ascii-carrier, borrow-type-parts, carrier-equal, core-list-element, core-
   structural-call-result, structural-call-valid, structural-function-equal,
   structural-function-valid, structural-specialize, substitute, substitute-rigid-types,
   transform-kind, transform-type, transform-type-nonempty, try-family-rules, type-kind,
-  typed-index-admissible, typed-index-carrier, unify, unify-kind, union-effects, valid-app-arg-kind,
+  typed-index-admissible, typed-index-carrier, try-unify, unify, unify-kind, union-effects, valid-app-arg-kind,
   valid-kind, valid-type, validate-type-indices
 is-later: UType -> Bool
 is-later ty = case ty of
@@ -986,6 +986,15 @@ unify-inner sp first second st =
   if store-error-count checked > store-error-count st then checked
   else if same-shape first second then checked
   else unify-normalized sp (normalize checked first) (normalize checked second) checked
+
+-- Candidate search discards mismatches. Run the same validation and
+-- substitution as unify, but only expose a clean store. In particular,
+-- an incoming error still prevents a candidate from succeeding.
+try-unify: Span -> UType -> UType -> Store -> Option Store
+try-unify sp first second st =
+  let after = unify-inner sp first second st
+  in if store-error-count after == 0 then Some after else None
+
 unify: Span -> UType -> UType -> Store -> Store
 unify sp first second st = let after = unify-inner sp first second st in
   if store-error-count after <= store-error-count st then after else enrich-type-mismatch mismatch-message same-shape substitute (normalize after first) (normalize after second) st after
