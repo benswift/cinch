@@ -82,7 +82,7 @@ import cinch/usage (
 )
 import data/array as array
 import data/array-list (
-  ArrayList, arraylist-empty, arraylist-foldl, arraylist-length, arraylist-push, arraylist-set
+  ArrayList, arraylist-empty, arraylist-foldl, arraylist-get, arraylist-length, arraylist-push, arraylist-set
 )
 import data/bool as bool
 import data/hash-map (HashMap)
@@ -869,7 +869,7 @@ complete-tables classes kinds before (CarrierPass more pending checked) =
   let count = carrier-count more in
   if count == before || arraylist-length pending == 0 then (more, checked)
   else complete-tables classes kinds count (arraylist-foldl (complete-table classes kinds) (CarrierPass more arraylist-empty checked) pending)
-complete-runtime-data: NominalIndex -> list/List Decl -> list/List (String, Kind) -> TypeContext -> list/List CoreData -> Store -> (list/List CoreData, Store)
+complete-runtime-data: NominalIndex -> list/List Decl -> list/List (String, Kind) -> TypeContext -> list/List CoreData -> Store -> (list/List CoreData, String -> Option CoreData, Store)
 complete-runtime-data index ds classes kinds datas st =
   let initial = foldl register-carrier (RuntimeCarriers hash-map/empty arraylist-empty) (reverse datas) in
   let (seeded, checked) = checked-nominal-data ds kinds initial st in
@@ -878,7 +878,13 @@ complete-runtime-data index ds classes kinds datas st =
           (foldl (complete-interface index classes kinds) (CarrierPass seeded arraylist-empty checked) ds)
         other -> (seeded, checked) in
   case completed of
-    RuntimeCarriers slots entries -> (arraylist-foldl (\acc entry -> entry : acc) [] entries, final)
+    RuntimeCarriers slots entries ->
+      -- Registration visits the input in reverse. The last slot for a name
+      -- is the first matching row after the fold, including any table update.
+      let by-name = \name -> case hash-map/lookup name slots of
+            Some slot -> arraylist-get entries slot
+            None -> None
+      in (arraylist-foldl (\acc entry -> entry : acc) [] entries, by-name, final)
 conditional-declarations: list/List Decl -> list/List Decl
 conditional-declarations ds = case ds of
   [] -> []

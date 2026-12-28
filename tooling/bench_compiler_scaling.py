@@ -6,6 +6,7 @@ To measure scaling through IR emission, run
 python3 tooling/bench_compiler_scaling.py build/bootstrap/stage3/cinch --workers 1 2 4 --case ir
 Use --case fanout --types 640 to make the typed functions independent
 and call all of them directly from main.
+Use --case layout --types 160 to vary the number of records passed by value.
 The timed samples alternate configuration order. A separate instrumented run
 counts allocations, checks for leaks and compares packed interfaces and IR.
 
@@ -307,8 +308,8 @@ def main():
                         help="time a relinked Linux stage inside and outside outer parMap calls")
     parser.add_argument("--workers", nargs="+", type=positive,
                         help="set both --jobs and CINCH_THREADS for each worker count")
-    parser.add_argument("--case", choices=["all", "ir", "fanout", "nested"], default="all",
-                        help="select the full suite, wide and typed IR, independent calls, or nested Boxed chains")
+    parser.add_argument("--case", choices=["all", "ir", "fanout", "layout", "nested"], default="all",
+                        help="select the full suite, wide and typed IR, independent calls, record layouts, or nested Boxed chains")
     parser.add_argument("--samples", type=positive, default=5)
     parser.add_argument("--widths", nargs="+", type=positive, default=[256, 512, 1024])
     parser.add_argument("--array-size", type=positive, default=67108865)
@@ -336,12 +337,21 @@ def main():
             for i, compiler in enumerate(compilers):
                 probes[compiler] = build_map_probe(compiler, directory / f"probe-{i}")
 
+        def layouts():
+            for values in sorted({0, 1, args.types // 2, args.types}):
+                source.write_text(layout_module(args.types, values))
+                print(f"{values} of {args.types} records by value --emit-ir-only", flush=True)
+                compare(configs, directory, "--emit-ir-only", args.samples, probes)
+
         def nested():
             for families in (0, args.families):
                 source.write_text(representation_module(families))
                 print(f"{families} type families, 64 functions --emit-ir-only", flush=True)
                 compare(configs, directory, "--emit-ir-only", args.samples, probes)
 
+        if args.case == "layout":
+            layouts()
+            return
         if args.case == "nested":
             nested()
             return
@@ -365,10 +375,7 @@ def main():
         compare(configs, directory, "--emit-ir-only", args.samples, probes)
         if args.case == "ir":
             return
-        for values in sorted({0, 1, args.types // 2, args.types}):
-            source.write_text(layout_module(args.types, values))
-            print(f"{values} of {args.types} records by value --emit-ir-only", flush=True)
-            compare(configs, directory, "--emit-ir-only", args.samples, probes)
+        layouts()
         nested()
         for eligible in (True, False):
             source.write_text(forwarding_module(args.branches, eligible))

@@ -737,3 +737,9 @@ fn unpack_rejects_sum_and_recursive_layouts() {
     expect_err("sum field", common::cinch_corpus::source("attributes", "unpack_rejects_sum_and_recursive_layouts_2"), "single-constructor native product");
     expect_err("recursive field", common::cinch_corpus::source("attributes", "unpack_rejects_sum_and_recursive_layouts_3"), "single-constructor native product");
 }
+
+#[test]
+fn unpack_mixed_record_labels() {
+    let src = common::cinch_corpus::source("attributes", "unpack_mixed_record_labels");
+    expect_ok("mixed automatic and explicit record layouts", src, 42);
+}

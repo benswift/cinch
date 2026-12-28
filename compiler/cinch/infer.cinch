@@ -89,7 +89,7 @@ import cinch/infer/termination (
 import cinch/infer/termination/inhabited (check-inhabited)
 import cinch/infer/type-conv (builtins, prelim-mod-nat, primitive-kinds)
 import cinch/instance
-import cinch/layout (check-layouts-for, fixed-array-parts, pod-type-layout, value-layout-of)
+import cinch/layout (check-layouts-with-lookup, fixed-array-parts, pod-type-layout, value-layout-of)
 import cinch/load (
   InterfaceSet, LoadedInterface, ValidatedInterfaces, load-body-interfaces-with-admission,
   load-body-interfaces-with-known, prepare-body-interface-load
@@ -628,9 +628,13 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
   let admitted = case store-errors (run.run-store) of [] -> check-source-laws classes kinds families env ds (run.run-store); other -> run.run-store in
   let initialized = case store-errors admitted of [] -> check-eager-values ordinary-core admitted; other -> admitted in
   let (declared-data, declared-store) = (run.run-data, initialized) in
-  let (runtime-data, sd) = case store-errors declared-store of [] -> complete-runtime-data nominals ds classes linked-kinds declared-data declared-store; other -> (declared-data, declared-store) in
+  let (runtime-data, by-name, sd) = case store-errors declared-store of
+        [] -> complete-runtime-data nominals ds classes linked-kinds declared-data declared-store
+        other -> (declared-data, (\_ -> None), declared-store) in
   let (usage, usage-store) = case store-errors sd of [] -> collect-usage (projected-usage nominals) distinct read-usage ds (\name -> context-kind name linked-kinds) sd; other -> ([], sd) in
-  let (datas, raw-layout-store) = case store-errors usage-store of [] -> check-unpacked-records ds (check-layouts-for word-bits ds runtime-data usage usage-store); other -> (runtime-data, usage-store) in
+  let (datas, raw-layout-store) = case store-errors usage-store of
+        [] -> check-unpacked-records ds (check-layouts-with-lookup word-bits ds runtime-data by-name usage usage-store)
+        other -> (runtime-data, usage-store) in
   let layout-store = case store-errors raw-layout-store of [] -> check-value-rules word-bits ds datas core raw-layout-store; other -> raw-layout-store in
   let sampler = LawSampling (LawEnvironment instances (env-body-context env) (core <> native-primitive-definitions env)) datas in
   let (source-laws, source-sampled) = case store-errors layout-store of
