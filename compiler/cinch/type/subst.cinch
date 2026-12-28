@@ -1028,6 +1028,15 @@ unify-after: Span -> Nat -> UType -> UType -> Store -> Store
 unify-after sp epoch first second st =
   if st.solve-epoch == epoch then unify-normalized sp first second st
   else unify-normalized sp (normalize st first) (normalize st second) st
+-- A failed domain must not solve effect arguments, nor a failed row solve
+-- the result. Compare with the incoming count so earlier errors are harmless.
+unify-effect-arrow: Span -> UType -> UType -> UType -> UType -> UType -> UType -> Store -> Store
+unify-effect-arrow sp x row y u effects v st =
+  let before = store-error-count st
+      domain = unify-normalized sp x u st
+  in if store-error-count domain > before then domain
+  else let rows = unify-after sp st.solve-epoch row effects domain
+       in if store-error-count rows > before then rows else unify-after sp st.solve-epoch y v rows
 foreign-pointer: UType -> Bool
 foreign-pointer ty = case ty of
   UApp (UCon name kind) pointee -> (same-tag name "RawPtr" || same-tag name "Borrowed" || same-tag name "MaybeNull") && kind-equal kind (KFun KType KType) && valid-type pointee && kind-equal (type-kind pointee) KType
@@ -1142,24 +1151,20 @@ unify-structure sp a b st = case a of
   UFun x y -> case b of
     UPi id name domain row result -> unify-pi sp (function-pi a) b st
     UFun u v -> let epoch = st.solve-epoch in unify-after sp epoch y v (unify-normalized sp x u st)
-    -- A mismatched domain decides this constraint before row matching can
-    -- commit label-argument metas. Keep seed and Stage 3 in the same order;
-    -- see Kovacs, "Efficient Evaluation with Controlled Definition
-    -- Unfolding" (WITS 2024).
-    UFunEff u row v -> let epoch = st.solve-epoch in unify-after sp epoch y v (unify-after sp epoch (URow UEnd) row (unify-normalized sp x u st))
+    UFunEff u row v -> unify-effect-arrow sp x (URow UEnd) y u row v st
     UApp f result -> unify-inner sp y result (unify-inner sp (UApp arrow-constructor x) f st)
     other -> mismatch sp a b st
   UFunEff x row y -> case b of
     UPi id name domain effects result -> unify-pi sp (function-pi a) b st
-    UFun u v -> let epoch = st.solve-epoch in unify-after sp epoch y v (unify-after sp epoch row (URow UEnd) (unify-normalized sp x u st))
-    UFunEff u effects v -> let epoch = st.solve-epoch in unify-after sp epoch y v (unify-after sp epoch row effects (unify-normalized sp x u st))
+    UFun u v -> unify-effect-arrow sp x row y u (URow UEnd) v st
+    UFunEff u effects v -> unify-effect-arrow sp x row y u effects v st
     UApp f result -> unify-pure-arrow-application sp b (UFun x y) row st
     other -> mismatch sp a b st
   UUsageArrow usage arrow -> case b of
     UUsageArrow other-usage other-arrow -> if same-arrow-usage usage other-usage then unify-normalized sp arrow other-arrow st else mismatch sp a b st
     other -> mismatch sp a b st
   UProofFun predicate row result -> case b of
-    UProofFun condition effects output -> let epoch = st.solve-epoch in unify-after sp epoch result output (unify-after sp epoch row effects (unify-normalized sp predicate condition st))
+    UProofFun condition effects output -> unify-effect-arrow sp predicate row result condition effects output st
     other -> mismatch sp a b st
   URow labels -> case b of
     URow effects -> if valid-effects labels && valid-effects effects then
