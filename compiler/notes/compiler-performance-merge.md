@@ -2132,3 +2132,136 @@ measurements above.
   accepted the second and refused the others with identical diagnostics.
   The fourth case reports positivity. Neither of the
   expected refinement diagnostics appeared. The assertions are unchanged.
+
+## Avoiding repeated array copies before parallel emission
+
+We traced the remaining array traffic on `a7b72eeb5` with the same
+`cinch_slots_ensure_unique` probe. A one-worker compile of the fanout
+input produced the following counts. Each count is a sum of live
+elements when the backing store changed. It includes capacity growth
+and copy-on-write. It excludes other allocations, including the linear
+column builders themselves.
+
+| Source of slot traffic | 640 before | 640 after | 1,280 before | 1,280 after |
+| --- | ---: | ---: | ---: | ---: |
+| Symbol interning including builtin seeds | 856,086 | 0 | 3,350,166 | 0 |
+| Registration snapshots | 823,686 | 0 | 3,285,766 | 0 |
+| Reverse caller index | 615,360 | 0 | 2,459,520 | 0 |
+| Initial runtime carriers | 204,480 | 0 | 818,560 | 0 |
+| Runtime demands | 204,480 | 0 | 818,560 | 0 |
+| Ownership bitsets | 22,635 | 22,635 | 84,071 | 84,071 |
+| Total | 2,726,727 | 22,635 | 10,816,643 | 84,071 |
+
+* During ANF lowering, the symbol builder records names in reverse
+  order, looks up IDs by name and appends flags to a linear column.
+  It freezes once when publishing the slab. The lowering pass also
+  keeps the symbol and type IDs returned by interning.
+* For each callee, one packed word holds the latest caller and an
+  optional link to the previous word. All references from a caller
+  are visited together. This keeps the current caller at the head
+  even if other callees intervene, so a duplicate takes one comparison.
+  Scanning definitions backwards and prepending during lookup preserves
+  the order seen by the ownership worklists.
+* Registration needs only the latest sealed binding per name. The
+  dense binding table is still available for body checking. Initial
+  runtime carriers now populate a dense array in one operation.
+* The demand queue pushes at the head. Serial emission takes the
+  newest demand first. Parallel emission reverses each frontier once
+  so workers receive demands in discovery order.
+
+### CPU samples between parallel calls
+
+We kept the earlier four-worker profile of `a7b72eeb5` and captured
+eight new compiles of 1,280 independent calls with the same profiler
+and map boundaries. All eight produced identical IR to the baseline.
+The counts include nested callees. Rows within an interval can overlap.
+
+| Interval or stack | Before | After |
+| --- | ---: | ---: |
+| Startup to body inference | 512 | 405 |
+| Between body inference and Core checks | 235 | 247 |
+| After the second specialization map to runtime IR emission | 800 | 393 |
+| ↳ `lower-core-defs-to-anf` | 326 | 108 |
+| ↳ `dispatch-demand-with-source` | 177 | 72 |
+| ↳ `anf-compute-all-ownership` | 105 | 58 |
+
+The largest reduction was in ANF lowering. A preliminary capture
+before removing an exported type alias recorded 525 samples in the
+last interval and 137 in lowering. The corresponding first interval
+had 550 samples. Both captures overlapped other checks, so the first
+interval gives no clear signal. We measured wall time separately.
+
+### Scaling on a four-CPU quota
+
+We repeated the [scaling commands](#reproducing-the-measurements)
+with the uninstrumented Stage 3 executables from `a7b72eeb5` and
+`6d831b431`. Wall times are medians in milliseconds, with seven
+samples per configuration for 640 independent calls and five for
+the other inputs. Each pair passed the separate output and leak checks.
+
+| Input | Old 1 | New 1 | Old 4 | New 4 | New 1 to 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 640 independent calls | 466 | 423 | 430 | 414 | 1.02× |
+| 1,280 independent calls | 965 | 801 | 1,048 | 813 | 0.99× |
+| 640 typed chain | 305 | 308 | 321 | 257 | 1.20× |
+| 640 wide exports | 338 | 309 | 304 | 278 | 1.11× |
+
+With two workers the 640 independent calls took 486 ms before and
+487 ms after. For 1,280 calls the one-worker allocation count fell
+from 10,785,687 to 10,671,558 blocks. Allocated bytes fell from
+953,295,161 to 687,526,477. Peak live bytes stayed near 18 million.
+
+We repeated the 1,280-call comparison with the compiler arguments
+reversed and nine samples per configuration. One worker improved
+from 838 to 751 ms and four from 896 to 718 ms. Both comparisons
+show lower elapsed time, with the new compiler achieving 0.99×
+and 1.05× speedup from one to four workers.
+
+The separate four-worker map timeline on the updated compiler
+reported 609 ms outside outer maps (619 ms CPU) and 97 ms inside
+them (248 ms CPU). The two longest gaps were 189 ms before body
+inference and 205 ms before parallel runtime emission. Work outside
+maps averaged about one CPU. Work inside the maps averaged 2.55.
+The timing probe and the uninstrumented comparison are separate runs.
+
+As a control, we ran four whole 640-function fanout compiles, each
+with one worker, separate directories and distinct constants in
+`f0`. We warmed each once, then ran six repetitions covering all
+orders of the concurrency limits. Each output matched its reference
+hash. Median elapsed time for all four jobs fell from 1,419 ms
+sequentially to 823 ms with two concurrent processes and 498 ms
+with four (2.85× throughput). This measures independent jobs. A
+single compile still has long stretches where only one core is busy.
+The largest remaining stacks in those gaps include parsing one
+module, ANF lowering and emitting the initial demand before its
+children can run in parallel.
+
+### Verification
+
+* The four-job N-1 bootstrap used the previous Stage 3 from
+  `a7b72eeb5` without PGO. Stages 2 and 3 matched byte for byte,
+  passed the smoke tests and passed the interface and changed-source
+  checks. The first attempt exposed an unsupported exported alias.
+  The final signatures use the existing map type directly.
+* Stage 3 rebuilt 463 modules and reused 476 native objects. Bootstrap
+  telemetry exceeded the stored limits for total CPU (1,027 seconds)
+  and peak RSS (2.40 GiB). Stage 2 peaked at 2.40 GiB and the
+  changed-source probe at 2.86 GiB. Profiling and output comparisons
+  overlapped the rebuild. These timings do not isolate build cost.
+* For 892 standalone inputs the previous Stage 3 at one worker and the
+  rebuilt compiler at one and four workers agreed on exit status,
+  diagnostics and bytes in both emission modes. Most cases tested
+  diagnostics. There were 248 successful IR outputs and 278 successful
+  interface outputs. Another 128 generated data graphs matched in IR
+  mode, including 38 successes and 90 refusals.
+* The same IR comparison covered 11 fanout sizes from 169 through 513
+  functions, with two duplicate-name errors per size in separate runs.
+  These exercise both sides of the 512-declaration registration cutoff.
+* The focused seed column and caller tests passed with leak checking.
+  The caller fixture moves the linear builder with explicit case arms.
+  The seed failed a reference-count check with the original sequence
+  of tuple let bindings. The self-hosted run accepted both forms.
+  The seed code generator is unchanged.
+* All 21 profiler importer and benchmark harness tests passed.
+* All 20 tests passed on Stage 3 across `stage4_soa`,
+  `perceus_coalesce_moves` and `perceus_reuse_elision`.
