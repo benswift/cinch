@@ -87,7 +87,7 @@ def probe_layers(stage, sources):
     return list(layers.values()), objects
 
 
-def lexer_sources(parser, root):
+def lexer_sources(parser, root, plain=None):
     """Rebuild the parser's scanner and layout with the stage's token types."""
     scanner = (root / "text/lex.cinch").read_bytes()
     layout = (root / "text/lex/layout.cinch").read_bytes()
@@ -97,7 +97,15 @@ def lexer_sources(parser, root):
     scanner, layouts = re.subn(rb"(?m)^import text/lex/layout ", b"import local/lay ", scanner)
     if not imports or not layouts:
         raise RuntimeError("could not redirect the parser's lexer and layout imports")
-    return {"cinch/parse.cinch": parser, "local/scan.cinch": scanner, "local/lay.cinch": layout}
+    overrides = {"cinch/parse.cinch": parser, "local/scan.cinch": scanner, "local/lay.cinch": layout}
+    # The independent range workers call the scanner directly. Older
+    # snapshots have no separate module for this path.
+    if plain is not None:
+        worker, imports = re.subn(rb"(?m)^import text/lex ", b"import local/scan ", plain)
+        if not imports:
+            raise RuntimeError("could not redirect the range workers' lexer imports")
+        overrides["cinch/parse/plain.cinch"] = worker
+    return overrides
 
 
 def build_probe(stage, directory, files, *, lexer_root=None, runtime_archive=None):
@@ -114,7 +122,8 @@ def build_probe(stage, directory, files, *, lexer_root=None, runtime_archive=Non
         raise FileNotFoundError(f"missing runtime archive: {runtime}")
     overrides = {}
     if lexer_root:
-        overrides = lexer_sources(sources.pop("cinch/parse.cinch"), lexer_root)
+        overrides = lexer_sources(sources.pop("cinch/parse.cinch"), lexer_root,
+                                  sources.pop("cinch/parse/plain.cinch", None))
     shards = []
     try:
         if (stage / "modules.json").is_file():

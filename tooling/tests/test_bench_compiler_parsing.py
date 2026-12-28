@@ -27,6 +27,13 @@ class ParserStage(unittest.TestCase):
     def test_local_lexer_preserves_the_pinned_token_module(self):
         source = (bench.ROOT / "compiler/cinch/parse.cinch").read_bytes()
         overrides = bench.lexer_sources(source, bench.ROOT / "packages/stdlib")
+        self.assertNotIn("cinch/parse/plain.cinch", overrides)
+        plain = (bench.ROOT / "compiler/cinch/parse/plain.cinch").read_bytes()
+        overrides = bench.lexer_sources(source, bench.ROOT / "packages/stdlib", plain)
+        worker = overrides["cinch/parse/plain.cinch"]
+        self.assertIn(b"import local/scan (", worker)
+        self.assertIn(b"import text/lex/token (Span)", worker)
+        self.assertNotIn(b"import text/lex ", worker)
         parser = overrides["cinch/parse.cinch"]
         self.assertIn(b"import local/scan (", parser)
         self.assertIn(b"import local/scan as lex", parser)
