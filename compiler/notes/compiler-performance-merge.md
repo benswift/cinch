@@ -2612,10 +2612,10 @@ timing changes warrants caution about the size of any speedup.
 | --- | ---: | ---: | ---: | ---: |
 | 1,280 independent calls | 701.51 | 626.10 | 725.62 | 603.03 |
 | 640 independent calls | 358.51 | 299.85 | 329.83 | 349.23 |
-| 640 functions in a chain | 313.13 | 306.61 | 400.90 | 330.48 |
-| 640 data types | 363.95 | 314.32 | 321.94 | 266.20 |
+| 640 exports | 313.13 | 306.61 | 400.90 | 330.48 |
+| 640 functions in a chain | 363.95 | 314.32 | 321.94 | 266.20 |
 
-Repeated the two mixed 640-function cases with both binaries on
+Repeated the 640-function fanout and typed chain with both binaries on
 tmpfs, affinity restricted to CPUs 0–3 and a warmup. Each pair ran
 the compilers back to back with the order reversed on alternating
 trials. The last column is the median of the 20 within-pair changes.
@@ -2627,8 +2627,8 @@ trials. The last column is the median of the 20 within-pair changes.
 | Chain | 1 | 306.67 | 291.48 | 15/20 | −28.98 |
 | Chain | 4 | 277.67 | 264.86 | 13/20 | −16.29 |
 
-The initial single-worker chain slowdown did not repeat. The
-four-worker independent case remains a possible regression. To
+The repeated chain measurements also favored the updated build.
+The four-worker independent case remains a possible regression. To
 isolate the frame checks, we compared two relinked probe builds
 with the other changes held fixed. On the same 640 independent
 calls, four workers took a median 326 ms with serial frame checks

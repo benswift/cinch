@@ -444,10 +444,10 @@ def main():
         for count in args.widths:
             source.write_text(wide_module(count))
             for mode in (["--emit-ir-only"] if args.case == "ir" else ["--check", "--emit-interfaces"]):
-                print(f"{count} functions {mode}", flush=True)
+                print(f"{count} exported functions {mode}", flush=True)
                 measure(mode)
         source.write_text(backend_module(args.types))
-        print(f"{args.types} data types --emit-ir-only", flush=True)
+        print(f"{args.types} functions in a typed call chain --emit-ir-only", flush=True)
         measure("--emit-ir-only")
         if args.case == "ir":
             return
