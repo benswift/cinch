@@ -1001,3 +1001,115 @@ bytes increased from 105,998,869 to 110,250,821. Each range still needs
 its own byte copy of the input. The one-worker run reduced peak bytes
 from 45,340,582 to 41,404,182 and cumulative bytes from 87,584,588 to
 84,415,924.
+
+## Removing unnecessary work after parsing
+
+The parser and resolver both reach `expand-shapes`. For modules without
+imported structural declarations, the compiler now checks whether a local
+shape or effect alias, a spread field or a literal shape domain can require
+expansion. A partial application drops leading arguments, so the signature
+scan must include later domains. It follows quantifiers and effectful arrows
+and leaves recovery types on the diagnostic path. The pass returns the
+original list if no rewrite can apply. Fixity validation also skips operator
+ownership checks when the module declares no fixities.
+
+### Measuring the serial work
+
+On Linux, build a probe on each revision with
+`python3 tooling/bench_compiler_parsing.py --map-times --samples 6 --workers 1 2 4`.
+Use `--save-probe` on the first revision and `--baseline` on the second.
+The optional linker wrappers time top-level `parMap` calls on the initiating
+thread through the join. The map interval includes scheduling, copying and
+waits. It cannot tell how many workers were busy. Time between several
+maps is still part of the parse interval. With no maps, the before and
+after columns stay empty. A saved probe without the wrappers leaves all
+four map columns empty. The wrappers verify the clock boundaries against
+the parser's own elapsed time.
+
+### Paired results
+
+Six pairs compared the Stage 3 compiler at `acabe4330` with the shape
+and fixity changes in `d8101dfc3`, before integrating the later Datalog
+rewrite. Both probes included the same timing wrappers. They used the
+previous section's frozen inputs and pinned provider, with the same four
+CPU quota. Each pair alternated execution order. Entries are independent
+medians in milliseconds. The last column covers only the final serial
+part of the parse, before reporting and dropping the tree.
+
+| Input | Probe | 1 worker | 2 workers | 4 workers | After last map at 4 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 12,000 functions | Before | 232 | 133 | 110 | 24.1 |
+| 12,000 functions | After | 189 | 114 | 86 | 4.4 |
+| 128 modules | Before | 267 | 155 | 120 | 25.2 |
+| 128 modules | After | 228 | 130 | 102 | 5.4 |
+| 456 compiler files | Before | 4,236 | 2,285 | 1,631 | 74.0 |
+| 456 compiler files | After | 4,416 | 2,171 | 1,720 | 56.3 |
+
+Both generated inputs improved in every four-worker pair. The compiler
+bundle took longer at the median on one and four workers. Only one
+one-worker pair and three four-worker pairs favored the new code on that
+input. The shorter serial tail did not consistently improve the whole
+parse. At four workers the new bundle spent 147 ms before the first map
+and 1,515 ms inside it. Overall process time including startup and release
+went from 4.68 s on one worker to 2.03 s on four, a 2.31× speedup.
+
+In a separate leak-checked run the function file allocated 240,007
+fewer blocks at both one and four workers. Four-worker cumulative
+allocation dropped from 110.3 MB to 103.8 MB, while peak live bytes rose
+from 28.8 MB to 32.1 MB. The 128-module file allocated 308,868 fewer
+blocks. The structural adapter workload still exercised expansion.
+
+A separate task-count experiment compared two with four groups per
+worker. Four groups helped the compiler bundle in a five-sample run
+but the advantage disappeared in a six-pair repeat, and each extra group
+copies the input. The parser still targets two groups per explicit worker.
+
+### Remaining source preparation cost
+
+The x86-64 Stage 3 code for `parse/source.source-candidate` calls the
+provider for each SIMD splat, compare and movemask. With separate object
+files the compiler cannot see through those calls. In a scratch IR
+experiment on the 456-file bundle, local inline bodies for those three
+operations and U32 bitwise AND and OR reduced median thread CPU to the
+first map from 180 to 60 ms over ten alternating runs. That diagnostic
+stopped at the map entry. It establishes neither a whole-parse speedup
+nor a safe way to inline arbitrary imports. The provider and generated
+code are unchanged by this experiment. A production solution would need
+to carry checked, target-compatible bodies across the interface boundary.
+
+### Integration with main
+
+Main's shared relational plan now builds final modules in a new location.
+Both query lowering and the final rewrite pass keep their declaration
+lists directly. After merging `64ee40de5`, the N-1 self-hosted build
+produced identical Stage 2 and Stage 3 binaries across 461 modules.
+The interface self-check, changed-source check and smoke tests passed.
+Peak Stage 3 RSS was 2.46 GiB. CPU and memory exceeded the repository's
+stored telemetry thresholds on this Linux build without PGO.
+
+The post-merge check passed 856 seed unit tests and 72 Stage 3 tests
+across `bootstrap_parse`, `shape_syntax`, `fixity_interfaces` and
+`cinch_datalog`. The stage runner's CLI tests now select its matched
+standalone executable. The package test checks the actual serialized
+declarations, since the compatibility reader drops legacy bodies on
+migration. The producer's packed output matched byte for byte before
+and after the shape change.
+
+Five fresh `--map-times` samples per worker count on `63feaaf9b` gave the
+following parse medians in milliseconds. This bundle contains 461
+compiler modules plus Main (462 files, 16,443,666 bytes). Use these
+ratios for scaling within the merged revision. The earlier paired
+experiment used a different input.
+
+| Input | 1 worker | 2 workers | 4 workers | 4-worker speedup |
+| --- | ---: | ---: | ---: | ---: |
+| 12,000 functions | 193.0 | 115.5 | 100.4 | 1.92× |
+| 128 modules | 241.1 | 137.9 | 103.9 | 2.32× |
+| Compiler bundle | 3,763 | 2,179 | 1,484 | 2.54× |
+
+The four-worker bundle spent a median 150 ms before the map, 1,209 ms
+in the map and 57 ms afterward. Tree release took a further 286 ms.
+Individual parse times ranged from 3.34 to 4.65 s on one worker and
+1.31 to 1.70 s on four. Wall time for the parser process fell from
+4.09 to 1.86 s (2.20×). These measurements exclude checking and code
+generation. They do not establish linear scaling of the compiler.
