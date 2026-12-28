@@ -2659,3 +2659,142 @@ python3 "$bench" "$before" "$c" --case fanout --types 640 --workers 1 2 4 --samp
 python3 "$bench" "$before" "$c" --case ir --types 640 --widths 640 --workers 1 4 --samples 5
 python3 "$bench" "$c" --case fanout --types 1280 --workers 1 4 --samples 5 --parallel-timeline
 ```
+
+## Indexing divergence hints and call edges
+
+The gap between parallel Core rechecking and the first specialization
+call contained two quadratic searches. Building the graph compared
+each local callee against every earlier callee of the same caller.
+Checking inhabited return types also searched the entire declaration
+list for each definition, even when there were no divergence markers.
+The independent-call benchmark exercises both cases because its
+entry calls every generated function and every function has an
+inlining hint.
+
+* Keep the reversed list of edges for traversal and diagnostics. The
+  first distinct callee needs no map. On seeing a second distinct
+  callee, start a per-caller membership index. Later duplicates leave
+  the list and the index unchanged. This applies to imported edges too.
+* While collecting termination attributes, index the defining names
+  of `#[diverges]` hints. Look up both the full defining name and its
+  last dotted component. A qualified hint can only match the former.
+  Retain the original ordering of decreases and module attributes.
+* Reuse that index for recursive groups, reachability roots and the
+  inhabitedness check. The last check still sees every Core definition
+  and checks all `Nonempty` evidence, including in definitions left out
+  of the runtime graph.
+
+### CPU samples
+
+Captured only the interval between Core rechecking and specialization
+on eight four-worker compiles of 2,560 independent functions. The
+baseline was `6b79a18ed`. The two probes used the same frame-pointer
+build except for the three affected modules. Each run produced the
+same IR as the baseline. Counts are inclusive, so rows overlap.
+Verification overlapped sampling. Timed runs were separate.
+
+| Stack includes | Before | After |
+| --- | ---: | ---: |
+| Entire interval | 574 | 250 |
+| Termination module | 400 | 82 |
+| Recording call edges | 176 | 7 |
+| Scanning declarations in `collect-initial-div` | 155 | 0 |
+| List membership in `total-core-has` | 173 | 2 |
+| Inhabitedness module | 10 | 9 |
+
+The removed `collect-initial-div` function no longer appears in
+profiles. Its work now falls within the termination module. An
+earlier probe using a partially applied `filter-map` crashed in a
+relinked compiler. That experiment did not establish the root cause.
+The shipped traversal builds the ordered list directly.
+
+### Regression checks
+
+* All 11 Rust seed tests for divergence marking passed. The two new
+  fixtures check that duplicate edges yield one diagnostic mention
+  per callee and that a marker on one module's function cannot
+  exempt another module's function of the same name.
+* Compared 1,239 standalone inputs with the prior one-worker compiler.
+  Stage 2 at one and four workers matched exit status, diagnostics,
+  emitted IR and packed interfaces. There were 303 successful IR
+  outputs and 337 successful interfaces. Other inputs tested refusals, including missing imports in
+  the standalone harness.
+* Tested all 363 nonempty call sequences of length at most five over
+  three names. Each diagnostic listed the same distinct names in
+  first-use order at one and four workers. Compared another 12 cases
+  with 2, 17, 257 and 1,024 marked functions, including JPL and
+  unmarked recursion refusals. Outputs matched in both modes and
+  accepted cases passed leak checks.
+* All 24 profiler importer and benchmark harness tests passed.
+* The four-job N-1 bootstrap used the prior Stage 3 from `6b79a18ed`
+  without PGO. Stages 2 and 3 passed all smokes and matched byte for
+  byte. The emitted-interface and changed-source checks passed. Stage 3
+  rechecked 463 modules and reused 476 native objects. Telemetry still
+  exceeded the historical thresholds for CPU time (1,071 s in Stage 3)
+  and peak memory (2.39 GiB for Stage 2, 2.43 GiB for Stage 3 and
+  2.93 GiB for the changed-source probe).
+* The Stage 3 runner passed 70 of 71 tests. All 11
+  `divergence_marking`, 9 `viral_diverges` and 39
+  `termination_synthesis` tests passed. Both builds passed 11 of
+  12 `sct_termination` tests. The remaining test expects structural
+  descent through higher-order `foldr` in the `tree-count` spec.
+  Both compilers refused it with the same diagnostic, also verified
+  directly with the standard library interfaces and objects loaded.
+
+### End-to-end timing
+
+Nine pairs per configuration compared the previous compiler with
+`d71f4ac25` through IR emission on a four-CPU quota. Both binaries
+and inputs were on tmpfs with affinity restricted to CPUs 0–3.
+Compiler order alternated within pairs and configurations rotated.
+Separate warmups compared emitted IR across builds, checked for
+leaks and measured allocations. Pairs compare builds at the same
+worker count. Speedup compares the new build to its own one-worker
+median at the same size.
+
+| Calls | Workers | Before ms | After ms | Faster pairs | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 640 | 1 | 385.27 | 380.70 | 4/9 | 1.00× |
+| 640 | 4 | 346.44 | 338.04 | 7/9 | 1.13× |
+| 1,280 | 1 | 796.21 | 717.75 | 7/9 | 1.00× |
+| 1,280 | 2 | 861.89 | 742.29 | 6/9 | 0.97× |
+| 1,280 | 4 | 726.51 | 671.88 | 7/9 | 1.07× |
+| 2,560 | 1 | 1874.60 | 1804.77 | 8/9 | 1.00× |
+| 2,560 | 4 | 1704.82 | 1557.46 | 7/9 | 1.16× |
+
+At 2,560 calls, the four-worker median improved by 8.6% over the
+previous build. Four workers were 1.16× as fast as one on the new
+build. At 1,280 calls the change improved single-worker time more
+than four-worker time, so that scaling ratio fell. The 640-call
+single-worker result was essentially unchanged.
+
+Membership indexing increased allocations on wide graphs. At 2,560
+calls and four workers, allocations rose from 19,633,938 blocks
+to 19,668,552 (+0.18%). Peak live memory stayed near 36 MB. The
+additional index is temporary and its size depends on the number
+of distinct callees.
+
+A separate five-trial check with `--case ir --types 640 --widths 640`
+showed mixed results. The four-worker median for exported functions
+fell from 277 to 269 ms. The typed chain increased from 285 to
+300 ms. The corresponding one-worker medians fell from 334 to
+292 ms and from 339 to 305 ms. These smaller differences are within
+the variability observed in earlier runs, and the typed chain
+remains a possible regression.
+
+### Remaining serial work
+
+The four-worker timeline for 2,560 calls measured 353 ms wall and
+836 ms CPU in seven outer parallel calls. Outside them, 1,459 ms
+wall corresponded to 1,460 ms CPU. The gap after Core rechecking
+was 85 ms. Longer intervals remain after parsing (299 ms), after
+body inference (226 ms), before the frame checks (289 ms) and
+before runtime IR emission (194 ms). Individual medians need not
+sum to the median total. All timing runs used the four-CPU quota
+after the tests had finished.
+
+```sh
+c=build/bootstrap/stage3/cinch
+bench=tooling/bench_compiler_scaling.py
+taskset -c 0-3 python3 "$bench" "$c" --case fanout --types 2560 --workers 1 4 --samples 5 --parallel-timeline
+```
