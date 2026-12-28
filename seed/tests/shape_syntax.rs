@@ -229,13 +229,12 @@ fn caller_records() {
 #[test]
 fn public_contracts() {
     let producer = source("shape_syntax", "package");
-    let api = common::source_frontend::check_package_client(
+    let doc = common::source_frontend::check_package_client(
         producer,
         "Api",
         source("shape_syntax", "consumer"),
     )
     .unwrap();
-    let doc = api.to_json();
     let json: serde_json::Value = serde_json::from_str(&doc).unwrap();
     // A client needs the body to specialize the update for its own record.
     let decls = json["exports"]["native_module"]["declarations"]
