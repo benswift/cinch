@@ -802,3 +802,118 @@ pinned to one CPU, checker medians were 470 → 489 ms for `facts` and
 152 → 154 ms for `callbacks`. The new runtime won 16 and 15 pairs
 respectively. The samples do not establish a single-worker improvement
 and a small regression remains possible.
+
+## Reusing work in the checker and editor
+
+### Editor requests
+
+`reanalyze` bundles the open source files on a semantic edit. A completion
+request already uses the saved analysis. It previously split the file into
+lines separately for attributes and dot completion, then walked from the
+beginning of the file to the enclosing equation.
+
+The server now keeps the last queried document's lines in one array.
+Completion, hover, definition and elaboration queries share that array.
+Opening, changing or closing any file drops it, even when the semantic
+fingerprint allows reuse of the checked program. A request for another
+open document replaces the array. The first request after a change still
+pays for splitting the text. Ordinary parameter lookup walks backward to
+the enclosing equation. An adjacent signature in the current text can
+recover the receiver type while the editor holds an incomplete program.
+This is a source heuristic. The server still checks whole bundles on edits,
+and uses the full set of facts when simulating a meta rule.
+
+Interface schemes are indexed once per loaded interface snapshot. The
+parser's type members are indexed only if expansion fails. Successful
+expansion already supplies the declarations to index.
+
+```sh
+taskset -c 3 python3 tooling/bench_compiler_lsp.py --baseline /path/to/old/cinch --rounds 4
+python3 tooling/bench_compiler_lsp.py --baseline /path/to/old/cinch --alloc-stats
+```
+
+On this Linux x86-64 host, four alternating pairs compared the previous
+Stage 3 binary at `047c6ab50` with the rebuilt branch, including the
+`6988cb1c7` main merge. Both used the same base package. Each process
+opened a 4,004-line file, made four full-buffer edits and requested 13
+completions per version. The driver checked every response as the
+signature alternated between two receiver types. The table shows medians
+over 20 versions per build. Each warm sample is the median of 12 requests.
+
+| Operation | Previous (ms) | Rebuilt (ms) |
+| --- | ---: | ---: |
+| Open or change through diagnostics | 95.13 | 83.21 |
+| First completion after edit | 3.489 | 0.914 |
+| Repeated completion | 3.453 | 0.070 |
+
+These are end-to-end stdio measurements under concurrent build load.
+Edit times overlapped substantially. The result is specific to a short
+equation after a long comment prefix. A separate allocation run reported
+916,369,389 versus 745,587,113 cumulative bytes and zero leaked blocks for
+both processes. Peak live bytes stayed near 143 MB.
+
+### Scheme opening
+
+`cinch/instantiate` handles missing native variants from imported bodies.
+Inference opens schemes in `cinch/type`. There the identity of a new meta
+or skolem depends on the store. A cache of opened types across independent
+calls would couple constraints. A scheme with no quantifiers can return
+its existing body and requirements directly. For a polymorphic scheme,
+the output substitution and the environment for later dependent kinds
+share each binding. The last binder needs no temporary environment.
+The order of the substitution and the allocation of fresh IDs are unchanged.
+
+In a single-worker experiment replacing only `type` and `type/subst` in
+the previous Stage 3 link, the five 144-definition cases in
+`tooling/bench_compiler_checking.mjs --alloc-stats` saved 1,105 to 15,793
+allocated blocks per process. On `facts` the count went from 9,776,311
+to 9,760,518. The process includes package loading. These small changes
+do not establish a wall-time improvement.
+
+### Error recovery
+
+A failed projection that returned `CError` and added a diagnostic can
+propagate through further projections. This keeps the original error for
+`p.nmae.tls.port` and skips two follow-up complaints about unknown
+receivers. Treating every `UError` as evidence would be unsound. Some
+inference paths also use it to indicate the absence of an expected type.
+
+Record initializers retain the field labels around newly added errors.
+The old log tail is shared. Rendering the path waits until the checker
+reads the diagnostics, so failed trials can discard their errors without
+formatting types. For a nested literal, the message retains its leaf
+span and describes the path, for example `tls.port`. This applies where
+the initializer still has source labels. Shape adapters lower to ordinary
+instance methods. A general fix for a missing shape field would need both
+the source location and a well-typed value to insert.
+
+### Package and pool boundaries
+
+* The binary package reader in `cinch/package/lazy` selects a transitive
+  module closure. `cinch/load` indexes accepted value entries by identity.
+  To isolate the additional cost of preparing display records, a local
+  experiment omitted `read-values` for a type check importing `data/list`
+  and calling `map`. Allocated bytes dropped from 389,386,520 to
+  389,185,633. This measures only the display records. It leaves contract
+  decoding and validation in place. A symbol-level format should first
+  account for signature dependencies, instance selection, native bodies
+  and validation of the enclosing contract.
+* The current ANF pool stores rows, head symbols, extra payloads and a
+  deduplication index. Its conversion strips `URequire` and uses the same
+  refinement tag for a predicate ID and a former's symbol ID. Copying and
+  rebasing those rows cannot reconstruct a checked scheme. An interface
+  encoding needs lossless tags and an explicit ID remapping contract.
+* Dictionary trials use the inference store. A failed trial can continue
+  with the original store. A high-water mark on the ANF pool would miss
+  this work. A future mutable pool would also have to undo deduplication
+  entries and side tables before reusing IDs.
+* The shape pass constructs readers and, for updates, writers using
+  labels. A byte offset alone cannot specify the value representation,
+  ownership transfer or reconstruction of an updated record. Inspect
+  the specialized entry point before attributing runtime allocations to
+  a generic adapter that remains elsewhere in the module. On the first
+  Stage 2 build, `direct_read`'s reader and the entry points of `inline`,
+  `local_partial`, `open` and `two_shapes` in `seed/tests/cinch/shape_syntax`
+  had no heap allocation or indirect apply. The top-level `partial`
+  entry allocated a one-field constructor and called specialized readers
+  directly.
