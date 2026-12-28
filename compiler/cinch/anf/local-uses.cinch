@@ -250,7 +250,8 @@ single-use-pids-anf slab pids body-nid acc = case pids of
 
 -- Only the escape mask depends on the evolving callee masks. Keep the
 -- immutable clause inputs indexed by DefId across worklist revisits.
-data EscapeClause = EscapeClause AnfNodeId (List (U32, U32)) DenseBitSet
+data EscapeClause
+  | EscapeClause: AnfNodeId -> List (U32, U32) -> DenseBitSet -> EscapeClause
 
 prepare-escape-clauses: AnfSlab -> U32 -> U32 -> List EscapeClause -> List EscapeClause
 prepare-escape-clauses slab start end acc =
