@@ -1,7 +1,78 @@
 # Profiling the self-hosted compiler
 
-> Historical measurements and commands for the pre-merge compiler. See
-> [the merge notes](compiler-performance-merge.md) for current paths and probes.
+## Modular Stage 3 CPU profiles
+
+Use the in-tree importer and viewer directly. The commands below target
+Linux x86-64 with LLVM 20, GNU nm and gperftools. Run from the repository
+root. Set `old` and `new` to the two stage directories, each with its
+module IR, link manifest and base provider still available. Keep captures
+and their matching executables private. Use an executable scratch volume.
+
+The scaling benchmark generates the same fanout input for both builds.
+The relink compiles each module once, even when the ordinary build splits
+it across several object shards. Changing private functions to internal
+ones in the scratch IR keeps local names for stack attribution.
+
+```bash
+set -eu
+ulimit -s 262144
+work=$(mktemp -d)
+export CINCH_HEAP_LIMIT=3G CINCH_THREADS=4
+PYTHONPATH=tooling python3 -c 'from bench_compiler_scaling import backend_module
+print(backend_module(1280, fanout=True), end="")' > "$work/Main.cinch"
+
+profile_stage() {
+  local stage=$1 side=$2
+  python3 - "$stage" "$work" "$side" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import json, os, re, subprocess, sys
+stage, work = map(Path, sys.argv[1:3])
+side = sys.argv[3]
+clang = os.getenv("CINCH_CLANG", "clang")
+base = json.loads((stage / "base-objects.json").read_text())
+link = json.loads((stage / "link-objects.json").read_text())
+units = {}
+for obj in (stage / name for name in link["objects"]):
+    ir = obj.with_suffix(".ll") if obj.name == "main.o" else obj.parent.parent / "unit.ll"
+    units[ir] = work / (ir.parent.name + ".o")
+
+def compile_unit(ir):
+    code = re.sub(rb"^define private ", b"define internal ", ir.read_bytes(), flags=re.M)
+    code = re.sub(rb"^(define .*) \{$", rb'\1 "frame-pointer"="all" {', code, flags=re.M)
+    subprocess.run([clang, "-O2", "-Wno-override-module", "-fno-omit-frame-pointer",
+                    "-ffunction-sections", "-fdata-sections", "-x", "ir", "-c",
+                    "-", "-o", units[ir]], input=code, check=True)
+
+with ThreadPoolExecutor(4) as pool:
+    list(pool.map(compile_unit, units))
+subprocess.run([clang, "-no-pie", "-Wl,--gc-sections", *units.values(),
+                base["object"], base["runtime_archive"], "-ldl", "-lpthread",
+                "-lm", "-o", work / side], check=True)
+PY
+  CPUPROFILE="$work/$side.prof" CPUPROFILE_FREQUENCY=1000 LD_PRELOAD=libprofiler.so.0 \
+    "$work/$side" --emit-ir-only --jobs 4 "$work/Main.cinch" "$work/$side.ll"
+  cmp "$work/reference.ll" "$work/$side.ll"
+}
+
+"$old/cinch" --emit-ir-only --jobs 4 "$work/Main.cinch" "$work/reference.ll"
+profile_stage "$old" before
+profile_stage "$new" after
+python3 tooling/profile_compiler.py cpu "$work/before" "$work/before.prof" \
+  "$work/after" "$work/after.prof" -o "$work/cpu.html"
+```
+
+This captures the whole process. Use `--map-timeline` separately to
+locate long intervals between parallel calls. The viewer weights CPU
+samples by the requested period. Host timer resolution can limit the
+actual sampling frequency. Measure elapsed time with the original stage
+executables.
+
+## Historical single-file compiler
+
+The remaining sections describe the pre-merge layout. See
+[the merge notes](compiler-performance-merge.md) for measurements on
+modular builds.
 
 The [scaling measurements](compiler-scaling.md) compare normal Stage 3
 and baseline executables. To attribute costs to callers, use the same
@@ -17,7 +88,7 @@ viewer. It also labels runtime allocation stacks with decoded compiler
 function names. The viewer runs offline. Captures contain paths and symbol
 names, so keep them private.
 
-## Prepare a fixed input
+### Prepare a fixed input
 
 Use two builds with the same base provider. Set `old` and `new` to the
 absolute directories containing their respective `compiler.ll` files.
@@ -45,7 +116,7 @@ print(Path(json.loads(Path(sys.argv[1]).read_text())["object"]).parent)' \
 "$old/cinch" "${args[@]}" "$work/reference.ll"
 ```
 
-## Capture CPU stacks
+### Capture CPU stacks
 
 Give private LLVM functions internal linkage in the scratch shards to
 preserve local symbols. Keep the bootstrap IR untouched. Each capture must
@@ -79,7 +150,7 @@ python3 tooling/profile_compiler.py cpu \
   -o "$work/cpu.html"
 ```
 
-## Capture allocations
+### Capture allocations
 
 This branch's base object still calls `cinch_utf8_validate`. The profiling
 runtime at the pinned revision has the validator but lacks that entry
