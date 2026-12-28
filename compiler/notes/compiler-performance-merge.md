@@ -833,8 +833,8 @@ python3 tooling/bench_compiler_lsp.py --baseline /path/to/old/cinch --alloc-stat
 ```
 
 On this Linux x86-64 host, four alternating pairs compared the previous
-Stage 3 binary at `047c6ab50` with the rebuilt branch, including the
-`6988cb1c7` main merge. Both used the same base package. Each process
+Stage 3 binary at `047c6ab50` with `18a51f8f8`, including the
+`b530e5d9a` main merge. Both used the same base package. Each process
 opened a 4,004-line file, made four full-buffer edits and requested 13
 completions per version. The driver checked every response as the
 signature alternated between two receiver types. The table shows medians
@@ -842,14 +842,14 @@ over 20 versions per build. Each warm sample is the median of 12 requests.
 
 | Operation | Previous (ms) | Rebuilt (ms) |
 | --- | ---: | ---: |
-| Open or change through diagnostics | 95.13 | 83.21 |
-| First completion after edit | 3.489 | 0.914 |
-| Repeated completion | 3.453 | 0.070 |
+| Open or change through diagnostics | 69.86 | 58.52 |
+| First completion after edit | 2.184 | 0.591 |
+| Repeated completion | 2.010 | 0.042 |
 
 These are end-to-end stdio measurements under concurrent build load.
 Edit times overlapped substantially. The result is specific to a short
 equation after a long comment prefix. A separate allocation run reported
-916,369,389 versus 745,587,113 cumulative bytes and zero leaked blocks for
+916,369,389 versus 745,920,697 cumulative bytes and zero leaked blocks for
 both processes. Peak live bytes stayed near 143 MB.
 
 ### Scheme opening
@@ -870,6 +870,11 @@ allocated blocks per process. On `facts` the count went from 9,776,311
 to 9,760,518. The process includes package loading. These small changes
 do not establish a wall-time improvement.
 
+With all changes through `18a51f8f8` included, the same workloads saved
+1,028 to 15,716 blocks at both one and four workers. The largest saving
+was 419,836 bytes in the single-worker `facts` run. These figures compare
+whole binaries and include the intervening main changes.
+
 ### Error recovery
 
 A failed projection that returned `CError` and added a diagnostic can
@@ -886,6 +891,29 @@ span and describes the path, for example `tls.port`. This applies where
 the initializer still has source labels. Shape adapters lower to ordinary
 instance methods. A general fix for a missing shape field would need both
 the source location and a well-typed value to insert.
+
+### Failed constraints and method evidence
+
+An effectful arrow has three checks in order. If its domain adds an
+error, unifying the effects could still bind a label argument. If its
+effects fail, unifying the result could bind another unrelated variable.
+The checker now stops at each of those boundaries. It compares diagnostic
+counts with the incoming store so a previous error does not disable a
+later check. This leaves successful earlier bindings intact. A speculative
+caller that needs full rollback must still keep the input store.
+
+The proof checker consults the selected method body first. Some bounded
+integer types have no representation in the total-function evaluator.
+For those calls the fallback trusts the standard library layout. It
+requires a canonical imported dictionary from `data/machine` or
+`data/wide`, a matching class, selector, slot, carrier, factory and method
+type, and no selected body for that slot. It cannot certify a replacement
+library's implementation from its name. The instance runner checks
+rejected evidence alongside valid `I64` and `U8` calls.
+
+Instance overlap checking now filters ordinary instances and reverses
+their order in one fold. The indexer walks backwards, so each bucket
+contains later candidates and the first diagnostic follows source order.
 
 ### Package and pool boundaries
 
