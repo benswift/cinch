@@ -176,3 +176,27 @@ fn only_unreachable_calls_can_skip_the_decrease_check() {
         "decreases",
     );
 }
+
+#[test]
+fn explicit_mutual_descent() {
+    // At the batch threshold, check a successful cycle, then leave
+    // individual edges unchanged in different parts of the same cycle.
+    let member = common::cinch_corpus::source("sct_termination", "explicit_mutual_descent");
+    let cycle = |unchanged: &[usize]| {
+        (0..16)
+            .map(|index| {
+                common::cinch_corpus::fill(
+                    member,
+                    &[
+                        ("index", &index.to_string()),
+                        ("next", &((index + 1) % 16).to_string()),
+                        ("drop", if unchanged.contains(&index) { "0" } else { "1" }),
+                    ],
+                )
+            })
+            .collect::<String>()
+    };
+    check_sources(&cycle(&[]), "sct-test.cinch").expect("all 16 edges decrease");
+    refuses_all("one failure", &cycle(&[3]), &["decreases", "step3"]);
+    refuses_all("several failures", &cycle(&[0, 7, 10]), &["decreases", "step0"]);
+}

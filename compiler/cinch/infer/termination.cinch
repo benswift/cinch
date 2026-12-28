@@ -32,7 +32,7 @@ import cinch/infer/termination/inhabited (check-inhabited)
 import cinch/logical (check-local-sct, check-runtime-sct-reason, check-runtime-sct-scc-reason)
 import cinch/nominal (GlobalSymbol, dotted-member, dotted-owner)
 import cinch/nominal (interface-global)
-import cinch/parallel (CompileTuning)
+import cinch/parallel (CompileTuning, chunk-list, tuning-chunk-size)
 import cinch/proof (
   AArgument, AArgumentsEnd, ACall, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast,
   AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth,
@@ -41,6 +41,7 @@ import cinch/proof (
 import cinch/type (Scheme, mono, scheme-body)
 import cinch/type/subst (refinement-view)
 import cinch/type/syntax (KType, Store, UCon, UError, UType, add-error)
+import data/array as array
 import data/bool
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
@@ -1002,8 +1003,8 @@ scc-has-self-or-multi fwd members = case members of
   [single] -> total-core-has single (graph-neighbors fwd single)
   _ : _ : _ -> True
 
-verify-scc-terminates: Store -> list/List Decl -> TermEnv -> HashMap String (list/List String) -> list/List CoreDefinition -> Option String
-verify-scc-terminates st ds base-env fwd scc-defs = case scc-defs of
+verify-scc-terminates: CompileTuning -> Store -> list/List Decl -> TermEnv -> HashMap String (list/List String) -> list/List CoreDefinition -> Option String
+verify-scc-terminates tuning st ds base-env fwd scc-defs = case scc-defs of
   [] -> None
   [single] ->
     let recursive = total-core-has (single.name) (graph-neighbors fwd (single.name)) in
@@ -1020,7 +1021,7 @@ verify-scc-terminates st ds base-env fwd scc-defs = case scc-defs of
               <> "; supply structural/size-change descent, `#[decreases(...)]`, or mark `#[diverges]`")
   many ->
     -- Check if any/all carry #[decreases(...)] with identical measure string, else SCT
-    case check-mutual-explicit st ds base-env many of
+    case check-mutual-explicit tuning st ds base-env many of
       Some None -> None
       Some (Some err) -> Some err
       None ->
@@ -1051,10 +1052,18 @@ check-all-explicit-in-scc st ds base-env all-defs rem = case rem of
     Some err -> Some err
     None -> check-all-explicit-in-scc st ds base-env all-defs rest
 
-check-mutual-explicit: Store -> list/List Decl -> TermEnv -> list/List CoreDefinition -> Option (Option String)
-check-mutual-explicit st ds base-env defs =
+-- Each member checks its own calls against the same immutable group.
+-- Keep the serial traversal order when choosing a failure, even if a
+-- later batch completes first.
+check-mutual-explicit: CompileTuning -> Store -> list/List Decl -> TermEnv -> list/List CoreDefinition -> Option (Option String)
+check-mutual-explicit tuning st ds base-env defs =
   if all-defs-have-decreases ds defs then
-    Some (check-all-explicit-in-scc st ds base-env defs defs)
+    let total = if tuning.workers == 1 then 0 else length-nat defs in
+    if total < 16 then Some (check-all-explicit-in-scc st ds base-env defs defs)
+    else
+      let chunks = chunk-list (tuning-chunk-size tuning total) defs
+          results = parMap (\batch -> check-all-explicit-in-scc st ds base-env defs batch) chunks
+      in Some (list/find-map (\result -> result) results)
   else case any-def-has-decreases ds defs of
     True ->
       case check-runtime-sct-scc-reason st defs of
@@ -1143,7 +1152,7 @@ process-sccs marked productive tuning home ds st graph helpers all-defs sccs = c
       -- Use its exact binding index for the outer cycle only. Mixed
       -- groups and local recursive helpers still need termination.
       let reason-opt = if all (\d -> productive ((d: CoreDefinition).name)) scc-defs then None
-                       else verify-scc-terminates st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs in
+                       else verify-scc-terminates tuning st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs in
       case reason-opt of
         Some reason -> (more-cands, more-proved, add-error (hd.s) reason st2)
         None ->
@@ -1153,7 +1162,7 @@ process-sccs marked productive tuning home ds st graph helpers all-defs sccs = c
       -- Non-fatal probe for #[diverges] members in this SCC.
       -- Matches seed: non-#[diverges] members in a mixed non-cancellable SCC
       -- are allowed because #[diverges] breaks the mutual recursion cycle.
-      let scc-ok = case verify-scc-terminates st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs of None -> True; Some _ -> False in
+      let scc-ok = case verify-scc-terminates tuning st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs of None -> True; Some _ -> False in
       let locals-ok = check-all-local-groups st2 (graph.local-owners) scc-defs in
       if scc-ok && locals-ok then
         let new-cands = make-candidates home marked scc-defs True in
