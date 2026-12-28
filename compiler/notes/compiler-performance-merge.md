@@ -1826,3 +1826,173 @@ The instrumented four-worker independent case spent 47 ms in five maps
 and 506 ms outside them. The work outside consumed 519 ms of CPU.
 Widening parallel coverage and eliminating more serial work still
 matter much more on this input than faster stealing between maps.
+
+## Shortening serial layout and Core checks
+
+The independent-call workload gives each function a distinct nominal
+input and keeps it reachable through a balanced sum. Before these changes
+one worker repeatedly walked the declarations for each function, even
+though no source record qualified for automatic unpacking.
+
+* Inference already puts runtime data in a name-to-slot map and an array.
+  Keep a lookup into the completed array through automatic layout
+  selection. The last registered slot has the same precedence as the
+  first matching entry in the reversed list. This includes replacements
+  made during interface completion. Explicit layout validation still
+  uses the ordered rows.
+* Index labels of monomorphic source records once. A right fold keeps
+  the first applicable declaration. When the index is empty, skip the
+  automatic pass including its local-name and export scans. Explicit and
+  imported requests still run first.
+* Core used to look up the constructor in a pattern such as
+  `Tag x -> x + 1` before discovering that addition cannot be a field
+  projection. Reject computed results by following the single-arm case
+  spine to its leaf. For total bodies, screen the signature first. Every
+  successful path retains the closure, result-type and full semantic
+  checks. True projections can still require declaration scans.
+
+The Linux trace wrapped calls to `cinch/core/syntax.core-data-name.lent`
+at link time on a one-worker stage and checked its IR against the
+unmodified executable. The baseline trace covered multiple symbols.
+The event buffer filled on the largest input, so that count is a lower
+bound. These counts describe calls through the wrapped symbol, excluding
+inlined work. They do not measure elapsed time.
+
+| Independent calls | Before (`3f2ff790e`) | Layout (`85f095e36`) | With Core (`b5e122540`) |
+| ---: | ---: | ---: | ---: |
+| 320 | 259,360 | 53,920 | 2,560 |
+| 640 | 1,030,720 | 210,240 | 5,120 |
+| 1,280 | ≥4,100,480 | 830,080 | 10,240 |
+
+At 640 calls, the first change removed 819,840 visits in automatic
+layout selection and another 640 in automatic unpacking. The next
+change avoided 205,120 visits during projection lookup. This is linear
+growth in one operation on this workload. Other passes and other shapes
+of input have different costs.
+
+### Reproducing the measurements
+
+On Linux, point `old` at a saved copy of the previous Stage 3 executable
+with its adjacent `base.cpk`. Use the same library provider for both.
+
+```sh
+new=build/bootstrap/stage3/cinch
+bench=tooling/bench_compiler_scaling.py
+python3 "$bench" "$old" "$new" --case fanout --types 640 --workers 1 2 4 --samples 5
+python3 "$bench" "$old" "$new" --case ir --types 640 --widths 640 --workers 1 4 --samples 5
+python3 "$bench" "$old" "$new" --case layout --types 160 --workers 1 --samples 5
+python3 "$bench" "$new" --case fanout --types 640 --workers 1 2 4 --samples 5 --map-timeline
+```
+
+The optional timeline uses `objcopy` to tag references to the runtime map
+entry in temporary copies of the calling shards. Each outer call on the
+initiating thread reports its module, duration, and the preceding gap.
+Nested work stays inside its parent interval. A separate final gap ends
+at the probe destructor. This omits some process startup and shutdown
+and includes the cost of logging the previous interval. Gap time can
+include other kinds of parallel work. The probe only combines intervals
+across samples that visited modules in the same order. Repeated visits
+have separate rows. Medians need not sum to the median total.
+
+### How much work became cheaper
+
+The table shows wall medians in milliseconds over five alternating
+samples through IR emission on Linux with a four-CPU quota. Both
+compilers used the pinned provider. All benchmark runs checked for
+leaks and compared output in separate allocation runs.
+
+| Input | Workers | Before (ms) | After (ms) | Blocks before | Blocks after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 320 independent calls | 1 | 250 | 349 | 3,179,449 | 2,704,860 |
+| 640 independent calls | 1 | 609 | 564 | 7,472,102 | 5,703,753 |
+| 640 independent calls | 2 | 803 | 697 | 7,480,365 | 5,712,016 |
+| 640 independent calls | 4 | 685 | 691 | 7,480,377 | 5,712,028 |
+| 1,280 independent calls | 1 | 1,574 | 1,222 | 19,225,166 | 12,411,697 |
+| 640 typed chain | 1 | 473 | 384 | 6,461,469 | 4,705,219 |
+| 640 typed chain | 4 | 505 | 389 | 6,465,898 | 4,709,648 |
+| 640 exports | 1 | 285 | 282 | 4,776,399 | 4,775,762 |
+| 640 exports | 4 | 262 | 263 | 4,780,114 | 4,779,477 |
+| 160 uniform records | 1 | 170 | 191 | 2,151,195 | 2,126,619 |
+| 160 by-value records | 1 | 136 | 136 | 2,003,773 | 2,005,277 |
+
+The 1,280-call run allocated 1,031 MB after the change versus 1,144 MB
+before. A 35% reduction in allocation count saved 10% of allocated
+bytes. For by-value records the label index added about 73 KB.
+
+Timings varied enough to warrant a second run with nine samples. The
+320-call single-worker slowdown did not repeat (254 to 237 ms). At
+four workers the same case took 242 and 226 ms respectively. For 640
+independent calls the one-worker median went from 641 to 537 ms and
+the four-worker median from 779 to 613 ms. That gives the final compiler
+a 1→4 speedup of 0.88×. Both runs show a single-worker improvement on
+640 calls. Neither establishes effective scaling.
+
+In the nine-sample layout repeat, the medians for 0, 1, 80 and 160
+by-value records went from 198, 197, 187 and 158 ms to 193, 216, 179
+and 167 ms respectively. Record-heavy results are mixed, including a
+10% slowdown with one by-value record.
+
+### What runs between parallel phases
+
+For 640 independent calls the final instrumented compiler took 470,
+505 and 501 ms at one, two and four workers. With four workers, five
+outer calls occupied 49 ms of wall time and consumed 118 ms of CPU.
+Outside them the process took 453 ms of wall time and 466 ms of CPU.
+The table reports medians of five samples at four workers.
+
+| Outer call | Preceding gap (ms) | Map wall (ms) | Map CPU (ms) |
+| --- | ---: | ---: | ---: |
+| Body inference | 151.1 | 8.4 | 18.0 |
+| Core checks | 116.7 | 17.2 | 49.3 |
+| Partial evaluation, first visit | 29.6 | 5.2 | 7.4 |
+| Partial evaluation, second visit | 5.3 | 4.8 | 6.3 |
+| Runtime IR emission | 114.5 | 11.1 | 32.5 |
+| End | 11.0 | | |
+
+In this run removing all five maps' elapsed time would leave about
+453 ms, barely below the 470 ms one-worker total. The largest remaining
+opportunities lie before body inference, between body inference and
+Core checks, and before runtime IR emission. The first gap includes
+source preparation and resolution. A gap does not attribute all of
+that time to the following module.
+
+### Verification and rejected experiments
+
+* Two N-1 rebuilds separated the layout and Core changes. The first
+  used Stage 3 from `3f2ff790e` and the second used the output of the
+  first. In each rebuild the Stage 2 and Stage 3 binaries matched byte
+  for byte. Layout, smoke, interface and changed-source checks passed.
+  The final four-job build without PGO compiled 462 Stage 3 modules
+  and reused 475 objects. Stage 3 exceeded the stored CPU and memory
+  thresholds with 1,052 CPU seconds and 2.39 GiB peak RSS. The
+  changed-source check reached 2.84 GiB. Other checks overlapped
+  these builds.
+* With the previous compiler at one worker as the reference, we compared
+  the final compiler at one and four workers. Across 702 standalone
+  inputs, all exit codes, diagnostics and generated bytes matched for
+  both IR and packed interface emission. Of these, 67 emitted IR and
+  110 emitted an interface. The rest were diagnostic comparisons.
+  Repeating IR comparison on a selection of 64 inputs with the base
+  interfaces also matched, including a nested field projection paired
+  with a computed result. Thirteen of these produced IR.
+* All three filtered seed attribute tests and the focused corpus test
+  passed. The new mixed-layout fixture ran under Stage 3. The first
+  Stage 3 rebuild passed both positive unpack tests and both
+  `niche_multi_check_specialize` tests. The negative attribute test
+  `unpack_rejects_sum_and_recursive_layouts` failed because the resolver
+  rejects `open data` before unpack checking. Running all three negative
+  inputs directly with `--check-types` and the base interfaces produced
+  the same refusals and diagnostics on the original and both rebuilds.
+  This mismatch with the seed remains. On the final Stage 3, the mixed
+  record case, both niche specialization tests, automatic niche and
+  the tier 4 CSR and automatic unpack allocation test all passed.
+* All 18 Python parsing and scaling benchmark tests passed. A separate
+  native probe with two recursively nested calls registered two outer
+  events in each probe mode.
+* A scratch variant distributed frame-safety checks over another
+  `parMap`. The four-worker median on 640 independent calls went from
+  543 to 614 ms in the instrumented five-sample run. Uninstrumented
+  repeats were inconsistent. Filtering candidates before distributing
+  the work still went from 482 to 616 ms in a seven-sample instrumented
+  run. These experiments used an earlier layout prototype. Neither
+  variant was retained.
