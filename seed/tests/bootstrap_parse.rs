@@ -355,11 +355,34 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
     let large: String = (0..1200)
         .map(|i| common::cinch_corpus::fill(template, &[("index", &i.to_string())]))
         .collect();
+    // Exceed the raw-source partition threshold. Every group must see
+    // the same prelude and keep its equations in source order.
+    let plain: String = (0..2560)
+        .map(|i| common::cinch_corpus::fill(template, &[("index", &i.to_string())]))
+        .collect();
+    let module_template = common::cinch_corpus::source("bootstrap_parse", "module_groups");
+    let modules: String = (0..40)
+        .map(|m| {
+            let body: String = (m * 64..(m + 1) * 64)
+                .map(|i| common::cinch_corpus::fill(template, &[("index", &i.to_string())]))
+                .collect();
+            let members = body.trim_end().replace('\n', "\n  ");
+            common::cinch_corpus::fill(module_template, &[("index", &m.to_string()), ("members", &members)])
+        })
+        .collect();
+    // The final equation belongs to a function named query. It must
+    // not become a relational declaration defining x in a later task.
+    let query = common::cinch_corpus::fill(
+        common::cinch_corpus::source("bootstrap_parse", "query_after_groups"),
+        &[("groups", &plain)],
+    );
+    assert!(plain.len() >= 131_072 && modules.len() >= 131_072);
     let markers = common::cinch_corpus::source("bootstrap_parse", "module_markers");
     let islands = common::cinch_corpus::source("bootstrap_parse", "section_islands");
     let windows = common::cinch_corpus::source("bootstrap_parse", "section_windows");
     let operators = common::cinch_corpus::source("bootstrap_parse", "section_operators");
     for (tag, input) in [
+        ("PLAIN", plain.as_str()), ("MODULES", modules.as_str()), ("QUERY", query.as_str()),
         ("GROUPS", large.as_str()), ("BUNDLE", sections), ("REC", recovery), ("MARKERS", markers),
         ("ISLANDS", islands), ("OPERATORS", operators), ("WINDOWS", windows),
     ] {
@@ -373,10 +396,19 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
                 stderr.split_whitespace().any(|word| word == "leaked=0"),
                 "{tag}, {workers} workers: {stderr}"
             );
-            if tag == "GROUPS" {
-                let names: Vec<_> = report.lines().filter_map(|s| s.strip_prefix("D GROUPS ")).collect();
-                assert_eq!(names.len(), 2400);
-                for (i, pair) in names.chunks_exact(2).enumerate() {
+            if matches!(tag, "GROUPS" | "PLAIN" | "MODULES" | "QUERY") {
+                assert_eq!(parse_report(&report).0[tag].unmodeled, 0);
+                let prefix = format!("D {tag} ");
+                let names: Vec<_> = report.lines().filter_map(|s| s.strip_prefix(&prefix)).collect();
+                let values = if tag == "QUERY" {
+                    assert_eq!(names.first(), Some(&"query"));
+                    assert_eq!(names.last(), Some(&"query"));
+                    &names[1..names.len() - 1]
+                } else {
+                    names.as_slice()
+                };
+                assert_eq!(values.len(), if tag == "GROUPS" { 2400 } else { 5120 });
+                for (i, pair) in values.chunks_exact(2).enumerate() {
                     let name = format!("function{i}");
                     assert_eq!(pair, [name.as_str(), name.as_str()]);
                 }

@@ -742,14 +742,17 @@ prepend-flat-decl d acc = case d of
   DDeclsEnd _ -> acc
   other -> other : acc
 
-has-query-fn-sig: List Decl -> Bool
-has-query-fn-sig ds = any (\d -> case d of DSig _ "query" _ -> True; _ -> False) ds
-
-try-parse-query-eq: Bool -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
-try-parse-query-eq has-qsig toks src fix = case toks of
-  t : rest | (case lt-token t of TVar "query" -> not has-qsig; _ -> False) ->
-    parse-query-decl False (sp-of t) rest src fix
-  _ -> PBad
+-- Only the contextual word `query` needs the enclosing declaration
+-- history. Looking up its signature before dispatch makes a block of
+-- ordinary definitions quadratic in the number of declarations.
+try-parse-query-eq: List Decl -> List LToken -> Bytes -> List (String, Fix) -> Ps Decl
+try-parse-query-eq acc toks src fix = case toks of
+  t : rest -> case lt-token t of
+    TVar "query" ->
+      if any (\d -> case d of DSig _ "query" _ -> True; _ -> False) acc then PBad
+      else parse-query-decl False (sp-of t) rest src fix
+    _ -> PBad
+  [] -> PBad
 
 #[decreases(fuel)]
 decl-step: Nat -> List LToken -> Bytes -> List (String, Fix) -> List Decl -> Ps (List Decl)
@@ -759,7 +762,7 @@ decl-step fuel toks src fix acc =
     POk extra rest -> decls-loop-f (fuel - 1) rest src fix (extra <> acc)
     PBad -> case try-parse-prop-data toks src of
       POk extra rest -> decls-loop-f (fuel - 1) rest src fix (extra <> acc)
-      PBad -> case try-parse-query-eq (has-query-fn-sig acc) toks src fix of
+      PBad -> case try-parse-query-eq acc toks src fix of
         POk qd rest -> decls-loop-f (fuel - 1) rest src fix (prepend-flat-decl qd acc)
         PBad -> case parse-decl-recover-f (fuel - 1) toks src fix of
           POk d rest -> decls-loop-f (fuel - 1) rest src fix (prepend-flat-decl d acc)

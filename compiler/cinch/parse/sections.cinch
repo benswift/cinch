@@ -17,7 +17,7 @@ import text/lex/token (Span)
 import text/parse (ErrorBundle)
 
 export SectionBody, LocalBody, RetryBody, collect-sections, section-groups, section-sources
-export split-source-sections, plan-sections, finish-sections
+export line-at, split-source-sections, plan-sections, finish-sections
 
 -- Count only LF, as in the lexer. Do not read into the next header.
 #[decreases(end - i)]

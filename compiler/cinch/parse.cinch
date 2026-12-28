@@ -13,6 +13,7 @@ import cinch/parse/island (
   IslandChunk, IslandHole, IslandText, SyntaxIslandRow, extract-module-syntax-islands,
   extract-program-syntax-islands, prepare-source
 )
+import cinch/parse/plain (plain-file)
 import cinch/parse/pragma (
   derive-marker-owner, json-marker-owner, parse-csv-nonempty, parse-fields-with-evidence
 )
@@ -333,22 +334,33 @@ parse-program-with-index-tuned tuning name raw-src interfaces =
       (case parse-sections tuning name src lex-src interfaces sections of
         Err bundle -> Failed bundle
         Ok ms -> Parsed (Program (program-span-of ms) ms) (module-fix-errors ms))
-    [] -> case lex/source lex-src of
-      Fail s k -> Failed (Bundle name src ([EFail s (error-message k)]))
-      Tokens toks ->
-        let table = token-table-from-list toks
-            fix = ("$bootstrap-header", Fix "header" 0) : scan-fixities-table table
-            finish = \ms -> let flat = flatten-modules-submodules ms in
-              Parsed (Program (program-span-of flat) flat) (module-fix-errors flat)
-        in case parse-module-ranges tuning src table interfaces fix of
-          Some ms -> finish ms
-          None -> case parse-modules 0 (len src + 1) default-name (header-tokens (tslice-all table) []) src (FixedScope fix) [] of
-            POk headers rest ->
-              let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces in
-              case parse-file-body tuning default-name toks table src indexed of
-                POk ms tail -> finish ms
-                PBad -> Parsed (Program (Span 0 0 1 1) []) []
-            PBad -> Parsed (Program (Span 0 0 1 1) []) []
+    [] ->
+      let budget = if tuning.workers == 1 then 1 else parser-budget tuning
+      in case plain-file budget default-name src lex-src interfaces of
+        Some (Module sp file ds) ->
+          let ready = expand-module-deriving file (lower-shapes ds)
+              ms = flatten-module-submodules True (Module sp file ready)
+          in Parsed (Program (program-span-of ms) ms) (module-fix-errors ms)
+        None -> parse-whole-file tuning default-name name src lex-src interfaces
+
+parse-whole-file: CompileTuning -> String -> String -> Bytes -> Bytes -> HashMap String Module -> Outcome Program
+parse-whole-file tuning default-name name src lex-src interfaces =
+  case lex/source lex-src of
+    Fail s k -> Failed (Bundle name src ([EFail s (error-message k)]))
+    Tokens toks ->
+      let table = token-table-from-list toks
+          fix = ("$bootstrap-header", Fix "header" 0) : scan-fixities-table table
+          finish = \ms -> let flat = flatten-modules-submodules ms in
+            Parsed (Program (program-span-of flat) flat) (module-fix-errors flat)
+      in case parse-module-ranges tuning src table interfaces fix of
+        Some ms -> finish ms
+        None -> case parse-modules 0 (len src + 1) default-name (header-tokens (tslice-all table) []) src (FixedScope fix) [] of
+          POk headers rest ->
+            let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces in
+            case parse-file-body tuning default-name toks table src indexed of
+              POk ms tail -> finish ms
+              PBad -> Parsed (Program (Span 0 0 1 1) []) []
+          PBad -> Parsed (Program (Span 0 0 1 1) []) []
 
 -- Only try splitting a large, unwrapped module. Its complete header is
 -- already indexed, so all groups use the same operator scope. Keep the

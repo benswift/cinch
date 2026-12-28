@@ -27,6 +27,8 @@ partition-block table i end start width acc =
     let final = token-at table 0 : tokens-before table start end [token-at table end]
     in Some (reverse (final : acc))
   else case lt-token (token-at table i) of
+    -- An equation named query may need a signature in an earlier group.
+    TVar "query" -> None
     TVar name ->
       let next = declaration-end table i end in
       if next <= i then None

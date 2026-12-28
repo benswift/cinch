@@ -1,0 +1,139 @@
+-- Large generated files often contain only signatures and equations.
+-- Try lexing and parsing independent ranges together. The cuts are
+-- proposals: any failed lexical, layout or declaration check discards
+-- the entire attempt and leaves diagnostics to the ordinary parser.
+import cinch/ast (DFun, DSig, DGeneratedGroup, Decl, Module, decls-of, is-operator-name)
+import cinch/parallel (flatten-lists)
+import cinch/parse/boundary (skip-line-comment)
+import cinch/parse/decl (parse-block, submodule-marker-owner)
+import cinch/parse/sections (line-at)
+import cinch/parse/token (Fix, indexed-module-scope-fixes)
+import cinch/parse/type (POk)
+import cinch/soa/index (nat-to-u64-clamped)
+import data/bool
+import data/bytes
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/list (List, all, reverse)
+import data/nat (checked-div)
+import data/option (None, Option, Some)
+import data/string (from-bytes, to-bytes)
+import text/lex (
+  LToken, Lexed, TColon, TCon, TEOF, TFloat, TInt, TOp, TPunct, TVar, TWord, Tokens,
+  lt-span, lt-token, lt-virtual, source, source-slice, span-col, span-start
+)
+import text/lex/token (Span)
+
+export plain-file
+
+-- Leave every LF with the preceding range. Look for an unindented head
+-- near each target rather than walking every byte to count declarations.
+#[decreases(end - i)]
+next-head: Bytes -> Nat -> Nat -> Nat
+next-head src i end =
+  if i >= end then end
+  else
+    let at = skip-line-comment src i end + 1 in
+    if at <= i || at >= end || at >= len src then end
+    else if get-u8 src at >= 97 && get-u8 src at <= 122 then at
+    else next-head src at end
+
+#[decreases(end - start)]
+ranges: Bytes -> Nat -> Nat -> Nat -> Nat -> List (Nat, Nat, Nat) -> List (Nat, Nat, Nat)
+ranges src start end line width acc =
+  let stop = next-head src (start + width) end
+      done = (start, stop, line) : acc
+  in if stop <= start || stop >= end then reverse done
+     else ranges src stop end (line-at src start stop line) width done
+
+-- At a column-one identifier the implicit root emits a separator. No
+-- other layout keyword, explicit delimiter, attribute, primitive body
+-- or contextual query may carry state across that boundary.
+plain-token: Bool -> LToken -> Bool
+plain-token modules t = case lt-token t of
+  TVar name -> name /= "query"
+  TCon _ -> True
+  TInt _ -> True
+  TFloat _ -> True
+  TOp _ -> True
+  TColon -> True
+  TWord word -> word == "if" || word == "then" || word == "else"
+    || (modules && word == "module" && span-col (lt-span t) == 1)
+  TPunct p -> lt-virtual t || p == "=" || p == "->"
+  TEOF -> True
+  _ -> False
+
+plain-value: Decl -> Bool
+plain-value d = case d of
+  DSig _ name _ -> not (is-operator-name name)
+  DFun _ name _ -> not (is-operator-name name)
+  _ -> False
+
+-- Flattening a root containing only submodules removes the wrapper.
+-- Its name must not then select a child's operator environment.
+plain-module: String -> Decl -> Bool
+plain-module name d = case d of
+  DGeneratedGroup _ owner child body ->
+    owner == submodule-marker-owner && child /= name && all plain-value (decls-of body)
+  _ -> False
+
+parse-range: Bytes -> Bool -> String -> List (String, Fix) -> Nat -> Lexed -> Option (List Decl)
+parse-range src modules name fix lo lexed = case lexed of
+  Tokens toks -> case toks of
+    open : first : rest | lt-virtual open && span-start (lt-span first) == nat-to-u64-clamped lo
+      && span-col (lt-span first) == 1
+      && (case lt-token first of TVar _ -> not modules; TWord "module" -> modules; _ -> False)
+      && all (plain-token modules) toks ->
+        (case parse-block toks src fix of
+          POk ds [eof] | (case lt-token eof of TEOF -> True; _ -> False)
+            && (if modules then all (plain-module name) ds else all plain-value ds) -> Some ds
+          _ -> None)
+    _ -> None
+  _ -> None
+
+parse-part: String -> Bool -> String -> List (String, Fix) -> (Nat, Nat, Nat) -> Option (List Decl)
+parse-part text modules name fix (lo, hi, line) =
+  let bytes = to-bytes text
+      lexed = source-slice bytes (nat-to-u64-clamped lo) (nat-to-u64-clamped hi) (nat-to-u64-clamped line)
+  in parse-range bytes modules name fix lo lexed
+
+collect: List (Option (List Decl)) -> List (List Decl) -> Option (List Decl)
+collect results acc = case results of
+  [] -> Some (flatten-lists (reverse acc))
+  None : _ -> None
+  Some ds : rest -> collect rest (ds : acc)
+
+-- Reject common block-wide syntax before allocating worker inputs.
+-- CR changes the line count. Witnesses (@) and attributes (#) need
+-- the whole block. Opening delimiters and quotes can cross a cut.
+candidate: Bytes -> Bytes -> Bool
+candidate src lex-src =
+  let end = len-i64 src in
+  end >= 131072 && get-u8-at src 0 >= 97 && get-u8-at src 0 <= 122
+    && not (match-range src 0 (to-bytes "import ") 0 7 || match-range src 0 (to-bytes "export ") 0 7)
+    && not (any (\marker -> find-byte-from src 0 end marker >= 0) [13, 35, 64, 40, 91, 123, 34])
+    && content-eq src lex-src
+
+-- No accepted declaration imports or defines operators. A value block
+-- contributes an empty local fixity header and inherits the prelude.
+-- A file of modules has no wrapper in the index after flattening.
+plain-file: Nat -> String -> Bytes -> Bytes -> HashMap String Module -> Option Module
+plain-file budget name src lex-src interfaces =
+  if not (candidate src lex-src) then None
+  else
+    let end = len src
+        modules = match-range src 0 (to-bytes "module ") 0 7
+        sp = Span 0 (nat-to-u64-clamped end) 1 1
+        headers = if modules then interfaces else hash-map/insert name (Module sp name []) interfaces
+        fix = indexed-module-scope-fixes name headers []
+        parsed = if budget == 1 then parse-range src modules name fix 0 (source src)
+          else case (checked-div end budget, from-bytes src) of
+            (Some width, Some text) ->
+              let parts = ranges src 0 end 1 (if width < 65536 then 65536 else width) [] in
+              case parts of
+                _ : _ : _ -> collect (parMap (parse-part text modules name fix) parts) []
+                _ -> None
+            _ -> None
+    in case parsed of
+      Some ds -> Some (Module sp name ds)
+      None -> None
