@@ -22,8 +22,9 @@ import text/show (nat-to-string)
 
 export enrich-type-mismatch, mismatch-message-with, record-field-errors, render-store-error
 
--- Initializers are checked in source order. Wrap only the errors added by
+-- Initializers are checked in source order. Wrap only mismatches added by
 -- this field, sharing the older log and leaving speculative mismatches lazy.
+-- Label diagnostics such as duplicate initializers have their own locations.
 record-field-errors: String -> Store -> Store -> Store
 record-field-errors field before after =
   let prior = store-error-count before
@@ -37,7 +38,11 @@ mark-field: String -> Nat -> List StoreError -> List StoreError
 mark-field field count entries =
   if count == 0 then entries else case entries of
     [] -> []
-    entry : rest -> InRecordField field entry : mark-field field (count - 1) rest
+    entry : rest ->
+      let marked = case entry of
+            PlainError diagnostic | not (mismatch-headline (diagnostic.message)) -> entry
+            _ -> InRecordField field entry
+      in marked : mark-field field (count - 1) rest
 
 render-store-error: (UType -> UType -> String) -> StoreError -> Diagnostic
 render-store-error mk-mismatch entry = render-error-at mk-mismatch [] entry
@@ -51,7 +56,7 @@ render-error-at mk-mismatch path entry = case entry of
 with-field-path: List String -> Diagnostic -> Diagnostic
 with-field-path path diagnostic = case path of
   [] -> diagnostic
-  _ : _ -> Diagnostic { ..diagnostic, message = diagnostic.message <> "\n  in record field " <> join (reverse path) "." }
+  _ : _ -> Diagnostic { ..diagnostic, message = diagnostic.message <> " (in record field " <> join (reverse path) "." <> ")" }
 
 max-diff-depth: Nat
 max-diff-depth = 16
@@ -67,13 +72,16 @@ mismatch-message-with is-row is-foreign-ptr a b =
   in concat-all [prefix, readable-identities types,
     if pointer-cast then " (a boundary pointer role is never constructed from an integer)" else ""]
 
+mismatch-headline: String -> Bool
+mismatch-headline msg =
+  string-starts-with "type mismatch:" msg
+    || string-starts-with "effect rows do not match:" msg
+    || string-starts-with "effect row type mismatch:" msg
+    || string-starts-with "multiplicity mismatch:" msg
+
 should-enrich: String -> Bool
 should-enrich msg =
-  let eligible = string-starts-with "type mismatch:" msg
-        || string-starts-with "effect rows do not match:" msg
-        || string-starts-with "effect row type mismatch:" msg
-        || string-starts-with "multiplicity mismatch:" msg
-  in eligible
+  mismatch-headline msg
     && not (string-contains "\n  while unifying" msg)
     && not (string-contains "\n  at " msg)
     && not (string-contains "\n  note:" msg)
