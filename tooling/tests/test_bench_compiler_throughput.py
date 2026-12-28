@@ -47,3 +47,26 @@ class ThroughputTests(unittest.TestCase):
         counts = Counter(name for log in calls for name in log[len(names):])
         self.assertEqual(counts, {name: 6 for name in names})
         self.assertIn("servers=3", output.getvalue())
+
+    def test_baseline_pairs_like_counts_and_reverses_the_build_order(self):
+        old, new = Path("old"), Path("stage/cinch")
+        rounds = []
+
+        @contextmanager
+        def server(stage, compiler, workers):
+            yield compiler
+
+        def timed(pool, handles, inputs):
+            self.assertEqual(len(set(handles)), 1)
+            rounds.append((handles[0], len(handles)))
+            return 1.0
+
+        with patch.object(bench, "MODULES", ["a", "b"]), \
+                patch.object(bench, "stage_sources", return_value={"a.cinch": b"", "b.cinch": b""}), \
+                patch.object(bench, "server", server), \
+                patch.object(bench, "request", return_value=()), \
+                patch.object(bench, "measure"), \
+                patch.object(bench, "timed_round", timed), redirect_stdout(io.StringIO()):
+            bench.benchmark(Path("stage"), [1, 2], 2, baseline=old)
+        self.assertEqual(rounds, [(old, 1), (new, 1), (old, 2), (new, 2),
+                                  (new, 2), (old, 2), (new, 1), (old, 1)])

@@ -3312,3 +3312,153 @@ The independent workload scales better than a single large request.
 A useful next measurement is to split the remaining serial interval
 between proof checking and IR work, especially contract validation
 during interface export and ownership analysis before emission.
+
+## Precomputing ANF parameter uses and replaying contracts in parallel
+
+The four-worker timeline on `cinch/parse/expr` showed a long interval
+between termination checking and the first IR emission batch. The CPU
+profile put ownership analysis and retained contract replay in this
+interval. A scratch build counted calls to `anf-local-use-count` in the
+generated LLVM for one warm request. The counters never enter the
+compiler build.
+
+| Parameter queries per request | Before |
+| --- | ---: |
+| Requests from the escape worklist | 1,385 |
+| Distinct (body, local) pairs | 527 |
+| Node visits across all requests | 134,357 |
+| Visits counting each pair once | 39,599 |
+
+All 527 pairs were in 130 clause bodies. Repeating the work accounted
+for 70.5% of the visits from this caller. The two other callers, case
+aliases and unique allocations, accounted for only 66 visits together.
+
+`2c7e3db53` computes the initial eligible clauses' local bindings and
+single-use sets once. The result is a dense array indexed by definition
+ID. Workers can read the frozen initial mask column and the ANF slab.
+The evolving escape masks and wakeups stay in the ordered worklist.
+Below 16 definitions the array is filled sequentially. The local-use
+walk skips payload columns on leaves and stops scanning alternatives
+when a count saturates at two. A Stage 3 fixture exercises single-use
+classification before and after copy propagation, plus the first and
+last slots of a sparse eligibility mask.
+
+`c1ccdfe9d` runs retained body contract replay in ordered batches of
+definitions, with a sequential path below 16. The first refusal still
+comes from the earliest failing definition in the original list. Later
+batches can do extra work on invalid input. Interface publication still
+waits for the check.
+
+### Measurement
+
+The comparison uses `367357b18` as the baseline, the same Stage 3
+source and dependency layers, and four CPUs. One warmed request at a
+time measures full object IR and interface emission. The harness rotates
+and reverses the order, rejects byte differences, and checks for leaks on
+shutdown. The independent batch uses one single-job resident server per
+worker. Bootstrap timings include additional work and competing tests.
+The sampling runs are separate from all wall-time trials.
+
+```sh
+ulimit -s 262144
+taskset -c 0-3 python3 tooling/bench_compiler_resident.py "$old/cinch" \
+  build/bootstrap/stage3/cinch --module cinch/parse/expr --workers 1 2 3 4 --samples 7
+taskset -c 0-3 python3 tooling/bench_compiler_resident.py \
+  --workers 4 --samples 5 --parallel-timeline
+taskset -c 0-3 python3 tooling/bench_compiler_throughput.py --workers 1 2 3 4 --samples 5
+```
+
+| Workers | Before ms | After ms | Change in median | Before speedup | After speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,827 | 1,764 | −3.4% | 1.00× | 1.00× |
+| 2 | 1,646 | 1,583 | −3.8% | 1.11× | 1.11× |
+| 3 | 1,420 | 1,348 | −5.1% | 1.29× | 1.31× |
+| 4 | 1,337 | 1,241 | −7.1% | 1.37× | 1.42× |
+
+The four-worker median saved 95 ms. The candidate was faster in five
+of seven paired rounds at one and four workers. At two workers it was
+faster in only three of seven rounds. Treat small shifts cautiously.
+At four workers, one module still achieved only 36% parallel efficiency.
+
+### Where the workers ran
+
+The separate five-sample timeline run measures the outer parallel
+regions. Its instrumented wall median was 2,423 ms. Compare process
+CPU time with elapsed time within the same region. Timing variation
+and instrumentation mean these intervals cannot be subtracted from
+the uninstrumented request medians.
+
+| Region | Preceding gap ms | Elapsed ms | Process CPU ms | CPU / elapsed |
+| --- | ---: | ---: | ---: | ---: |
+| Retained contract replay | 43.86 | 21.43 | 75.78 | 3.54 |
+| ANF parameter uses | 313.39 | 11.36 | 35.27 | 3.10 |
+| First IR emission batch | 20.24 | 6.59 | 15.11 | 2.29 |
+
+The 313 ms gap consumed 316 ms of CPU time. It includes finishing
+interface export and preparing the package, plus ANF construction and
+early ownership work. A separate 161 ms gap precedes parallel Core
+checking. Neither gap can be assigned entirely to a single function.
+
+### CPU samples
+
+The gperftools comparison interleaved nine warmed requests per compiler
+at four workers and 997 Hz. Each sampled executable retained local
+symbols and frame pointers. The requests reproduced the ordinary
+compiler's IR and interface. All three processes reported zero leaks.
+The new `tooling/profile_compiler.py cpu --parallel-frames outside`
+filter selects whole stacks with no visible parallel runtime frame.
+`inside` selects the complementary set, including work on the initiating
+thread. Inlining and incomplete traces can obscure frames. Counts are
+inclusive across all threads and do not measure elapsed time.
+
+| Stack selection | Before | After | Before outside | After outside |
+| --- | ---: | ---: | ---: | ---: |
+| All samples | 3,891 | 3,788 | 1,711 | 1,483 |
+| ANF, including ownership | 365 | 276 | 365 | 245 |
+| Local-use count | 124 | 31 | 124 | 0 |
+| Contract verification | 107 | 76 | 107 | 1 |
+| ANF bundle summary | 141 | 142 | 141 | 142 |
+
+Local-use counting still costs CPU, but the worker phases now cover
+all 31 observed samples. ANF bundle construction remains serial.
+Further changes should keep interface preview publication ahead of
+object work and preserve the order of dictionary evidence resolution.
+
+### Throughput and validation
+
+The independent 16-module batch took 4,222, 2,575, 1,853 and 1,400 ms
+on one through four single-job servers (3.02× at four). A second run
+paired the same inputs and worker counts on both compilers, alternating
+which went first. This comparison doubles resident processes and keeps
+each measured batch isolated.
+
+```sh
+taskset -c 0-3 python3 tooling/bench_compiler_throughput.py \
+  --baseline "$old/cinch" --workers 1 4 --samples 6
+```
+
+| Servers | Before ms | After ms | Before modules/s | After modules/s |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4,059 | 4,009 | 3.94 | 3.99 |
+| 4 | 1,205 | 1,292 | 13.27 | 12.38 |
+
+At four servers the new batch median was 7.2% slower despite improved
+latency on the larger parser module. The candidate lost four of six
+rounds. Throughput on smaller modules remains a regression risk.
+A separate experiment moving sealing after ordered dictionary resolution
+saved only 7 ms on a 1,195 ms median. That change was left out.
+
+The no-PGO bootstrap reached a fixed point with identical executables,
+464 sets of IR, interface and delta files, and 30 root manifests. The
+changed-source smoke test passed. Stage 3 used 907 CPU seconds, 339 s
+wall time and 2.40 GiB peak RSS, compared with 933 CPU seconds, 334 s
+wall and 2.44 GiB for the preceding run. Both exceeded the historical
+CPU and memory references.
+
+The Rust library suite passed 856 tests. The Stage 3 SoA, Perceus
+coalescing, Perceus reuse and total-body interface suites passed 22 tests
+after correcting the test lookup for `data/string.utf8-encode-into`.
+For 1,402 standalone fixtures the one- and four-worker runs matched the
+prior compiler's diagnostics, status and output bytes. The IR comparison
+included 346 successful compilations and the interface comparison 396.
+The remaining fixtures exercised matching failure paths.

@@ -4,6 +4,8 @@
     ulimit -s 262144
     taskset -c 0-3 python3 tooling/bench_compiler_throughput.py --workers 1 2 3 4
 
+Use --baseline /path/to/old/cinch to interleave a second set of servers
+against the same stage inputs. This doubles the number of resident processes.
 Each worker is one resident server with a single job. Time includes dispatch,
 IR and interface emission, and byte comparisons. It excludes server startup,
 warmup, LLVM compilation and linking. Do not compare this to the latency of
@@ -50,7 +52,7 @@ def timed_round(pool, handles, inputs):
     return elapsed
 
 
-def benchmark(stage, workers, samples):
+def benchmark(stage, workers, samples, baseline=None):
     count = max(workers)
     files = stage_sources(stage)
     selected = {name + '.cinch' for name in MODULES}
@@ -58,34 +60,47 @@ def benchmark(stage, workers, samples):
         closure = source_closure(files, key, files[key])
         if set(closure) & selected != {key}:
             raise RuntimeError(f'{key} depends on another selected module')
-    times = {n: [] for n in workers}
+    builds = [stage / 'cinch']
+    if baseline is not None:
+        builds.insert(0, baseline)
+    times = {exe: {n: [] for n in workers} for exe in builds}
     with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
         batch = [request(stage, m, Path(work) / m) for m in MODULES]
-        handles = [stack.enter_context(server(stage, stage / 'cinch', 1)) for _ in range(count)]
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=count))
-        # Warm the provider and all dependency layers in each process.
-        for shift in range(count):
-            def warm(i, shift=shift):
-                for data in batch[(i + shift) % count::count]:
-                    measure(handles[i], *data)
-            list(pool.map(warm, range(count)))
+        servers = {}
+        for exe in builds:
+            handles = [stack.enter_context(server(stage, exe, 1)) for _ in range(count)]
+            servers[exe] = handles
+            # Warm the provider and all dependency layers in each process.
+            for shift in range(count):
+                def warm(i, shift=shift):
+                    for data in batch[(i + shift) % count::count]:
+                        measure(handles[i], *data)
+                list(pool.map(warm, range(count)))
         for i in range(samples):
             offset = (i // 2) % len(workers)
             order = workers[offset:] + workers[:offset]
+            # Pair like worker counts and alternate which compiler goes first.
             for n in reversed(order) if i % 2 else order:
-                handles_shifted = handles[i % count:] + handles[:i % count]
-                times[n].append(timed_round(pool, handles_shifted[:n], batch))
+                for exe in reversed(builds) if i % 2 else builds:
+                    handles = servers[exe]
+                    shifted = handles[i % count:] + handles[:i % count]
+                    times[exe][n].append(timed_round(pool, shifted[:n], batch))
     print(f'{len(batch)} independent --serve-object modules, one job per server')
-    for n, values in times.items():
-        wall = statistics.median(values)
-        print(f'servers={n} wall_ms={wall:.2f} modules_per_sec={len(batch)*1000/wall:.2f}'
-              f' speedup={statistics.median(times[1])/wall:.2f}x trials_ms='
-              + ','.join(f'{v:.2f}' for v in values))
+    for exe, results in times.items():
+        if baseline is not None:
+            print(f'compiler={exe}')
+        for n, values in results.items():
+            wall = statistics.median(values)
+            print(f'servers={n} wall_ms={wall:.2f} modules_per_sec={len(batch)*1000/wall:.2f}'
+                  f' speedup={statistics.median(results[1])/wall:.2f}x trials_ms='
+                  + ','.join(f'{v:.2f}' for v in values))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", type=Path, default=Path("build/bootstrap/stage3"))
+    parser.add_argument("--baseline", type=Path, help="another compatible compiler executable")
     parser.add_argument("--workers", type=positive, nargs="+", default=[1, 2, 3, 4])
     parser.add_argument("--samples", type=positive, default=5)
     args = parser.parse_args()
@@ -93,4 +108,9 @@ if __name__ == '__main__':
         parser.error("provide distinct worker counts including one as the baseline")
     if max(args.workers) > len(MODULES):
         parser.error("worker count exceeds the number of independent modules")
-    benchmark(args.stage.resolve(strict=True), args.workers, args.samples)
+    stage = args.stage.resolve(strict=True)
+    if args.baseline is not None:
+        args.baseline = args.baseline.resolve(strict=True)
+        if args.baseline == (stage / 'cinch').resolve():
+            parser.error("provide a different baseline compiler")
+    benchmark(stage, args.workers, args.samples, args.baseline)
