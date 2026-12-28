@@ -54,7 +54,7 @@ export safe-load-u8, safe-store-u8, safe-load-u16-le, safe-store-u16-le
 export safe-load-u32-le, safe-store-u32-le, safe-load-u64-le, safe-store-u64-le
 export ColBuilder, cbuild-empty, cbuild-with-capacity, cbuild-length, cbuild-length-keep,
   cbuild-is-empty
-export cbuild-get-or-keep, cbuild-push, cbuild-push-only, cbuild-set, freeze-col
+export cbuild-get-or-keep, cbuild-push, cbuild-push-only, cbuild-set, cbuild-to-packed, freeze-col
 export FrozenCol, fcol-empty, fcol-from-packed, fcol-to-packed, fcol-length, fcol-is-empty
 export fcol-byte-length, fcol-get, fcol-get-or, fcol-slice, fcol-raw-bytes
 export DenseCol, dcol-empty, dcol-with-capacity, dcol-length, dcol-is-empty
@@ -550,6 +550,12 @@ cbuild-set builder k val = case builder of
           storable-poke buf (wrapping-u64-to-i64 (wrapping-mul-u64 i stride)) val
         else ()
     in MkColBuilder buf len cap
+
+-- | Transfer exclusive storage to a persistent column, retaining spare
+-- capacity. Subsequent writes use the usual PackedCol copy-on-write checks.
+cbuild-to-packed: forall idx a. (ColBuilder idx a) %1 -> PackedCol idx a
+cbuild-to-packed b = case b of
+  MkColBuilder buf len cap -> MkPackedCol buf 0 len cap
 
 -- | Consume a linear `ColBuilder` in O(1) (zero copy) into an immutable
 -- `Share`-safe `FrozenCol`.
