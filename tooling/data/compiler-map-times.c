@@ -22,7 +22,27 @@ static int64_t now_ns(clockid_t id) {
     return ts.tv_sec * INT64_C(1000000000) + ts.tv_nsec;
 }
 
-int64_t __wrap_cinch_par_map_array(int64_t f, int64_t arr, int64_t cls) {
+#ifdef CINCH_MAP_TIMELINE
+// The interval before a map includes the preceding report's cost. The
+// constructor and destructor omit process startup and teardown outside C.
+static int64_t last_wall, last_cpu;
+
+__attribute__((constructor)) static void start_timeline(void) {
+    last_wall = now_ns(CLOCK_MONOTONIC);
+    last_cpu = now_ns(CLOCK_PROCESS_CPUTIME_ID);
+}
+
+static void interval(const char *site, int64_t begin, int64_t cpu,
+                     int64_t end, int64_t end_cpu) {
+    fprintf(stderr, "cinch-interval: %s %" PRId64 " %" PRId64 " %" PRId64 " %" PRId64 "\n",
+            site, begin - last_wall, cpu - last_cpu, end - begin, end_cpu - cpu);
+    last_wall = end;
+    last_cpu = end_cpu;
+}
+#endif
+
+static int64_t time_map(const char *site, int64_t f, int64_t arr, int64_t cls) {
+    (void)site;
     if (inside)
         return __real_cinch_par_map_array(f, arr, cls);
     long tid = syscall(SYS_gettid);
@@ -35,12 +55,31 @@ int64_t __wrap_cinch_par_map_array(int64_t f, int64_t arr, int64_t cls) {
     int64_t begin = now_ns(CLOCK_MONOTONIC);
     int64_t cpu = now_ns(CLOCK_PROCESS_CPUTIME_ID);
     int64_t result = __real_cinch_par_map_array(f, arr, cls);
-    cpu_ns += now_ns(CLOCK_PROCESS_CPUTIME_ID) - cpu;
-    wall_ns += now_ns(CLOCK_MONOTONIC) - begin;
+    int64_t end_cpu = now_ns(CLOCK_PROCESS_CPUTIME_ID);
+    int64_t end = now_ns(CLOCK_MONOTONIC);
+    cpu_ns += end_cpu - cpu;
+    wall_ns += end - begin;
+#ifdef CINCH_MAP_TIMELINE
+    interval(site, begin, cpu, end, end_cpu);
+#endif
     calls++;
     inside = 0;
     return result;
 }
+
+int64_t __wrap_cinch_par_map_array(int64_t f, int64_t arr, int64_t cls) {
+    return time_map("other", f, arr, cls);
+}
+
+#ifdef CINCH_MAP_TIMELINE
+// Each temporary object refers to its own shim. No unwinding, symbol
+// addresses or knowledge of the runtime closure layout is required.
+#define MAP_SITE(id, site) \
+    int64_t cinch_map_site_##id(int64_t f, int64_t arr, int64_t cls) { \
+        return time_map(site, f, arr, cls); \
+    }
+#include "map-sites.h"
+#endif
 
 // Count only the separate allocation run. Unique in-capacity appends can
 // bypass this runtime entry entirely. A replacement copies or moves the
@@ -67,6 +106,11 @@ int64_t __wrap_cinch_slots_ensure_unique(int64_t store, int64_t offset, int64_t 
 }
 
 __attribute__((destructor)) static void report_maps(void) {
+#ifdef CINCH_MAP_TIMELINE
+    int64_t wall = now_ns(CLOCK_MONOTONIC);
+    int64_t cpu = now_ns(CLOCK_PROCESS_CPUTIME_ID);
+    interval("end", wall, cpu, wall, cpu);
+#endif
     if (count_slots)
         fprintf(stderr, "cinch-slots: %" PRIu64 " %" PRIu64 "\n",
                 atomic_load(&replacements), atomic_load(&elements));

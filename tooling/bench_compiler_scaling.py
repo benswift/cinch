@@ -17,6 +17,11 @@ CPU time includes all workers, and its map wall time includes waiting.
 The probe's allocation run counts backing store replacements and the
 live elements moved or copied by cinch_slots_ensure_unique, including
 capacity growth. This counts elements, not bytes or unique allocations.
+
+Use --map-timeline for a per-module breakdown with objcopy. Before each
+outer map the gap includes all time since the preceding map, which may
+include other kinds of parallel work. The end row covers the final gap.
+Use --map-times alone to avoid the cost of logging each interval.
 """
 import argparse
 import json
@@ -170,7 +175,23 @@ def seed_inputs(root):
     (folds / "Main.cinch").write_text("\n".join(lines) + "\n")
 
 
-def build_map_probe(compiler, directory):
+def tag_map_sites(objects, directory):
+    # Local functions can lose their symbols during optimization. Give
+    # each calling shard a distinct target before the temporary relink.
+    sites = []
+    for i, obj in enumerate(objects):
+        if b"cinch_par_map_array\0" not in obj.read_bytes():
+            continue
+        tagged = directory / f"site-{i}.o"
+        subprocess.run(["objcopy", "--redefine-sym",
+                        f"cinch_par_map_array=cinch_map_site_{i}", obj, tagged], check=True)
+        objects[i] = tagged
+        module = obj.parent.parent.name.replace("__", "/") if obj.parent.name.startswith("objects.") else "other"
+        sites.append(f"MAP_SITE({i}, {json.dumps(module)})\n")
+    (directory / "map-sites.h").write_text("".join(sites))
+
+
+def build_map_probe(compiler, directory, *, timeline=False):
     """Relink a modular bootstrap stage temporarily, keeping the stage untouched."""
     stage = compiler.parent
     if compiler.name != "cinch" or not (stage / "link-objects.json").is_file():
@@ -178,11 +199,16 @@ def build_map_probe(compiler, directory):
     link = json.loads((stage / "link-objects.json").read_text())
     base = json.loads((stage / "base-objects.json").read_text())
     directory.mkdir()
+    objects = [stage / obj for obj in link["objects"]]
+    flags = []
+    if timeline:
+        tag_map_sites(objects, directory)
+        flags = ["-DCINCH_MAP_TIMELINE", "-I", directory]
     probe = directory / "cinch"
     (directory / "base.cpk").symlink_to(stage / "base.cpk")
     subprocess.run([
         os.environ.get("CINCH_CLANG", "clang"), "-O2", "-no-pie", "-Wl,--gc-sections",
-        *(stage / obj for obj in link["objects"]),
+        *flags, *objects,
         Path(__file__).with_name("data") / "compiler-map-times.c",
         "-Wl,--wrap=cinch_par_map_array", "-Wl,--wrap=cinch_slots_ensure_unique",
         base["object"], base["runtime_archive"],
@@ -191,7 +217,7 @@ def build_map_probe(compiler, directory):
     return probe
 
 
-def run(compiler, directory, mode, instrument, workers=None, *, map_times=False):
+def run(compiler, directory, mode, instrument, workers=None, *, map_times=False, intervals=None):
     env = os.environ.copy()
     options = []
     if workers is not None:
@@ -227,6 +253,12 @@ def run(compiler, directory, mode, instrument, workers=None, *, map_times=False)
         if not match:
             raise RuntimeError(f"missing parMap timing report from {compiler}")
         calls, map_ns, cpu_ns = map(int, match.groups())
+        if intervals is not None:
+            rows = re.findall(r"^cinch-interval: (\S+) (\d+) (\d+) (\d+) (\d+)$",
+                              result.stderr, re.MULTILINE)
+            if rows and (len(rows) != calls + 1 or rows[-1][0] != "end"):
+                raise RuntimeError(f"incomplete parMap timeline from {compiler}")
+            intervals.append(rows)
         # Subtract within each sample before taking medians. Outside time
         # includes process startup, teardown and other forms of parallelism.
         return (*elapsed, calls, map_ns / 1e6, cpu_ns / 1e6,
@@ -247,6 +279,20 @@ def run(compiler, directory, mode, instrument, workers=None, *, map_times=False)
     return stats.groups(), output
 
 
+def print_intervals(samples):
+    if not any(samples):
+        return
+    sites = [row[0] for row in samples[0]]
+    if any([row[0] for row in sample] != sites for sample in samples[1:]):
+        print("    map order varied across samples, skipping interval medians")
+        return
+    for site, rows in zip(sites, zip(*samples)):
+        _, *columns = zip(*rows)
+        gap, gap_cpu, wall, cpu = (statistics.median(map(int, col)) / 1e6 for col in columns)
+        detail = "" if site == "end" else f" map_ms={wall:.2f} map_cpu_ms={cpu:.2f}"
+        print(f"    {site} gap_ms={gap:.2f} gap_cpu_ms={gap_cpu:.2f}{detail}", flush=True)
+
+
 def compare(configs, directory, mode, samples, probes):
     counts = {}
     slot_counts = {}
@@ -265,6 +311,7 @@ def compare(configs, directory, mode, samples, probes):
                                f"compared with {configs[0]}")
         counts[compiler, workers] = stats
     timings = {config: [] for config in configs}
+    intervals = {config: [] for config in configs}
     for i in range(samples):
         # Reverse each pair and rotate its starting point so three or more
         # configurations don't always leave the same worker count in the middle.
@@ -273,7 +320,7 @@ def compare(configs, directory, mode, samples, probes):
         for compiler, workers in (order if i % 2 == 0 else reversed(order)):
             timings[compiler, workers].append(run(
                 probes.get(compiler, compiler), directory, mode, False, workers,
-                map_times=compiler in probes))
+                map_times=compiler in probes, intervals=intervals[compiler, workers]))
     medians = {k: tuple(map(statistics.median, zip(*v))) for k, v in timings.items()}
     for compiler, workers in configs:
         blocks, size, peak = counts[compiler, workers]
@@ -290,6 +337,7 @@ def compare(configs, directory, mode, samples, probes):
             label += f" speedup={medians[compiler, 1][0] / wall:.2f}x"
         print(f"  {compiler}{label} wall_ms={wall:.2f} cpu_ms={cpu:.2f} "
               f"blocks={blocks} bytes={size} peak={peak}{detail}", flush=True)
+        print_intervals(intervals[compiler, workers])
 
 
 def positive(value):
@@ -306,6 +354,8 @@ def main():
                         help="generate seed workloads for separate profiling")
     parser.add_argument("--map-times", action="store_true",
                         help="time a relinked Linux stage inside and outside outer parMap calls")
+    parser.add_argument("--map-timeline", action="store_true",
+                        help="include outer map sites and intervening gaps (implies --map-times, needs objcopy)")
     parser.add_argument("--workers", nargs="+", type=positive,
                         help="set both --jobs and CINCH_THREADS for each worker count")
     parser.add_argument("--case", choices=["all", "ir", "fanout", "layout", "nested"], default="all",
@@ -323,6 +373,8 @@ def main():
             return
     if not args.compilers:
         parser.error("provide a self-hosted compiler or --write-seed-inputs")
+    if args.map_timeline:
+        args.map_times = True
     if args.map_times and sys.platform != "linux":
         parser.error("--map-times requires Linux with linker --wrap support")
     compilers = [path.resolve(strict=True) for path in args.compilers]
@@ -335,7 +387,7 @@ def main():
         probes = {}
         if args.map_times:
             for i, compiler in enumerate(compilers):
-                probes[compiler] = build_map_probe(compiler, directory / f"probe-{i}")
+                probes[compiler] = build_map_probe(compiler, directory / f"probe-{i}", timeline=args.map_timeline)
 
         def layouts():
             for values in sorted({0, 1, args.types // 2, args.types}):
