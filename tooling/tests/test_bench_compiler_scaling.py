@@ -67,6 +67,8 @@ class MapTimeline(unittest.TestCase):
             types = "#include <stdint.h>\ntypedef int64_t word;\n"
             (stage / "runtime.c").write_text(types + """
                 extern word nested(void);
+                word cinch_bytes_ensure_unique(word a) { return a == 5 ? a : a + 1; }
+                word cinch_bytes_len(word a) { return 10 * a; }
                 word cinch_par_map_array(word a, word b, word c) { return 100*a+10*b+c; }
                 word cinch_par_tabulate(word a, word b, word c) { return 100*a+10*b+c; }
                 word cinch_par_both(word a, word b, word c) { return 100*a+10*b+c+nested(); }
@@ -76,8 +78,12 @@ class MapTimeline(unittest.TestCase):
                 extern word cinch_par_map_array(word, word, word);
                 extern word cinch_par_tabulate(word, word, word);
                 extern word cinch_par_both(word, word, word);
+                extern word cinch_bytes_ensure_unique(word);
                 word nested(void) { return cinch_par_map_array(3,5,7); }
                 int main(void) {
+                    if (cinch_bytes_ensure_unique(5) != 5 ||
+                        cinch_bytes_ensure_unique(3) != 4 ||
+                        cinch_bytes_ensure_unique(6) != 7) return 1;
                     return cinch_par_tabulate(2,3,7) != 237 ||
                            cinch_par_both(8,4,6) != 1203 ||
                            cinch_par_map_array(2,3,4) != 234;
@@ -91,7 +97,13 @@ class MapTimeline(unittest.TestCase):
             ]:
                 probe = bench.build_map_probe(stage / "cinch", stage / str(parallel),
                                               timeline=not parallel, parallel=parallel)
-                result = subprocess.run([probe], capture_output=True, text=True, check=True)
+                env = os.environ.copy()
+                env.pop("CINCH_ALLOC_STATS", None)
+                result = subprocess.run([probe], capture_output=True, text=True, check=True, env=env)
+                self.assertNotIn("cinch-bytes:", result.stderr)
+                counted = subprocess.run([probe], capture_output=True, text=True, check=True,
+                                         env={**env, "CINCH_ALLOC_STATS": "1"})
+                self.assertIn("cinch-bytes: 2 110", counted.stderr.splitlines())
                 self.assertEqual([line.split()[1] for line in result.stderr.splitlines()
                                   if line.startswith("cinch-interval:")], sites + ["end"])
                 self.assertIn(f"cinch-maps: {len(sites)} ", result.stderr)

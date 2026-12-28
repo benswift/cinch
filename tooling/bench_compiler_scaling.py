@@ -16,7 +16,8 @@ must pass the same leak checks and emit identical artifacts. Its process
 CPU time includes all workers, and its map wall time includes waiting.
 The probe's allocation run counts backing store replacements and the
 live elements moved or copied by cinch_slots_ensure_unique, including
-capacity growth. This counts elements, not bytes or unique allocations.
+capacity growth. It also reports how many times cinch_bytes_ensure_unique
+copied a buffer and the cumulative bytes copied, excluding explicit growth.
 
 Use --map-timeline for a per-module breakdown with objcopy. Before each
 outer map the gap includes all time since the preceding map, which may
@@ -225,6 +226,7 @@ def build_map_probe(compiler, directory, *, timeline=False, parallel=False):
         *flags, *objects,
         Path(__file__).with_name("data") / "compiler-map-times.c",
         "-Wl,--wrap=cinch_par_map_array", "-Wl,--wrap=cinch_slots_ensure_unique",
+        "-Wl,--wrap=cinch_bytes_ensure_unique",
         base["object"], base["runtime_archive"],
         "-o", probe, "-ldl", "-lpthread", "-lm",
     ], check=True)
@@ -289,7 +291,10 @@ def run(compiler, directory, mode, instrument, workers=None, *, map_times=False,
         slots = re.search(r"^cinch-slots: (\d+) (\d+)$", result.stderr, re.MULTILINE)
         if not slots:
             raise RuntimeError(f"missing slot replacement report from {compiler}")
-        return slots.groups(), output
+        copies = re.search(r"^cinch-bytes: (\d+) (\d+)$", result.stderr, re.MULTILINE)
+        if not copies:
+            raise RuntimeError(f"missing buffer copy report from {compiler}")
+        return slots.groups() + copies.groups(), output
     return stats.groups(), output
 
 
@@ -310,13 +315,13 @@ def print_intervals(samples, *, parallel=False):
 
 def compare(configs, directory, mode, samples, probes, *, parallel=False):
     counts = {}
-    slot_counts = {}
+    copy_counts = {}
     for compiler, workers in configs:
         stats, output = run(compiler, directory, mode, True, workers)
         if compiler in probes:
-            slots, probe_output = run(probes[compiler], directory, mode, True, workers,
-                                      map_times=True)
-            slot_counts[compiler, workers] = slots
+            copies, probe_output = run(probes[compiler], directory, mode, True, workers,
+                                       map_times=True)
+            copy_counts[compiler, workers] = copies
             if probe_output != output:
                 raise RuntimeError(f"{mode} probe output differs for {compiler} workers={workers}")
         if not counts:
@@ -343,12 +348,13 @@ def compare(configs, directory, mode, samples, probes, *, parallel=False):
         detail = ""
         if maps:
             calls, inside, inside_cpu, outside, outside_cpu = maps
-            replacements, elements = slot_counts[compiler, workers]
+            replacements, elements, buffers, copied = copy_counts[compiler, workers]
             metric = "parallel" if parallel else "map"
             count = "parallel_calls" if parallel else "maps"
             detail = (f" {count}={calls:g} {metric}_ms={inside:.2f} {metric}_cpu_ms={inside_cpu:.2f}"
                       f" outside_ms={outside:.2f} outside_cpu_ms={outside_cpu:.2f}"
-                      f" slot_replacements={replacements} slot_elements={elements}")
+                      f" slot_replacements={replacements} slot_elements={elements}"
+                      f" cow_buffers={buffers} cow_bytes={copied}")
         label = "" if workers is None else f" workers={workers}"
         if workers is not None and (compiler, 1) in medians:
             label += f" speedup={medians[compiler, 1][0] / wall:.2f}x"

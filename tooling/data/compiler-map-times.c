@@ -90,23 +90,39 @@ int64_t cinch_par_tabulate(int64_t, int64_t, int64_t);
 // Count only the separate allocation run. Unique in-capacity appends can
 // bypass this runtime entry entirely. A replacement copies or moves the
 // live range, including the case of a legitimate capacity increase.
-static int count_slots;
+static int count_copies;
 static _Atomic uint64_t replacements, elements;
 
-__attribute__((constructor)) static void setup_slots(void) {
-    count_slots = getenv("CINCH_ALLOC_STATS") != NULL;
+__attribute__((constructor)) static void setup_counters(void) {
+    count_copies = getenv("CINCH_ALLOC_STATS") != NULL;
 }
 
 int64_t __real_cinch_slots_ensure_unique(int64_t, int64_t, int64_t, int64_t);
 
 int64_t __wrap_cinch_slots_ensure_unique(int64_t store, int64_t offset, int64_t length,
                                          int64_t capacity) {
-    if (!count_slots)
+    if (!count_copies)
         return __real_cinch_slots_ensure_unique(store, offset, length, capacity);
     int64_t result = __real_cinch_slots_ensure_unique(store, offset, length, capacity);
     if (result != store) {
         atomic_fetch_add_explicit(&replacements, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&elements, length, memory_order_relaxed);
+    }
+    return result;
+}
+
+// This entry consumes its input. Only inspect the live result, whose
+// length is the number of bytes copied on a replacement. Explicit
+// capacity growth uses a separate copy and is outside this counter.
+static _Atomic uint64_t byte_copies, copied_bytes;
+int64_t __real_cinch_bytes_ensure_unique(int64_t);
+int64_t cinch_bytes_len(int64_t);
+
+int64_t __wrap_cinch_bytes_ensure_unique(int64_t store) {
+    int64_t result = __real_cinch_bytes_ensure_unique(store);
+    if (count_copies && result != store) {
+        atomic_fetch_add_explicit(&byte_copies, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&copied_bytes, cinch_bytes_len(result), memory_order_relaxed);
     }
     return result;
 }
@@ -117,9 +133,12 @@ __attribute__((destructor)) static void report_maps(void) {
     int64_t cpu = now_ns(CLOCK_PROCESS_CPUTIME_ID);
     interval("end", wall, cpu, wall, cpu);
 #endif
-    if (count_slots)
+    if (count_copies) {
         fprintf(stderr, "cinch-slots: %" PRIu64 " %" PRIu64 "\n",
                 atomic_load(&replacements), atomic_load(&elements));
+        fprintf(stderr, "cinch-bytes: %" PRIu64 " %" PRIu64 "\n",
+                atomic_load(&byte_copies), atomic_load(&copied_bytes));
+    }
     fprintf(stderr, "cinch-maps: %" PRId64 " %" PRId64 " %" PRId64 "\n",
             calls, wall_ns, cpu_ns);
 }
