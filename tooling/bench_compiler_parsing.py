@@ -41,9 +41,14 @@ def bundle(files):
 
 
 def probe_sources(files):
+    source = Path(__file__).with_name("data").joinpath("parser-benchmark.cinch").read_bytes()
+    return source_closure(files, "Main.cinch", source)
+
+
+def source_closure(files, entry, source):
     # Only follow imports in the frozen source snapshot. The remaining
     # standard library modules come from the stage's base interfaces.
-    sources = {"Main.cinch": Path(__file__).with_name("data").joinpath("parser-benchmark.cinch").read_bytes()}
+    sources = {entry: source}
     pending = list(sources.values())
     while pending:
         for module in re.findall(rb"^import ([a-zA-Z0-9_/-]+)", pending.pop(), re.MULTILINE):
