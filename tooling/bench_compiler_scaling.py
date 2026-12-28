@@ -2,7 +2,9 @@
 """Compare self-hosted compiler builds on generated, standalone modules.
 
 Example: python3 tooling/bench_compiler_scaling.py old/cinch new/cinch
-The timed samples alternate compiler order. A separate instrumented run
+To measure scaling through IR emission, run
+python3 tooling/bench_compiler_scaling.py build/bootstrap/stage3/cinch --workers 1 2 4 --case ir
+The timed samples alternate configuration order. A separate instrumented run
 counts allocations, checks for leaks and compares packed interfaces and IR.
 """
 import argparse
@@ -83,7 +85,7 @@ def representation_module(families):
     # applies, so increasing the rule count measures unrelated lookups too.
     lines = ["module Main", "  data Boxed a", "    | Wrap: a -> Boxed a"]
     for i in range(families):
-        lines.extend([f"  type family P{i} a {{", f"    P{i} Int = Int;", f"    P{i} _ = Bool;", "  }"])
+        lines.extend([f"  type family P{i} a where {{", f"    P{i} Int = Int;", f"    P{i} _ = Bool;", "  }"])
     ty = "P0 Int" if families else "Int"
     value, pattern = "42", "x"
     for _ in range(8):
@@ -140,8 +142,12 @@ def seed_inputs(root):
     (folds / "Main.cinch").write_text("\n".join(lines) + "\n")
 
 
-def run(compiler, directory, mode, instrument):
+def run(compiler, directory, mode, instrument, workers=None):
     env = os.environ.copy()
+    options = []
+    if workers is not None:
+        env["CINCH_THREADS"] = str(workers)
+        options = ["--jobs", str(workers)]
     for flag in ("CINCH_ALLOC_STATS", "CINCH_LEAK_CHECK"):
         if instrument:
             env[flag] = "1"
@@ -154,7 +160,7 @@ def run(compiler, directory, mode, instrument):
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     start = time.perf_counter()
     result = subprocess.run(
-        [compiler, mode, "Main.cinch", "out"], cwd=directory, env=env,
+        [compiler, mode, *options, "Main.cinch", "out"], cwd=directory, env=env,
         capture_output=True, text=True,
     )
     wall = time.perf_counter() - start
@@ -177,17 +183,32 @@ def run(compiler, directory, mode, instrument):
     return stats.groups(), output
 
 
-def compare(compilers, directory, mode, samples):
-    counts, outputs = zip(*(run(c, directory, mode, True) for c in compilers))
-    if len(set(outputs)) != 1:
-        raise RuntimeError(f"{mode} output bytes differ between compilers")
-    timings = {c: [] for c in compilers}
+def compare(configs, directory, mode, samples):
+    counts = {}
+    for compiler, workers in configs:
+        stats, output = run(compiler, directory, mode, True, workers)
+        if not counts:
+            reference = output
+        elif output != reference:
+            raise RuntimeError(f"{mode} output differs for {compiler} workers={workers} "
+                               f"compared with {configs[0]}")
+        counts[compiler, workers] = stats
+    timings = {config: [] for config in configs}
     for i in range(samples):
-        for compiler in (compilers if i % 2 == 0 else reversed(compilers)):
-            timings[compiler].append(run(compiler, directory, mode, False))
-    for compiler, (blocks, size, peak) in zip(compilers, counts):
-        wall, cpu = map(statistics.median, zip(*timings[compiler]))
-        print(f"  {compiler} wall_ms={wall:.2f} cpu_ms={cpu:.2f} "
+        # Reverse each pair and rotate its starting point so three or more
+        # configurations don't always leave the same worker count in the middle.
+        offset = (i // 2) % len(configs) if len(configs) > 2 else 0
+        order = configs[offset:] + configs[:offset]
+        for compiler, workers in (order if i % 2 == 0 else reversed(order)):
+            timings[compiler, workers].append(run(compiler, directory, mode, False, workers))
+    medians = {k: tuple(map(statistics.median, zip(*v))) for k, v in timings.items()}
+    for compiler, workers in configs:
+        blocks, size, peak = counts[compiler, workers]
+        wall, cpu = medians[compiler, workers]
+        label = "" if workers is None else f" workers={workers}"
+        if workers is not None and (compiler, 1) in medians:
+            label += f" speedup={medians[compiler, 1][0] / wall:.2f}x"
+        print(f"  {compiler}{label} wall_ms={wall:.2f} cpu_ms={cpu:.2f} "
               f"blocks={blocks} bytes={size} peak={peak}", flush=True)
 
 
@@ -203,6 +224,10 @@ def main():
     parser.add_argument("compilers", nargs="*", type=Path)
     parser.add_argument("--write-seed-inputs", type=Path, metavar="NEW_DIRECTORY",
                         help="generate seed workloads for separate profiling")
+    parser.add_argument("--workers", nargs="+", type=positive,
+                        help="set both --jobs and CINCH_THREADS for each worker count")
+    parser.add_argument("--case", choices=["all", "ir", "nested"], default="all",
+                        help="select the full suite, wide and typed IR emission, or nested Boxed chains")
     parser.add_argument("--samples", type=positive, default=5)
     parser.add_argument("--widths", nargs="+", type=positive, default=[256, 512, 1024])
     parser.add_argument("--array-size", type=positive, default=67108865)
@@ -217,34 +242,46 @@ def main():
     if not args.compilers:
         parser.error("provide a self-hosted compiler or --write-seed-inputs")
     compilers = [path.resolve(strict=True) for path in args.compilers]
+    configs = [(c, n) for c in compilers for n in (args.workers or [None])]
+    if len(set(configs)) != len(configs):
+        parser.error("provide distinct compiler paths and worker counts")
     with tempfile.TemporaryDirectory() as work:
         directory = Path(work)
         source = directory / "Main.cinch"
+
+        def nested():
+            for families in (0, args.families):
+                source.write_text(representation_module(families))
+                print(f"{families} type families, 64 functions --emit-ir-only", flush=True)
+                compare(configs, directory, "--emit-ir-only", args.samples)
+
+        if args.case == "nested":
+            nested()
+            return
         for count in args.widths:
             source.write_text(wide_module(count))
-            for mode in ("--check", "--emit-interfaces"):
+            for mode in (["--emit-ir-only"] if args.case == "ir" else ["--check", "--emit-interfaces"]):
                 print(f"{count} functions {mode}", flush=True)
-                compare(compilers, directory, mode, args.samples)
+                compare(configs, directory, mode, args.samples)
         source.write_text(backend_module(args.types))
         print(f"{args.types} data types --emit-ir-only", flush=True)
-        compare(compilers, directory, "--emit-ir-only", args.samples)
+        compare(configs, directory, "--emit-ir-only", args.samples)
+        if args.case == "ir":
+            return
         for values in sorted({0, 1, args.types // 2, args.types}):
             source.write_text(layout_module(args.types, values))
             print(f"{values} of {args.types} records by value --emit-ir-only", flush=True)
-            compare(compilers, directory, "--emit-ir-only", args.samples)
-        for families in (0, args.families):
-            source.write_text(representation_module(families))
-            print(f"{families} type families, 64 workers --emit-ir-only", flush=True)
-            compare(compilers, directory, "--emit-ir-only", args.samples)
+            compare(configs, directory, "--emit-ir-only", args.samples)
+        nested()
         for eligible in (True, False):
             source.write_text(forwarding_module(args.branches, eligible))
             print(f"{args.branches} branches, CSR eligible={eligible} --emit-ir-only", flush=True)
-            compare(compilers, directory, "--emit-ir-only", args.samples)
+            compare(configs, directory, "--emit-ir-only", args.samples)
             if (b"Main.f4#csr" in (directory / "out").read_bytes()) != eligible:
                 raise RuntimeError("unexpected register return for forwarding workload")
         source.write_text(array_module(args.array_size))
         print(f"{args.array_size} array elements --emit-interfaces", flush=True)
-        compare(compilers, directory, "--emit-interfaces", args.samples)
+        compare(configs, directory, "--emit-interfaces", args.samples)
 
 
 if __name__ == "__main__":
