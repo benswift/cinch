@@ -4,6 +4,8 @@
 Example: python3 tooling/bench_compiler_scaling.py old/cinch new/cinch
 To measure scaling through IR emission, run
 python3 tooling/bench_compiler_scaling.py build/bootstrap/stage3/cinch --workers 1 2 4 --case ir
+Use --case fanout --types 640 to make the typed functions independent
+and call all of them directly from main.
 The timed samples alternate configuration order. A separate instrumented run
 counts allocations, checks for leaks and compares packed interfaces and IR.
 
@@ -55,16 +57,31 @@ def array_module(count):
 """
 
 
-def backend_module(count):
+def backend_module(count, *, fanout=False):
     # Force reachable workers with distinct nominal argument types.
     lines = ["module Main"]
     for i in range(count):
         lines.extend([f"  data Tag{i}", f"    | Tag{i}: Int -> Tag{i}"])
     for i in range(count):
-        body = "x" if i == 0 else f"f{i-1} (Tag{i-1} x)"
+        if fanout:
+            body = f"x + {i}"
+        else:
+            body = "x" if i == 0 else f"f{i-1} (Tag{i-1} x)"
         lines.extend(["  #[inline(never)]", f"  f{i}: Tag{i} -> Int",
                       f"  f{i} t = case t of", f"    Tag{i} x -> {body}"])
-    lines.extend(["  main: Int", f"  main = f{count-1} (Tag{count-1} 1)"])
+    if fanout:
+        # Keep expression depth logarithmic. Each call reaches a different
+        # noinline body, so one demand frontier can spread across workers.
+        def total(start, end):
+            if end - start == 1:
+                return f"f{start} (Tag{start} {start})"
+            mid = (start + end) // 2
+            return f"({total(start, mid)} + {total(mid, end)})"
+
+        root = total(0, count)
+    else:
+        root = f"f{count-1} (Tag{count-1} 1)"
+    lines.extend(["  main: Int", f"  main = {root}"])
     return "\n".join(lines) + "\n"
 
 
@@ -276,8 +293,8 @@ def main():
                         help="time a relinked Linux stage inside and outside outer parMap calls")
     parser.add_argument("--workers", nargs="+", type=positive,
                         help="set both --jobs and CINCH_THREADS for each worker count")
-    parser.add_argument("--case", choices=["all", "ir", "nested"], default="all",
-                        help="select the full suite, wide and typed IR emission, or nested Boxed chains")
+    parser.add_argument("--case", choices=["all", "ir", "fanout", "nested"], default="all",
+                        help="select the full suite, wide and typed IR, independent calls, or nested Boxed chains")
     parser.add_argument("--samples", type=positive, default=5)
     parser.add_argument("--widths", nargs="+", type=positive, default=[256, 512, 1024])
     parser.add_argument("--array-size", type=positive, default=67108865)
@@ -314,6 +331,16 @@ def main():
         if args.case == "nested":
             nested()
             return
+        if args.case in ("fanout", "all"):
+            source.write_text(backend_module(args.types, fanout=True))
+            print(f"{args.types} independent calls --emit-ir-only", flush=True)
+            compare(configs, directory, "--emit-ir-only", args.samples, probes)
+            workers = set(re.findall(rb'^define .*@"cinch\.typed\.m\.Main\.f(\d+)[#"]',
+                                     (directory / "out").read_bytes(), re.MULTILINE))
+            if len(workers) != args.types:
+                raise RuntimeError(f"expected {args.types} distinct functions, got {len(workers)}")
+            if args.case == "fanout":
+                return
         for count in args.widths:
             source.write_text(wide_module(count))
             for mode in (["--emit-ir-only"] if args.case == "ir" else ["--check", "--emit-interfaces"]):
