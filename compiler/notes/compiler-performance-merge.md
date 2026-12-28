@@ -1431,3 +1431,68 @@ in `stage4_soa`, `type_multiplicities`, `structural_dependencies`,
 `perceus_reuse_elision`, `borrow_inference` and `perceus_coalesce_moves`.
 For each of the six export and typed inputs above, one and four workers
 both produced the original IR with zero leaks.
+
+## Ruling out inherited proof holes
+
+A CPU profile led from `core-definition-typed-contracts-closed` to
+`core-source-proof-status`. The latter walks transitive dependencies,
+including erased witnesses. Repeating that search for every root of a
+chain revisits the same prefixes. Only `Some True` changes the contract
+checker selected here. `None` and `Some False` both require strict checking.
+
+`TotalCoreSources` now records whether any indexed definition might
+contain a proof `todo`. Compute the bit during indexing and extension,
+and preserve a positive result across duplicates and replacements.
+This adds a local inspection when a definition enters the index. It can
+leave a false positive after replacement, which costs a search. The
+root itself still needs inspection because it can be outside the index.
+An empty index bit skips only the search for inherited assumptions.
+The strict checker, structural authorization and proof audits still run
+where required. The bit carries no authority and stays out of packages.
+
+### Proof checks and timing
+
+The N-1 rebuild of `c4b63dde1` from `93cb6214b` passed layout, smokes,
+interface and changed-source checks and produced byte-identical Stage 2
+and Stage 3 executables. Stage 3 rebuilt 461 modules and reused 474
+objects. Peak RSS was 2.40 GiB and aggregate CPU was 852 seconds. Both
+exceeded the stored limits. The changed-source probe peaked at 2.85 GiB.
+The build used four jobs on Linux without PGO and overlapped other tests.
+
+The new forwarding regression passed on both the seed and Stage 3. It
+counts the original obligation once even when two more lemmas forward
+it. The seed also lists the forwarding lemmas. A separate invalid use
+of the assumed lemma in a refinement constructor was refused by both
+Stage 3 revisions.
+
+The six Stage 3 proof suites passed 20 of 26 tests. All 12 erased-term
+cases, structural dependencies and the proof-term scope test passed.
+The remaining failures also occurred before the change.
+
+* Three `gradual_todo` tests failed on a refinement witness, resolution
+  of `Proof`, and the position of the JPL profile annotation. Both
+  compilers gave the same diagnostics.
+* `bootstrap_source_proofs` rejected a returned byte-comparison proof.
+  The other test's driver could not resolve `elaboration-core`. Compiling
+  that entry directly against the same interface layers with both
+  executables reproduced the missing name.
+* The `bootstrap_proof_arrows` executable exited 13 for an empty nonce.
+  Rebuilding the fixture with the old compiler and the compiler sources
+  from `93cb6214b` also produced exit 13.
+
+Using the two IR benchmark commands above, the typed chain's median
+fell from 1,763 to 839 ms at one worker and from 1,250 to 833 ms at
+four. Allocations dropped from 33,916,069 to 13,009,203 blocks and
+from 1.428 GB to 0.761 GB at one worker. The output was byte-identical
+and the leak checks passed. The wide export control was noisy. Its
+one-worker median increased from 401 to 449 ms and its four-worker
+median fell from 587 to 396 ms. The reduction in allocated blocks for
+exports was only 1.1%.
+
+The typed chain now spent 19 ms inside three outer maps and 807 ms
+outside at four workers in a separate five-sample run. Outside the
+maps it consumed 813 ms of CPU. The avoided walks had been running in
+parallel. Although both configurations are faster, the four-worker
+speedup over one worker fell from 1.41× to 1.01×. A chain also puts
+one body in each successive dependency wave and one new worker in
+each successive code generation frontier.
