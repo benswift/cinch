@@ -400,10 +400,6 @@ replace-metas pairs ty = transform-type ReplaceMeta pairs ty
 -- The rigid opening of a term annotation has only non-value parameters.
 substitute-bound: list/List (Nat, UType) -> UType -> UType
 substitute-bound pairs ty = substitute pairs ty
-substitute-requirements: list/List (Nat, UType) -> list/List Requirement -> list/List Requirement
-substitute-requirements pairs rs = case pairs of
-  [] -> rs
-  other -> substitute-requirements-nonempty pairs rs
 substitute-requirements-nonempty: list/List (Nat, UType) -> list/List Requirement -> list/List Requirement
 substitute-requirements-nonempty pairs rs = case rs of
   [] -> []
@@ -420,11 +416,20 @@ skolemize: Scheme -> Store -> (UType, Store)
 skolemize sc st = case open-scheme True sc st of (ty, pairs, next-store) -> (ty, next-store)
 open-scheme: Bool -> Scheme -> Store -> (UType, list/List (Nat, UType), Store)
 open-scheme rigid sc st = case scheme-requirements sc of
-  [] -> case open-qualified rigid sc st of (ty, requirements, pairs, next-store) -> (ty, pairs, next-store)
+  [] -> case scheme-params sc of
+    [] -> (scheme-body sc, [], st)
+    qs -> case instantiate-params rigid qs st of
+      (pairs, next-store) -> (transform-type-nonempty ReplaceBound pairs (scheme-body sc), pairs, next-store)
   other -> (UError, [], add-error (Span 0 0 1 1) "qualified scheme needs evidence-aware instantiation" st)
 open-qualified: Bool -> Scheme -> Store -> (UType, list/List Requirement, list/List (Nat, UType), Store)
-open-qualified rigid sc st = case instantiate-params rigid (scheme-params sc) st of
-  (pairs, next-store) -> (substitute pairs (scheme-body sc), substitute-requirements pairs (scheme-requirements sc), pairs, next-store)
+-- A monomorphic use can share the body and evidence requirements as-is.
+-- Quantified uses always need fresh identities in this store.
+open-qualified rigid sc st = case scheme-params sc of
+  [] -> (scheme-body sc, scheme-requirements sc, [], st)
+  qs -> case instantiate-params rigid qs st of
+    (pairs, next-store) ->
+      (transform-type-nonempty ReplaceBound pairs (scheme-body sc),
+       substitute-requirements-nonempty pairs (scheme-requirements sc), pairs, next-store)
 
 generalized: Bool -> Nat -> list/List Nat -> list/List Nat -> Nat -> Store -> (list/List Quant, list/List (Nat, UType))
 generalized current level blocked ids next st = case ids of

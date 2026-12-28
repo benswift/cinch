@@ -1551,16 +1551,19 @@ instantiate-ordered rigid qs earlier st = case qs of
     Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map ->
       let kind = case earlier of [] -> q.kind; other -> if kind-is-ground (q.kind) then q.kind else transform-kind ReplaceBound earlier (q.kind) in
       let (ty, next-store) = if rigid then (URigid next (q.name) level kind, Store label (next + 1) level cells errors numbers in-law depth fams proms epoch origins fam-map) else fresh-meta kind st in
-      case instantiate-ordered rigid rest ((q.id, ty) : earlier) next-store of
-        (pairs, final-store) -> ((q.id, ty) : pairs, final-store)
+      -- Share the binding with later dependent kinds. The last binder
+      -- needs neither a temporary environment nor an empty recursive call.
+      let binding = (q.id, ty) in
+      case rest of
+        [] -> ([binding], next-store)
+        _ : _ -> case instantiate-ordered rigid rest (binding : earlier) next-store of
+          (pairs, final-store) -> (binding : pairs, final-store)
 same-quant-kinds: list/List Quant -> list/List Quant -> Bool
 same-quant-kinds qs rs = case qs of
   [] -> case rs of [] -> True; other -> False
   q : more -> case rs of
     r : rest -> kind-equal (q.kind) (r.kind) && same-quant-kinds more rest
     [] -> False
--- Rename the binders `from` to `to` positionally: alpha-equivalence of
--- two polytypes reads both bodies over one set of binder ids.
 index-shape: UType -> IndexTerm -> Bool
 index-shape carrier value = case value of
   ICharacter c -> same-shape carrier (UCon "Char" KType)
