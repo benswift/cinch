@@ -13,6 +13,9 @@ With --map-times, timings come from a temporary relink of each Linux
 bootstrap stage. Counts still come from the supplied compiler. The probe
 must pass the same leak checks and emit identical artifacts. Its process
 CPU time includes all workers, and its map wall time includes waiting.
+The probe's allocation run counts backing store replacements and the
+live elements moved or copied by cinch_slots_ensure_unique, including
+capacity growth. This counts elements, not bytes or unique allocations.
 """
 import argparse
 import json
@@ -180,7 +183,8 @@ def build_map_probe(compiler, directory):
         os.environ.get("CINCH_CLANG", "clang"), "-O2", "-no-pie", "-Wl,--gc-sections",
         *(stage / obj for obj in link["objects"]),
         Path(__file__).with_name("data") / "compiler-map-times.c",
-        "-Wl,--wrap=cinch_par_map_array", base["object"], base["runtime_archive"],
+        "-Wl,--wrap=cinch_par_map_array", "-Wl,--wrap=cinch_slots_ensure_unique",
+        base["object"], base["runtime_archive"],
         "-o", probe, "-ldl", "-lpthread", "-lm",
     ], check=True)
     return probe
@@ -234,15 +238,23 @@ def run(compiler, directory, mode, instrument, workers=None, *, map_times=False)
     output = artifact.read_bytes() if mode != "--check" else None
     if output == b"":
         raise RuntimeError(f"empty output from {compiler}")
+    if map_times:
+        slots = re.search(r"^cinch-slots: (\d+) (\d+)$", result.stderr, re.MULTILINE)
+        if not slots:
+            raise RuntimeError(f"missing slot replacement report from {compiler}")
+        return slots.groups(), output
     return stats.groups(), output
 
 
 def compare(configs, directory, mode, samples, probes):
     counts = {}
+    slot_counts = {}
     for compiler, workers in configs:
         stats, output = run(compiler, directory, mode, True, workers)
         if compiler in probes:
-            _, probe_output = run(probes[compiler], directory, mode, True, workers)
+            slots, probe_output = run(probes[compiler], directory, mode, True, workers,
+                                      map_times=True)
+            slot_counts[compiler, workers] = slots
             if probe_output != output:
                 raise RuntimeError(f"{mode} probe output differs for {compiler} workers={workers}")
         if not counts:
@@ -268,8 +280,10 @@ def compare(configs, directory, mode, samples, probes):
         detail = ""
         if maps:
             calls, inside, inside_cpu, outside, outside_cpu = maps
+            replacements, elements = slot_counts[compiler, workers]
             detail = (f" maps={calls:g} map_ms={inside:.2f} map_cpu_ms={inside_cpu:.2f}"
-                      f" outside_ms={outside:.2f} outside_cpu_ms={outside_cpu:.2f}")
+                      f" outside_ms={outside:.2f} outside_cpu_ms={outside_cpu:.2f}"
+                      f" slot_replacements={replacements} slot_elements={elements}")
         label = "" if workers is None else f" workers={workers}"
         if workers is not None and (compiler, 1) in medians:
             label += f" speedup={medians[compiler, 1][0] / wall:.2f}x"
