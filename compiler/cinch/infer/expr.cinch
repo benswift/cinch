@@ -1986,7 +1986,7 @@ record-initializers classes kinds families env locals declared fields st = case 
     None -> (env, [], add-error (expr-span expression) "record initializer has no declared field type" st)
     Some expected | record-proposition-type expected -> record-initializers classes kinds families env locals declared rest st
     Some expected -> (case check classes kinds families env locals expression expected st of
-      (value, checked) -> (case fresh-id (if store-error-count checked > store-error-count st then record-field-errors label st checked else checked) of
+      (value, checked) -> (case fresh-id (record-field-errors label st checked) of
         (id, ready) -> let name = record-local-name label in let sc = mono expected in
           (case let-binding (expr-span expression) env name sc id (ready.level) value ready of
             (binding, prepared) ->

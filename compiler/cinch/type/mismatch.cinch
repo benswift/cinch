@@ -26,9 +26,12 @@ export enrich-type-mismatch, mismatch-message-with, record-field-errors, render-
 -- this field, sharing the older log and leaving speculative mismatches lazy.
 record-field-errors: String -> Store -> Store -> Store
 record-field-errors field before after =
-  let added = store-error-count after - store-error-count before
-      log = after.errors
-  in Store { ..after, errors = ErrorLog { ..log, errors = mark-field field added (log.errors) } }
+  let prior = store-error-count before
+      current = store-error-count after
+  in if current <= prior then after else
+    let log = after.errors
+        errors = mark-field field (current - prior) (log.errors)
+    in Store { ..after, errors = ErrorLog { ..log, errors = errors } }
 
 mark-field: String -> Nat -> List StoreError -> List StoreError
 mark-field field count entries =
