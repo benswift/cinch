@@ -2265,3 +2265,192 @@ children can run in parallel.
 * All 21 profiler importer and benchmark harness tests passed.
 * All 20 tests passed on Stage 3 across `stage4_soa`,
   `perceus_coalesce_moves` and `perceus_reuse_elision`.
+
+## Lexing and parsing one large layout module
+
+The CPU profile for the 1,280-function fanout case put parsing in
+the long interval before the body checker. The outer-call timeline
+showed no parser map there. A file starting with `module Main` and
+containing data types, inline hints and cases missed both existing
+shortcuts. Splitting declarations after lexing left most of the cost
+on one core. In a four-worker trial the parser took 79 ms against
+80 ms on fanout and 71 ms against 63 ms on the typed chain. We
+dropped that version.
+
+### What can run independently
+
+* Try a single named layout module of at least 64 KiB with members
+  indented by spaces. The header has to fit on its own first line.
+  Exclude imports, exports, masked source and common markers of
+  syntax with state that might carry across a cut.
+* Look for the next declaration at the body's original indentation.
+  Give the preceding range the spaces up to that token so its EOF
+  has the right byte offset. The next lexer starts at the beginning
+  of that same line. Its first real token must have the expected
+  column and offset. A candidate cut alone proves nothing.
+* A single worker parses the body directly. With more workers,
+  target two ranges per worker with a minimum target of 24 KiB.
+  Schedule the ranges on the existing work-stealing pool with
+  `parMap`. Each worker lexes and parses a range with the file's
+  operator scope. It must consume the block through EOF, balance
+  parentheses and return only supported declarations.
+* Reassemble results in source order. Local parser history detects
+  conflicting hints within one range. If a target appears more than
+  once after the join, retry the whole file to distinguish duplicates
+  from independent hint families. Every failed check delegates to
+  the ordinary parser, which keeps charge of diagnostics.
+
+### Measuring parallel calls
+
+On Linux with `objcopy`, use the temporary relink to time the
+outer calls on the initiating thread. It counts nested or stolen
+work inside the enclosing interval. A gap can also contain work
+that doesn't use any of the three primitives. CPU time is for the
+whole process.
+
+```sh
+python3 tooling/bench_compiler_scaling.py build/bootstrap/stage3/cinch \
+  --case fanout --types 1280 --workers 1 4 --samples 5 --parallel-timeline
+```
+
+The same probe helped rule out another change. Running frame
+safety alongside reverse-index construction and initial borrow
+analysis gave 50 ms CPU in 30 ms wall time inside `parBoth`.
+The four-worker instrumented compile went from 879 to 937 ms.
+The prototype gave mixed results on smaller cases and was dropped.
+
+### Where the CPU samples went
+
+We used the existing CPU importer and differential flamegraph viewer
+on eight four-worker runs per build. The frame-pointer builds differed
+only in `cinch/parse/plain`. Each produced the reference IR. The first
+interval covers the entire time before the body checker, including
+the parser workers. Later intervals start after the previous outer
+map returns. Here each stack contributes once to every subsystem it
+contains, so the counts overlap. These are sample counts, not times.
+
+| Interval and subsystem | Base | Updated |
+| --- | ---: | ---: |
+| Before body inference, all stacks | 620 | 550 |
+| Parsing | 230 | 111 |
+| Name resolution | 134 | 153 |
+| Declaration planning | 72 | 75 |
+| Before runtime emission, all stacks | 523 | 593 |
+| ANF | 229 | 260 |
+
+The fraction of samples with parser frames fell from 37% to 20%.
+Name resolution and ANF are both still prominent. Sampling overlapped
+bootstrap work. Use the separate elapsed-time tests below to compare
+speed, and use the profiles to locate work.
+
+### Reproducing the workload
+
+For parser comparisons save a probe with `--save-probe` on the
+baseline checkout first. Both versions use the same generator as
+the whole compiler harness.
+
+```sh
+PYTHONPATH=tooling python3 -c \
+  'import bench_compiler_scaling as b; print(b.backend_module(1280, fanout=True), end="")' > /tmp/fanout.cinch
+python3 tooling/bench_compiler_parsing.py --source /tmp/fanout.cinch \
+  --workers 1 2 4 --samples 11 --phase-times --baseline /tmp/previous-probe
+python3 tooling/bench_compiler_scaling.py /tmp/previous/cinch build/bootstrap/stage3/cinch \
+  --case fanout --types 1280 --workers 1 4 --samples 7
+```
+
+### Results
+
+Compare `e676e2384` with `5e05ab319` on Linux with a four-CPU
+quota. Times are medians in milliseconds. Alternate executable
+order and reverse worker order on successive parser trials. The
+parser probe checks module names and spans. It times the parse
+separately from process startup and tree reclamation. The first
+four rows use 11 trials per configuration and the controls use five.
+
+| Parser input | Base 1 | Base 4 | Updated 1 | Updated 2 | Updated 4 | Updated 1 to 4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 640 independent functions | 39.26 | 42.39 | 24.47 | 20.02 | 10.94 | 2.24× |
+| 1,280 independent functions | 75.23 | 72.67 | 50.53 | 32.28 | 21.65 | 2.33× |
+| 2,560 independent functions | 160.28 | 156.30 | 102.01 | 85.61 | 54.43 | 1.87× |
+| 1,280 functions in a chain | 60.25 | 72.47 | 37.93 | 27.11 | 21.39 | 1.77× |
+| 12,000 functions without a module header | 194.19 | 86.58 | 201.80 | 109.05 | 79.42 | 2.54× |
+| 464-module compiler bundle | 4,528.90 | 1,511.11 | 4,211.70 | 2,371.84 | 1,576.09 | 2.67× |
+
+On the 1,280-function case the four-worker improvement against the
+previous parser is 3.36×. Of that gain, a factor of 2.33 comes from
+using four workers instead of one on the new parser. The middle half
+of its four-worker times fell between 18.6 and 22.6 ms, compared with
+70.7 to 77.7 ms on the previous parser. Tree teardown stayed small at
+1.44 ms with four workers, up from 1.26 ms.
+
+The leak-checked parser run for this input allocated 980,908 blocks
+at one worker and 997,980 at four, down from about 1.50 million in
+both configurations. With four workers, allocated bytes fell from
+40.48 MB to 29.53 MB and peak live bytes from 11.27 MB to 6.61 MB.
+Private worker inputs and the hint check still cost allocations.
+
+Both controls had mixed timings. On the same 16.46 MB compiler
+bundle, the updated four-worker median was 4.3% slower. The middle
+half of those five samples spanned 1,342 to 1,625 ms against 1,481 to
+1,847 ms before. The allocation counts matched exactly at each tested
+worker count. The bundle already distributes source sections across
+workers and bypasses the new path for individual files.
+
+The whole compiler measures cold `--emit-ir-only` processes.
+The independent cases use seven trials, the others five.
+Timings exclude the additional allocation and leak checks.
+
+| Whole compile | Base 1 | Base 4 | Updated 1 | Updated 4 |
+| --- | ---: | ---: | ---: | ---: |
+| 640 independent functions | 435.49 | 370.94 | 346.43 | 362.86 |
+| 1,280 independent functions | 996.36 | 844.61 | 706.98 | 719.51 |
+| 640 functions in a chain | 287.02 | 304.20 | 300.68 | 256.01 |
+| 640 exports | 306.03 | 279.69 | 308.50 | 273.37 |
+
+Because the whole-compile results varied, we repeated the
+1,280-function case with both binaries on the same tmpfs, identical
+base interfaces and affinity restricted to CPUs 0–3. The 13-trial
+medians below show smaller changes. The middle half of the four-worker
+times spanned 771–1,032 ms before and 723–986 ms after. The ranges
+overlap substantially. Both experiments put the new four-worker
+compile slightly behind its own one-worker result.
+
+| Whole compile, repeated | 1 worker | 2 workers | 4 workers |
+| --- | ---: | ---: | ---: |
+| Base | 796.49 | 814.22 | 833.29 |
+| Updated | 753.05 | 733.78 | 770.75 |
+
+In the separate five-trial instrumented run, the four-worker
+compiler now enters `cinch/parse/plain/parMap` before the body
+checker. The new interval took 27.8 ms wall and 73.1 ms CPU. Across
+six outer calls the median was 139 ms wall and 306 ms CPU. Outside
+them it was 884 ms wall and 878 ms CPU. Individual medians need not
+sum to the median total. This leaves long intervals averaging a
+single core, including 132 ms before body inference and 219 ms before
+parallel runtime emission.
+
+### Verification
+
+* The four-job N-1 bootstrap used the previous Stage 3 from
+  `e676e2384` without PGO. Stages 2 and 3 passed the smoke tests
+  and matched byte for byte. The emitted-interface and changed-source
+  checks passed. Stage 3 rebuilt 463 modules and reused 476 native
+  objects. The bootstrap exceeded its stored thresholds for Stage 3
+  CPU (1,051 s) and memory (2.40 GiB for both stages and 2.86 GiB
+  for the changed-source probe). Verification overlapped the
+  rebuild. The elapsed-time measurements above ran separately.
+* Compared 74 boundary inputs against the previous compiler at one
+  worker. The new build matched at one, two and four workers in exit
+  status, diagnostics, IR and interface bytes. There were 44 successes
+  and 30 refusals in each mode. A prototype accepted conflicting hints
+  across ranges. The repeated-target check restored the diagnostic.
+* The same comparisons on 892 standalone inputs at one and four
+  workers produced 248 successful IR outputs and 278 successful
+  interfaces. The other cases exercised diagnostics.
+* The seed needed a concrete `List U8` type for the marker check.
+  Its focused parser test then passed. Stage 3 passed all three
+  `bootstrap_parse` tests, including the new ordered layout and
+  duplicate-hint cases with leak checks at one, two and four workers.
+* All 24 profiler importer and benchmark tests passed. The native
+  probe test checks the three return values and excludes nested maps
+  when their enclosing fork is timed.
