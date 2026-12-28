@@ -18179,7 +18179,13 @@ impl CoreEmitter<'_, '_> {
                     || s.starts_with("data/table.total-from-rodata")
             }
             Core::Prim(PrimOp::Array { op: crate::arrays::ArrayOp::FromList, packed: None, .. }) => true,
-            Core::Ctor(_, _) => !args.is_empty(),
+            // RC treats a saturated non-nullary constructor as a fresh,
+            // writable allocation. That fact can flow through calls to an
+            // unchecked release in another unit. The release table records
+            // consumers, not allocation sites, so keep ordinary constructors
+            // writable whenever the program uses this optimization. Explicit
+            // static aggregates can still serialize their nested fields.
+            Core::Ctor(_, _) => !args.is_empty() && self.reg.unique_releases.is_empty(),
             _ => false,
         };
         if !is_target_call {

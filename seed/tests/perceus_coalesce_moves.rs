@@ -64,6 +64,12 @@ fn perceus_moves_and_coalesce_run_parity() {
 }
 
 #[test]
+fn constant_return_stays_writable_for_unchecked_reuse() {
+    let src = cinch_corpus::source("perceus_coalesce_moves", "constant_return");
+    assert_eq!(run_source(src).expect("run constant return"), 42);
+}
+
+#[test]
 fn shared_return_propagates_through_both_callers() {
     let src = cinch_corpus::source("perceus_coalesce_moves", "shared_return_diamond");
     assert_eq!(run_source(src).expect("run shared return diamond"), 42);
