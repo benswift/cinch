@@ -1478,11 +1478,17 @@ structural-core-reachable definitions gamma visiting self names found = case nam
 structural-core-register-function: HashMap String CoreDefinition -> StructuralFunction UType -> BodyBindings -> BodyBindings
 structural-core-register-function definitions function context =
   let dependencies = structural-core-register-functions definitions (structural-dependencies function) context in
-  case hash-map/lookup (structural-identity function) definitions of
-    Some definition -> case extend-structural-body (definition.name) (definition.scheme) (checked-structural-function function) dependencies of
-      Some checked -> checked
+  -- Registration is insert-only. Even a conflicting duplicate leaves
+  -- the existing binding intact. Visit its dependencies above because
+  -- the incoming graph may still supply a missing definition.
+  let name = structural-identity function in
+  case structural-binding name dependencies of
+    Some prior -> dependencies
+    None -> case hash-map/lookup name definitions of
+      Some definition -> case extend-structural-body (definition.name) (definition.scheme) (checked-structural-function function) dependencies of
+        Some checked -> checked
+        None -> dependencies
       None -> dependencies
-    None -> dependencies
 #[diverges]
 structural-core-register-functions: HashMap String CoreDefinition -> list/List (StructuralFunction UType) -> BodyBindings -> BodyBindings
 structural-core-register-functions definitions functions context = case functions of
