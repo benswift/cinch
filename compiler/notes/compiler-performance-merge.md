@@ -1496,3 +1496,251 @@ parallel. Although both configurations are faster, the four-worker
 speedup over one worker fell from 1.41× to 1.01×. A chain also puts
 one body in each successive dependency wave and one new worker in
 each successive code generation frontier.
+
+## Indexing function hints and building ANF child ranges
+
+### Parser history
+
+A large block of functions with `#[inline(never)]` repeatedly reached
+`prior-function-hint-matches` in CPU samples. Every attribute used to
+search the full reversed list of preceding declarations. For N functions
+with one hint and distinct names, the work grew quadratically.
+
+The parser now maintains a per-block map from owner to earlier hints.
+Only the entries for that owner need family classification. Hints from
+the same stack still check against one another before the stack enters
+the index. Inserting the actual declarations also covers hints synthesized
+by the parser, including those for query, hotpatch and static declarations.
+The reversed declaration list still determines order and recovery.
+Blocks with no hints pay for the history wrapper. A block that repeats
+the same name many times can still require long searches within that name.
+
+### ANF variable-length children
+
+The slow path of `cinch_slots_ensure_unique` was copying the live prefix
+of a growing array. Stack samples at the call associated most elements
+in the independent-call workload with the fold over `arraylist-push`.
+Dropping the registration table's second reference did not change the
+counts. Replacing the fold with a recursive push through `ExtraPool`
+actually increased the count from 24 to 33 million elements. Neither
+experiment was retained.
+
+During lowering, `AnfBuilder` now appends child IDs, binders and parameter
+triples to a consuming `ColBuilder U64 U64`. Lengths before and after the
+append give the range without counting the input list separately. No
+client reads these words until the slab is complete. At publication a
+single tabulation copies the live prefix to the existing persistent
+`ExtraPool`. This still costs one linear copy, temporarily holds both
+buffers and leaves the shared representation and its update rules intact.
+
+The Linux `--map-times` probe also counts backing store replacements in
+the separate allocation run. `slot_elements` sums live elements whenever
+the runtime returns a different backing pointer. It includes capacity
+growth and counts moves as well as copies. It excludes same-buffer
+moves and direct writes. Allocation bytes below include the entire
+compiler process, in decimal MB. A one-worker comparison using identical
+stage objects except for `cinch/anf/lower` gave these results.
+
+| 640 items | Elements before | Elements after | MB before | MB after |
+| --- | ---: | ---: | ---: | ---: |
+| Exports | 4,342,537 | 1,268,297 | 391.8 | 234.1 |
+| Typed chain | 13,178,182 | 3,345,866 | 761.5 | 446.2 |
+| Independent typed calls | 24,003,672 | 3,551,697 | 902.2 | 482.0 |
+
+The three pairs produced identical IR and reported zero leaks. Separate
+stack traces still showed copies in binding registration, symbol interning
+and ownership analysis. The check for persistent snapshots remains
+necessary in those paths.
+
+### Verification
+
+The parser and ANF changes each reached an N-1 fixed point. Each pair
+of Stage 2 and Stage 3 executables matched byte for byte. Compiler layout,
+smokes, the interface self-check and changed-source probes passed.
+The final Stage 3 build recompiled 462 modules and reused 475 native
+objects. At 922 CPU seconds and 2.42 GiB peak RSS it still exceeded
+the stored thresholds. The changed-source probe peaked at 2.86 GiB.
+These four-job Linux builds used no PGO. They overlapped other tests
+and are unsuitable for comparing wall times.
+
+All 28 Stage 3 cases in `bootstrap_parse`, `stage4_soa`, `unroll_hint`,
+`perceus_reuse_elision` and `perceus_coalesce_moves` passed. The ANF
+growth test exercises nested eight-argument calls, a tuple and case
+binders. Both the seed and Stage 3 returned 42 with no leaks.
+
+The additional `attributes` tests matching `hint` passed two of five on
+both the original and the new compiler. The new cross-declaration test
+passed on both and on the seed. Two older tests use unsupported
+clause-level `#[likely]` or `#[weight]` syntax. The third failed to find
+the LLVM definition for `Main.a`.
+
+A separate differential run used 203 files from the corpus as standalone
+inputs without loading base interfaces. It excluded templates and files
+importing compiler modules. Exit statuses, diagnostics and emitted bytes
+from the original compiler at one worker matched the new Stage 2 at one
+and four workers. Only 27 produced IR. This checks equivalence on those
+inputs, including refusals. It does not establish that all 203 programs
+passed their intended tests.
+
+### Measuring independent calls
+
+The typed chain exposes one callee at a time. The new `fanout` case
+makes every typed function directly reachable from a balanced sum in
+`main`. It checks that each distinct noinline body survived in the IR.
+This exposes work to both parallel inference and parallel emission.
+The root itself is larger, so the two workloads differ in total work.
+
+```sh
+for workload in ir fanout
+do
+  python3 tooling/bench_compiler_scaling.py "$before" "$proof" "$c" \
+    --case "$workload" --types 640 --widths 640 --workers 1 2 4 --samples 7
+  python3 tooling/bench_compiler_scaling.py "$c" --case "$workload" \
+    --types 640 --widths 640 --workers 1 2 4 --samples 5 --map-times
+done
+```
+
+Here `before` is the compiler from `93cb6214b`, `proof` includes the
+source index bit and `c` includes both the parser and ANF changes.
+Times are process wall medians in milliseconds, including startup and IR
+output and excluding Clang and linking. On a four-CPU Linux quota all
+nine configurations per workload produced identical IR with zero leaks.
+
+| 640 items and compiler | 1 worker | 2 workers | 4 workers | 1→4 speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Exports before | 406.26 | 358.56 | 366.24 | 1.11× |
+| Exports with proof change | 418.84 | 398.21 | 362.71 | 1.15× |
+| Exports final | 361.28 | 385.44 | 362.06 | 1.00× |
+| Typed chain before | 1,764.84 | 1,538.59 | 1,223.97 | 1.44× |
+| Typed chain with proof change | 841.77 | 808.50 | 838.49 | 1.00× |
+| Typed chain final | 780.83 | 771.95 | 808.06 | 0.97× |
+| Independent calls before | 879.03 | 929.31 | 932.95 | 0.94× |
+| Independent calls with proof change | 847.59 | 903.98 | 950.24 | 0.89× |
+| Independent calls final | 738.66 | 799.67 | 812.01 | 0.91× |
+
+The typed chain improved by 56% on one worker and 34% on four.
+Independent calls improved by 16% and 13%, respectively. Four workers
+still took 10% longer than one for independent calls. On exports the
+two-worker median rose 7% and the four-worker improvement was small
+relative to the variation between runs.
+
+The instrumented four-worker runs help explain the limit. The typed
+chain spent 20 ms inside outer maps and 713 ms outside them. Independent
+calls reached five maps, including body inference and IR emission. The
+five maps used 138 ms of CPU over 56 ms of wall time. Outside those maps
+the process used 759 ms of CPU over 741 ms of wall time. Even eliminating
+the measured map intervals entirely would save only about 7% on this
+workload if the other work stayed fixed. Time outside the maps includes
+other forms of concurrency. The CPU measurements indicate that this
+part of the run mostly used one core.
+
+### Isolated parser timing
+
+The parser probes used the same pinned runtime. The earlier probe came
+from the proof-only build, the later one from the final Stage 3. Each
+alternating pair read the same bytes and produced matching module names,
+order and source coordinates. Times are medians inside `parse-program`,
+excluding process startup and tree release.
+
+| Single module, 1 worker | Before (ms) | After (ms) | Faster pairs |
+| --- | ---: | ---: | ---: |
+| 640 exports | 16.0 | 13.9 | 8/9 |
+| 640 typed functions without hints | 26.6 | 20.9 | 7/9 |
+| 320 typed functions with hints | 35.0 | 15.2 | 9/9 |
+| 640 typed functions with hints | 119.7 | 32.2 | 9/9 |
+| 1,280 typed functions with hints | 396.2 | 76.7 | 9/9 |
+
+The typed inputs use `backend_module` from the IR driver, stripping
+the inline attribute lines for the control. Quadrupling the size with
+hints took 11.3× as long before and 5.0× after the change.
+
+| Bundle | 1 worker (ms) | 2 workers (ms) | 4 workers (ms) | Faster pairs at 4 |
+| --- | ---: | ---: | ---: | ---: |
+| 128 modules × 120 definitions | 226 → 262 | 147 → 149 | 120 → 143 | 3/5 |
+| Compiler and generated host | 4,879 → 4,414 | 2,622 → 2,602 | 1,778 → 1,985 | 2/5 |
+
+The compiler bundle contained 463 modules and 16,449,678 bytes. Its
+one-worker parse improved in all five pairs, but its four-worker median
+regressed 12%. The ranges at four workers overlapped substantially
+(1.57–2.68 s before and 1.40–2.40 s after). The new parser achieved
+2.22× speedup at four workers. Including startup and release, the
+parser process achieved 1.85×. The smaller balanced input also showed
+a regression at one worker in four of five pairs. These tests establish
+a gain on long blocks with hints and leave the general parallel result
+uncertain.
+
+### Runtime sensitivity
+
+The pinned Stage 3 checker slowed down markedly with more than one
+worker. Five samples of the `facts` case with 96 definitions gave median
+check times of 223, 667 and 645 ms at one, two and four workers.
+
+To isolate the runtime, relink the final Stage 3 objects in manifest
+order with the same base object. Using the pinned archive reproduced
+the bootstrap binary byte for byte. The other link used the release
+archive from `seed/runtime`. The two executables used the same
+`base.cpk`. The bootstrap pin remains unchanged.
+
+```sh
+node tooling/bench_compiler_checking.mjs --stage "$checkout_stage" \
+  --baseline "$pinned_stage/cinch" --case facts --count 96 \
+  --workers 1,2,4 --samples 7
+```
+
+This comparison uses `CINCH_THREADS` and `--time-check-types` with
+default compiler tuning. The seven alternating pairs per worker count
+gave the following medians.
+
+| Workers | Pinned check (ms) | Checkout check (ms) | Faster checks | Pinned wall (ms) | Checkout wall (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 229 | 224 | 3/7 | 567 | 589 |
+| 2 | 757 | 232 | 7/7 | 1,125 | 569 |
+| 4 | 768 | 189 | 7/7 | 1,128 | 520 |
+
+Replacing the runtime cut four-worker check time by 75%. This measures
+all runtime differences together. The checkout runtime itself achieved
+only 1.19× speedup from one to four workers in checking and 1.13× for
+the process. Package decoding alone still took 242 ms at four workers.
+
+For a second comparison, link two probes with
+`tooling/bench_compiler_parsing.py --map-times`, saving the pinned
+probe with `--save-probe` and passing it to `--baseline` on the run with
+`--runtime-archive seed/runtime/target/release/libcinchruntime.a`.
+Both used the same compiler sources, parser and base. Each cell gives
+the median parse time in milliseconds over five alternating pairs.
+
+| Input and runtime | 1 worker | 2 workers | 4 workers | 1→4 speedup |
+| --- | ---: | ---: | ---: | ---: |
+| 128 modules, pinned | 232 | 187 | 124 | 1.87× |
+| 128 modules, checkout | 230 | 184 | 110 | 2.09× |
+| Compiler bundle, pinned | 4,751 | 3,076 | 1,976 | 2.40× |
+| Compiler bundle, checkout | 4,757 | 2,787 | 1,600 | 2.97× |
+
+The checkout runtime won all five four-worker pairs on the compiler
+bundle and four of five on the smaller input. On the compiler bundle
+it won only two of five at both one and two workers. The four-worker
+map interval fell from 1,841 to 1,471 ms. The latter run still took
+69 ms before the map, 59 ms after and 263 ms releasing the parsed
+program. Including startup and teardown, process wall time with the
+checkout runtime fell from 5,046 to 1,922 ms (2.63×). The VM reports
+five logical CPUs across three L2 caches and a four-CPU quota. These
+ratios describe worker counts on this machine. Measuring physical
+core efficiency would require controlled placement on dedicated cores.
+
+For the 640 independent calls, seven alternating samples through IR
+emission gave 883, 855 and 929 ms on the pin versus 884, 842 and 924
+ms with the checkout runtime. Outputs matched and leak checks passed.
+The small differences here do not establish an improvement. The
+four-worker result was still slower than one worker with either runtime.
+
+A separate scratch build sampled instruction pointers outside the five
+outer maps using `ITIMER_PROF` and the Linux map wrapper. Ten four-worker
+compilations of the same input produced identical IR. Among 1,963 samples,
+26% landed in reference counting, including 12% in `release_graph`.
+String equality and list searches also stood out. One identifiable
+predicate was `mutation-selector-symbol`. The resolver scans every
+declaration for each exported binding, then scans the declarations again
+for opaque constructors. Most modules contain neither. This suggests
+indexing the two kinds of hidden symbol once per module. Instruction
+pointers alone cannot attribute the generic list and string operations
+to a specific caller.
