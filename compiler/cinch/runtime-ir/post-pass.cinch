@@ -64,7 +64,7 @@ import cinch/runtime-ir/tail (proof-worker-stages-named, source-tail-clauses)
 import cinch/runtime-ir/coalesce (coalesce-fn-ir)
 import cinch/runtime-ir/workers (dispatch-demand, workers)
 
-export apply-entry-with-linkage, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf
+export apply-entry-with-linkage, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf
 
 program-data: ProgramInfo -> list/List CoreData
 program-data info = case info.index-of of DataIndex datas types constructors unpacked vlayouts -> datas
@@ -253,6 +253,19 @@ bindings-have-concurrent-foreign bindings =
     Some abi -> is-concurrent-c-symbol ((abi.boundary).symbol)
     None -> False) bindings
 
+-- Root discovery asks word-class about opaque foreign pointers. It
+-- doesn't emit calls, inspect workers or propagate ISA requirements.
+-- Fold the original binding order to match the full index, which
+-- prepends each boundary while walking the reversed bindings.
+library-root-bindings: list/List CheckedBinding -> BindingIndex
+library-root-bindings bindings =
+  let pointers = foldr (\binding rest -> case checked-foreign-plan binding of
+        None -> rest
+        Some abi -> prepend-pointer-types abi rest) [] bindings
+      callable = CallableBindings hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty
+      foreigns = ForeignBindings hash-map/empty hash-map/empty pointers hash-map/empty
+  in BindingIndex callable foreigns None hash-map/empty empty-ownership-plan []
+
 index-bindings-and-anf: CheckedProgram -> list/List CoreDefinition -> (BindingIndex, AnfBundle)
 index-bindings-and-anf checked definitions =
   let elab = checked.elaboration
@@ -393,15 +406,16 @@ index-foreign-with-isa bindings index has-isa = case bindings of
           let pmask = prim-plan-isa-mask abi
               next-isa = if pmask /= 0 then hash-map/insert bname pmask isa-masks else isa-masks
               next-has = has-isa || pmask /= 0
-          in index-foreign-with-isa rest (ForeignBindings next (prepend-binding ((abi.boundary).symbol) abi symbols) (add-pointer-types ((abi.boundary).parameters) (add-pointer-type ((abi.boundary).result) pointers)) next-isa) next-has
+          in index-foreign-with-isa rest (ForeignBindings next (prepend-binding ((abi.boundary).symbol) abi symbols) (prepend-pointer-types abi pointers) next-isa) next-has
 propagate-foreign-isa-on-bundle: AnfBundle -> ForeignBindings -> ForeignBindings
 propagate-foreign-isa-on-bundle bundle fb = case fb of
   ForeignBindings names symbols pointers isa-seed ->
     ForeignBindings names symbols pointers (anf-propagate-foreign-isa-bundle bundle isa-seed)
 add-pointer-type: ForeignParameter -> list/List UType -> list/List UType
 add-pointer-type parameter tail = if parameter.class == "ptr" then (parameter.parameter-type) : tail else tail
-add-pointer-types: list/List ForeignParameter -> list/List UType -> list/List UType
-add-pointer-types params tail = foldr add-pointer-type tail params
+prepend-pointer-types: ForeignPlan -> list/List UType -> list/List UType
+prepend-pointer-types abi tail =
+  foldr add-pointer-type (add-pointer-type ((abi.boundary).result) tail) ((abi.boundary).parameters)
 
 with-tail-groups: HashMap String (Nat, Nat) -> ProgramInfo -> ProgramInfo
 with-tail-groups groups info = case info of
