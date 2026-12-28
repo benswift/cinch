@@ -507,8 +507,10 @@ fix-conflict sp name current seen = case seen of
 module-fix-errors: List Module -> List Error
 module-fix-errors = foldr (\m acc ->
   let ds = module-decls m
-  in duplicate-fixes (m: Module).span (declared-fixes ds) []
-    <> owner-fix-errors ds (operator-declarations ds) <> acc) []
+  in case declared-fixes ds of
+    [] -> acc
+    fixes -> duplicate-fixes (m: Module).span fixes []
+      <> owner-fix-errors ds (operator-declarations ds) <> acc) []
 
 owner-fix-errors: List Decl -> List String -> List Error
 owner-fix-errors ds declared = foldr (\d acc -> (case d of

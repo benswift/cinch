@@ -120,6 +120,11 @@ fn inline() {
 }
 
 #[test]
+fn literal_shape_domains_under_quantifiers_and_effects() {
+    run("quantified_and_effectful");
+}
+
+#[test]
 fn open() {
     run("open");
 }

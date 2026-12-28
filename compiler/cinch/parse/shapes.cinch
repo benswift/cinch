@@ -420,10 +420,35 @@ export-views ds functions =
 
 -- Only publish the flattened contract. Its empty declaration makes import
 -- selection and hiding follow the same rules as other public type names.
+-- With no aliases, only a literal shape in an arrow domain can
+-- introduce a view. A partial application can only drop leading arrows,
+-- so scanning the original signature also covers inferred signatures.
+-- Keep recovery types on the diagnostic path through domain-error.
+shape-domain: TypeExpr -> Bool
+shape-domain ty = case ty of
+  TForall _ _ body -> shape-domain body
+  TFun _ (TNamed _ "$shape" _ _) _ -> True
+  TFunEff _ (TNamed _ "$shape" _ _) _ _ -> True
+  TFun _ _ rest -> shape-domain rest
+  TFunEff _ _ _ rest -> shape-domain rest
+  TUnmodeled _ _ -> True
+  _ -> False
+
+needs-expansion: Decl -> Bool
+needs-expansion d = case d of
+  DSig _ name ty -> string-starts-with "$effects$" name || shape-domain ty
+  DRecord _ name _ fields ->
+    string-starts-with "$shape$" name || any (\pair -> fst pair == "..") fields
+  _ -> False
+
 expand-shapes: List Decl -> List Decl -> List Decl
-expand-shapes imported ds =
-  let hs = foldl headers (foldl headers (Headers [] []) imported) ds
-      aliases = filter-map (alias-contract ds hs) ds
+expand-shapes imported ds = case imported of
+  [] | not (any needs-expansion ds) -> ds
+  _ -> expand-with-headers (foldl headers (foldl headers (Headers [] []) imported) ds) ds
+
+expand-with-headers: Headers -> List Decl -> List Decl
+expand-with-headers hs ds =
+  let aliases = filter-map (alias-contract ds hs) ds
       markers = case aliases of
         [] -> []
         (first, _) : _ -> DSource (decl-span first) "#structural" (foldr JArr JArrEnd (map snd aliases)) : map fst aliases
