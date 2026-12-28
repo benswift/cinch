@@ -1267,3 +1267,167 @@ original and final Stage 3 binaries. Four existing Rust-only
 `structural_checked_source` tests stopped in seed termination checking,
 before their structural certificate assertions. The seed checker and
 those fixtures are unchanged.
+
+## Column construction and return ownership
+
+### Removing per-row copies
+
+A consuming arrow on `cbuild-push` did not stop callers from copying an
+unrestricted builder before calling it. The builder type itself now has
+multiplicity `%1`. Its constructor is private. The first write to an
+empty builder allocates fresh storage, and growth copies the live prefix.
+Writes with spare capacity go straight to the buffer. A temporary
+reference introduced by lowering can make a runtime reference count
+greater than one even when the caller has given up its last use.
+
+The distinction matters in ANF lowering and compaction. A diagnostic
+Linux link wrapped `cinch_bytes_ensure_unique` and counted the input
+length whenever the result pointer changed. These are cumulative bytes
+copied by that operation with one worker. They exclude explicit copies
+during capacity growth. Persistent `PackedCol` updates retain the check.
+
+| Input | Rows | Bytes before | Bytes with linear builders |
+| --- | ---: | ---: | ---: |
+| Exports | 160 | 58,304,236 | 2,107,508 |
+| Exports | 320 | 230,981,676 | 7,588,788 |
+| Exports | 640 | 919,478,956 | 28,688,948 |
+| Typed chain | 160 | 134,965,784 | 6,455,584 |
+| Typed chain | 320 | 537,087,064 | 24,886,624 |
+| Typed chain | 640 | 2,142,814,424 | 97,691,104 |
+
+The remaining copy volume still grows roughly fourfold when the input
+doubles. These measurements give no basis for dropping the persistent
+column checks. The growth test builds 4,097 rows, checks the first and
+last values, exercises both valid and out-of-bounds sets and verifies
+a live persistent snapshot. The self-hosted run has a 16 MiB allocation
+budget. A separate negative test tries to reuse a builder after freeze.
+
+### Propagating lost return uniqueness
+
+In a chain of calls that ends in a shared return, one function can
+lose its unique-return guarantee per round. The old ANF pass walked all
+survivors and rebuilt their symbol set every round. A CPU profile with
+private function names recovered from the linker map showed repeated
+visits to `node-is-unique-alloc-anf`.
+
+The first round still checks every candidate against the same optimistic
+set. After each round the pass clears rejected local symbols, preserves
+imported facts and uses the existing reverse call graph to queue callers.
+When several callees fail together a bitset deduplicates the next queue.
+A single rejection can reuse its caller list directly. Before publishing
+the result, a full pass validates survivors against the settled set.
+The 4,096-round limit still drops local guarantees on exhaustion.
+
+The shared-return test passes an argument through two calls that join
+at a conditional. The caller retains the original across an update.
+The test checks the result and requires a runtime uniqueness guard in
+the updater. An explicit non-inlined checksum function keeps partial
+evaluation from replacing the second read with a constant.
+
+Across the six inputs above, the old and new compilers emitted identical
+IR with zero leaks. On the typed chain, adding the worklist after the
+builder change reduced allocations from 41,481,687 to 33,916,069 blocks
+at 640 types. On the export case the extra queue bookkeeping increased
+allocations slightly, from 6,577,444 to 6,589,262 blocks.
+
+### Measuring scaling through IR emission
+
+Compare a snapshot of `931bc7fdc` with `d56e0fb83` on the same host.
+Keep `base.cpk` beside each executable. The second command needs
+the full stage directory, including its link manifest and object files.
+
+```sh
+c=build/bootstrap/stage3/cinch
+python3 tooling/bench_compiler_scaling.py "$before" "$c" --case ir \
+  --workers 1 2 4 --widths 640 --types 640 --samples 7
+python3 tooling/bench_compiler_scaling.py "$c" --case ir --map-times \
+  --workers 1 2 4 --widths 640 --types 640 --samples 5
+```
+
+On a four-CPU Linux quota, the first command measures median wall time
+in milliseconds from startup through writing LLVM IR. It excludes native compilation and
+linking. Runs alternate and rotate the compiler and worker order.
+Allocation and leak checks run separately and compare emitted bytes.
+
+| Input and revision | 1 worker | 2 workers | 4 workers | 1→4 speedup |
+| --- | ---: | ---: | ---: | ---: |
+| 640 exports before | 602.70 | 578.72 | 502.83 | 1.20× |
+| 640 exports after | 354.10 | 372.70 | 388.74 | 0.91× |
+| 640 typed calls before | 2,275.63 | 2,107.36 | 1,820.61 | 1.25× |
+| 640 typed calls after | 1,675.38 | 1,446.25 | 1,185.32 | 1.41× |
+
+At four workers the typed case took 35% less time and the export case
+took 23% less time than the previous compiler. The export case still
+finished fastest at one worker. Its four-worker median was 10% slower
+than the new single-worker result. Process timing varied between runs,
+so the smaller differences between job counts warrant repeated trials.
+
+The second command relinks the same stage objects with a Linux
+`--wrap=cinch_par_map_array` timer. It compares the probe's output with
+the original compiler's and checks both for leaks. It measures the first
+participant's outermost calls, including work on the initiating thread,
+stolen work and joins. CPU time covers the process. The script subtracts
+each sample's map interval before taking medians. Startup, teardown and
+any other concurrency remain in the outside interval.
+
+| Workers | Input | Map wall (ms) | Map CPU (ms) | Outside wall (ms) | Outside CPU (ms) |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2 | Exports | 47.68 | 82.19 | 307.98 | 307.46 |
+| 4 | Exports | 33.02 | 96.63 | 288.68 | 295.78 |
+| 2 | Typed chain | 632.23 | 1,239.33 | 741.26 | 744.23 |
+| 4 | Typed chain | 412.88 | 1,597.20 | 765.53 | 766.54 |
+
+The four-worker typed case averaged about 3.87 busy CPUs inside these
+calls and one outside. Increasing the worker count from two to four
+also increased CPU cost within the calls by 29%. CPU samples in the
+parallel checker repeatedly reached `core-source-proof-status` from
+`core-definition-typed-contracts-closed`. Investigate repeated walks of
+the same source dependencies before increasing the worker count.
+Single-worker compilation bypasses some maps entirely, so its intervals
+do not represent the same phase split.
+
+### Constructor reuse checks
+
+The expanded test run exposed two older reference counting problems.
+
+* A `; cinch.ctor` comment separated the last constructor store from a
+  drop. Treating the comment as a pure line lets the optimizer cancel a
+  retain and a drop across it. In `share-three-ways`, a batch of three
+  retains and a drop became a batch of two retains. Comparing the same
+  461 module IR files produced by the previous compiler and its first
+  self-rebuild, 353 differed. There were 3,618 fewer calls to
+  `cinch.typed.rc.dup*` and 2,149 fewer calls to `cinch.typed.rc.drop*`.
+  These counts are static call sites. Batching can reduce the number of
+  calls without removing the equivalent number of increments.
+* The Rust seed compiled a constant `Leaf 20` to an immortal read-only
+  block and passed it through several functions to an unchecked update.
+  The original executable faulted on the store. The seed records which
+  releases can skip the uniqueness check without retaining the origin
+  of every allocation. When that table is nonempty, direct non-nullary
+  constructors now retain writable storage. This conservative choice
+  can cost allocations elsewhere in a seed program. Explicit static
+  tables and their nested literals still use constant storage. The new
+  constant-return and shared-return tests both exit 42 and the seed's
+  static table IR test passes.
+* The affine ticket fixture now declares that `redeem` consumes its
+  argument. The borrow test stops its signed countdown at zero or
+  below so the termination checker can verify it. Both failures also
+  occurred with the original Stage 3 compiler.
+
+### Verification
+
+The N-1 self-hosted rebuild took one extra convergence pass after the
+generated reference counting instructions changed. The final Stage 2
+and Stage 3 executables matched byte for byte. Layout, smoke, interface
+and changed-source checks passed. The full Stage 3 build recompiled
+461 modules and 358 native objects. Its 1,143 CPU seconds and 2.43 GiB
+peak RSS exceeded the stored thresholds. The convergence pass reused
+461 modules and peaked at 2.52 GiB. The changed-source check peaked at
+2.87 GiB. This Linux build ran with four jobs without PGO alongside
+Rust tests. Its wall time is unsuitable for a speed comparison.
+
+All 856 Rust library tests passed. The final Stage 3 passed all 47 tests
+in `stage4_soa`, `type_multiplicities`, `structural_dependencies`,
+`perceus_reuse_elision`, `borrow_inference` and `perceus_coalesce_moves`.
+For each of the six export and typed inputs above, one and four workers
+both produced the original IR with zero leaks.
