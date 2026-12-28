@@ -235,7 +235,10 @@ classify-seg-item line =
   else case parse-rc-item line of
     Some item -> Some item
     None ->
-      if string-starts-with "  store " line && string-ends-with ", !tbaa !12" line then
+      -- Constructor comments have no effect on reference counts.
+      -- Keep the line in place while matching retains with later drops.
+      if string-starts-with "  ; cinch.ctor " line then Some (SegPure None line)
+      else if string-starts-with "  store " line && string-ends-with ", !tbaa !12" line then
         Some (SegStore line)
       else case parse-assign-parts line of
         Some (reg, rhs) ->
