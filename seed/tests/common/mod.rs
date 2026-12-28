@@ -164,15 +164,15 @@ fn epoch_module(directory: &Path) -> String {
     format!("export compiler-epoch\n\ncompiler-epoch: String\ncompiler-epoch = {epoch:?}\n")
 }
 
-fn host_module(directory: &Path) -> String {
+// Keep per-project identity in cinch/epoch, as in the bootstrap. Putting
+// the temporary directory's hash in cinch/host also invalidates every
+// transitive importer of cinch/target, even for an identical host.
+fn host_module() -> String {
     let host = TargetProfile::native();
-    // Each fixture compiler owns a separate project and output directory.
-    let epoch = cinch::interface::content_hash_bytes(directory.as_os_str().as_encoded_bytes());
     let mut source = String::new();
     for (name, value) in [
         ("host-triple", host.triple), ("host-os", host.os),
         ("host-arch", host.arch), ("host-libc", host.libc),
-        ("compiler-epoch", epoch),
     ] {
         source.push_str(&format!("{name}: String\n{name} = {value:?}\n"));
     }
@@ -268,7 +268,7 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
             continue;
         }
         let source = if module == "cinch/host" {
-            host_module(&dir)
+            host_module()
         } else if module == "cinch/epoch" {
             epoch_module(&dir)
         } else if matches!(module.as_str(), "cinch/runtime-abi" | "cinch/runtime-artifact") {
