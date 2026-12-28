@@ -570,15 +570,22 @@ join-row-flags left right = bit-or-u16 (row-structural-flags left) (row-structur
 -- Post-order UType -> TypeId interning (`child < parent`)
 -- ------------------------------------------------------------------
 
-intern-uarg-list: SymBuilder %1 -> TypeBuilder %1 -> UType -> List U64 -> U16 -> (SymBuilder, TypeBuilder, List U64, U16)
-intern-uarg-list syms pool cur acc flg = case cur of
+-- Finish the tuple here. Returning the builder beside the pending words
+-- would keep its old columns reachable across the final append.
+intern-tuple: SymBuilder %1 -> TypeBuilder %1 -> UType -> List U64 -> U16 -> (SymBuilder, TypeBuilder, TypeId)
+intern-tuple syms pool cur acc flg = case cur of
   UArg head tail ->
     let
       (syms1, pool1, hid) = type-builder-intern-utype syms pool head
       (after-hid, hid-row) = builder-row pool1 hid
       flg1 = bit-or-u16 flg (row-structural-flags hid-row)
-    in intern-uarg-list syms1 after-hid tail (Cons (u32-to-u64 (type-id-raw hid)) acc) flg1
-  _ -> (syms, pool, reverse acc, flg)
+    in intern-tuple syms1 after-hid tail (Cons (u32-to-u64 (type-id-raw hid)) acc) flg1
+  _ ->
+    let
+      (pool1, rng) = builder-push-range pool (reverse acc)
+      rep = if eq-u32 rng.len 0 then trep-word else trep-boxed
+      (pool2, tid) = builder-intern-row pool1 tpool-tag-tuple rep flg rng.start rng.len
+    in (syms, pool2, tid)
 
 type-builder-intern-utype: SymBuilder %1 -> TypeBuilder %1 -> UType -> (SymBuilder, TypeBuilder, TypeId)
 type-builder-intern-utype syms pool ty = case ty of
@@ -687,13 +694,7 @@ type-builder-intern-utype syms pool ty = case ty of
       flg = bit-or-u16 tflag-is-arrow (row-structural-flags iid-row)
       (pool2, tid) = builder-intern-row after-iid tpool-tag-usage iid-row.trow-rep flg (type-id-raw iid) 0
     in (syms1, pool2, tid)
-  UTuple spine ->
-    let
-      (syms1, pool1, ws, flg) = intern-uarg-list syms pool spine Nil 0
-      (pool2, rng) = builder-push-range pool1 ws
-      rep = if eq-u32 rng.len 0 then trep-word else trep-boxed
-      (pool3, tid) = builder-intern-row pool2 tpool-tag-tuple rep flg rng.start rng.len
-    in (syms1, pool3, tid)
+  UTuple spine -> intern-tuple syms pool spine Nil 0
   USigma _ _ fst snd ->
     let
       (syms1, pool1, fid) = type-builder-intern-utype syms pool fst

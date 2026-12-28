@@ -245,11 +245,10 @@ fn column_builder_is_consumed_by_freeze() {
     common::cleanup(&dir);
 }
 
-#[test]
-fn column_growth_preserves_rows_and_persistent_snapshots() {
-    let source = common::cinch_corpus::source("stage4_soa", "column_growth");
-    let dir = common::project("column_growth", &[("Main.cinch", source)]);
-    let exe = common::build_executable(&dir, "Main.cinch", "column_growth").unwrap();
+fn check_column_allocations(name: &str, budget: u64) {
+    let source = common::cinch_corpus::source("stage4_soa", name);
+    let dir = common::project(name, &[("Main.cinch", source)]);
+    let exe = common::build_executable(&dir, "Main.cinch", name).unwrap();
     let out = Command::new(exe)
         .env("CINCH_LEAK_CHECK", "1")
         .env("CINCH_ALLOC_STATS", "1")
@@ -259,16 +258,28 @@ fn column_growth_preserves_rows_and_persistent_snapshots() {
     assert_eq!(out.status.code(), Some(42), "{stderr}");
     assert!(stderr.contains("leaked=0"), "{stderr}");
     if common::external_frontend::configured().unwrap().is_some() {
-        // Copying even just the live prefix on 4096 U64 pushes costs 64 MiB.
-        // Leave room for compiler-generated boxes and dictionary dispatch.
-        let bytes = stderr.lines()
+        let bytes = stderr
+            .lines()
             .find(|line| line.starts_with("cinch-alloc:"))
             .and_then(|line| line.split_whitespace().find_map(|s| s.strip_prefix("bytes=")))
             .and_then(|s| s.parse::<u64>().ok())
             .expect("missing allocation count");
-        assert!(bytes < 16 * 1024 * 1024, "column copied on append: {stderr}");
+        assert!(bytes < budget, "{name} copied on append: {stderr}");
     }
     common::cleanup(&dir);
+}
+
+#[test]
+fn column_growth_preserves_rows_and_persistent_snapshots() {
+    // Copying even just the live prefix on 4096 U64 pushes costs 64 MiB.
+    check_column_allocations("column_growth", 16 * 1024 * 1024);
+}
+
+#[test]
+fn type_builder_preserves_ids_and_heads_across_growth_and_publication() {
+    // Copying the live rows and heads on 2048 pushes costs at least 40 MiB.
+    // Leave room for hash buckets, boxes and dictionary dispatch.
+    check_column_allocations("type_builder", 32 * 1024 * 1024);
 }
 
 #[test]
