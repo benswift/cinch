@@ -1327,8 +1327,19 @@ def-frame-borrow-unsafe w0 d =
   || (case csr-plan w0 d [] of Some _ -> True; None -> False)
   || (case ww-plan w0 d [] of Some _ -> True; None -> False)
 
-collect-frame-unsafe-defs: list/List CoreDefinition -> Writer -> HashMap String Bool -> HashMap String Bool
-collect-frame-unsafe-defs defs w0 acc = foldl (\acc d -> if def-frame-borrow-unsafe w0 d then hash-map/insert (d.name) True acc else acc) acc defs
+collect-frame-unsafe-defs: CompileTuning -> list/List CoreDefinition -> ProgramInfo -> HashMap String Bool
+collect-frame-unsafe-defs tuning defs info =
+  if tuning.workers == 1 || length-nat defs < 256 then
+    let w0 = empty-writer-with-plan info NoInline in
+    foldl (\acc d -> if def-frame-borrow-unsafe w0 d then hash-map/insert-str (d.name) True acc else acc) hash-map/empty defs
+  else
+    -- Share the read-only plan. Each batch owns its writer and returns
+    -- just the unsafe names, in definition order.
+    let chunks = parMap (\batch ->
+          let w0 = empty-writer-with-plan info NoInline in
+          list/filter-map (\d -> if def-frame-borrow-unsafe w0 d then Some (d.name) else None) batch)
+          (chunk-list 48 defs)
+    in foldl (\acc names -> foldl (\indexed name -> hash-map/insert-str name True indexed) acc names) hash-map/empty chunks
 
 
 -- None means a one-shot build. Some empty-unit-ir-cache starts a
@@ -1346,8 +1357,7 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
     planned-tails = plan-tail-groups definitions info
     new-tails = planned-tails.tail-groups
     imported-borrows = if allow-cross-def then program-imported-borrows planned-tails else empty-imported-borrows
-    w0 = empty-writer-with-plan planned-tails NoInline
-    frame-unsafe = if allow-cross-def then collect-frame-unsafe-defs definitions w0 hash-map/empty else hash-map/empty
+    frame-unsafe = if allow-cross-def then collect-frame-unsafe-defs tuning definitions planned-tails else hash-map/empty
     imported-unique = if allow-cross-mod then (case info.object of Some provider -> object-unique-fns provider; None -> hash-map/empty) else hash-map/empty
     anf-bundle = (case prebuilt-anf of Some b -> b; None -> anf-build-bundle definitions)
     anf-sum = anf-bundle.abun-summary
@@ -1447,7 +1457,12 @@ source-tail-graphs definitions arities graph reversed vertices = case definition
     case hash-map/lookup name arities of
       Some arity ->
         let edges = source-tail-clauses arities (d.clauses) in
-        source-tail-graphs rest arities (hash-map/insert name edges graph) (reverse-graph-edges name edges reversed) (name : vertices)
+        -- Keep every vertex for stable component numbering. A missing
+        -- adjacency list means no outgoing edges, including on replacement.
+        let next = case edges of
+              [] -> hash-map/delete-str name graph
+              _ -> hash-map/insert-str name edges graph in
+        source-tail-graphs rest arities next (reverse-graph-edges name edges reversed) (name : vertices)
       None -> source-tail-graphs rest arities graph reversed vertices
 
 tail-group-width: HashMap String Nat -> list/List String -> Nat
@@ -1472,7 +1487,8 @@ plan-tail-groups definitions info =
   let arities = source-tail-arities definitions (empty-writer info) in
   case source-tail-graphs definitions arities hash-map/empty hash-map/empty [] of
     (graph, reversed, vertices) ->
-      with-tail-groups (fold-graph-components graph reversed vertices (source-tail-group arities graph) hash-map/empty) info
+      if hash-map/is-empty graph then with-tail-groups hash-map/empty info
+      else with-tail-groups (fold-graph-components graph reversed vertices (source-tail-group arities graph) hash-map/empty) info
 
 -- The caller selects checked definitions and explicit Raw/Obj/TObj
 -- specializations. Every root and reached helper uses the same checked
