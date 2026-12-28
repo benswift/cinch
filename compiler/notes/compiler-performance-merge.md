@@ -3046,3 +3046,269 @@ On the combined build 38 of 40 Stage 3 tests passed across
   emitted identical `program.ll` bytes for this probe.
 
 These two baseline failures remain open.
+
+## Removing redundant ANF construction and column copies
+
+The object server used to construct an ANF bundle for library root discovery
+and discard it before emission. Root discovery needs opaque pointer types
+from the foreign ABI plans to classify values. It can collect those types
+in order without the worker table, ownership plans or ISA propagation.
+Emission still computes its full index on the actual definitions after
+specialization and inlining.
+
+In the optimizer, seven constant scratch columns now start with a single
+encoded row and copy the initialized prefix into the remaining storage.
+The last copy can be shorter. The identity remap uses a linear column
+builder. No mutation escapes the construction of the initial columns.
+
+### Profiles of a warmed object server
+
+These profiles cover a full object request for `cinch/parse/expr`,
+including checking, interface production and IR emission. The comparison
+is between `2461cec75` and `82c5e5e5e`. Both ran with four workers.
+
+* Across two requests including warmup and process setup and teardown,
+  the runtime recorded 225,564 byte-buffer replacements copying
+  3,698,419,448 bytes before and 18,270 copying 108,631,548 bytes after
+  (97.1% fewer bytes). Cumulative allocation fell from 6,190,846,691 to
+  2,461,620,151 bytes. Peak live allocation stayed at 270,826,069 bytes.
+  Both processes reported zero leaks.
+* Separate CPU profiles used frame pointers and gperftools at 997 Hz
+  for three requests after warmup. The compiler profiler and viewer
+  counted 1,995 and 1,782 samples. Of these, 1,129 and 896 had no
+  recognized parallel runtime frame. The counts below are inclusive
+  and can overlap. Concurrent verification was active during sampling.
+
+| Stack outside recognized parallel frames | Before | After |
+| --- | ---: | ---: |
+| ANF bundle construction | 194 | 50 |
+| ANF bundle under library root discovery | 95 | 0 |
+| Fast packed column push | 51 | 0 |
+| ANF ownership | 109 | 82 |
+| Termination and redundant divergence checking | 155 | 145 |
+| Interface export | 122 | 134 |
+
+Of the remaining 145 termination samples, 127 passed through
+`check-mutual-explicit` and 88 through `collect-calls-in-term`.
+A large mutually recursive group can dominate one module even when
+other groups can run independently. Independent proofs within the
+group are a candidate for parallel work, with diagnostics selected
+in the original group traversal order.
+
+### Reproducing the timings
+
+Keep the previous binary and build a modular Stage 3 from the same
+source used for the reference artifacts. On Linux, keep the modular
+object files beside a compiler when using the timeline probe.
+
+```sh
+ulimit -s 262144
+python3 tooling/bench_compiler_resident.py "$old" build/bootstrap/stage3/cinch \
+  --module cinch/parse/expr --workers 1 2 3 4 --samples 7
+python3 tooling/bench_compiler_resident.py --module cinch/parse/expr \
+  --workers 4 --samples 5 --parallel-timeline
+```
+
+The benchmark starts one resident server per configuration, warms each
+once, then rotates and reverses the order of sequential requests. Only
+the request and reply are timed. Every warmup and measured request must
+reproduce the reference IR and interface byte for byte. Shutdown must
+pass the leak check. The measurements used four available CPUs, with
+other compiler tests paused.
+
+| Module | Workers | Before ms | After ms | Change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| expr | 1 | 1,914.54 | 1,758.99 | -8.1% | 6/7 |
+| expr | 2 | 1,823.99 | 1,745.56 | -4.3% | 5/7 |
+| expr | 3 | 1,635.53 | 1,507.36 | -7.8% | 5/7 |
+| expr | 4 | 1,585.02 | 1,485.19 | -6.3% | 5/7 |
+| dictionary | 1 | 3,545.22 | 3,455.04 | -2.5% | 3/5 |
+| dictionary | 4 | 2,362.67 | 2,499.80 | +5.8% | 2/5 |
+| storable | 1 | 589.86 | 570.31 | -3.3% | 4/5 |
+| storable | 4 | 510.87 | 558.52 | +9.3% | 2/5 |
+
+The rows are medians, with the final column counting how many times
+the new compiler was faster in the same round. The parser module's
+one-to-four-worker speedup changed from 1.21× to 1.18×. Absolute time
+fell at every worker count, with the larger gain at one worker.
+
+At four workers both shorter comparisons changed direction on a repeat
+with nine samples and the build order reversed. Dictionary went from
+2,349 to 2,272 ms (6/9 pairs faster) and storable went from 400 to
+396 ms (5/9 faster). Neither shows a consistent four-worker gain.
+The synthetic 2,560-call fanout case also had mixed results. Over
+seven samples its median fell from 1,401 to 1,328 ms at one worker
+and rose from 1,234 to 1,290 ms at four.
+
+Separate instrumented runs, with five warm samples per build at four
+workers, showed the gap after the temporal Core checks and before
+the first runtime post-pass map shrinking from 648.46 to 497.99 ms.
+CPU time in that interval was 648.43 and 497.98 ms, respectively.
+The new median request took 1,386 ms with 508 ms inside outer parallel
+calls. The 498 ms gap alone still accounts for about 36% of that
+request. Intervals are medians and need not sum to the request median.
+
+### Verification
+
+The N-1 self-hosted bootstrap from `2461cec75` reached a fixed point.
+Stages 2 and 3 passed all three smokes and produced identical executables,
+463 IR files, 463 interface layers, 463 deltas and 30 root files.
+The emitted interface check and the changed-source rebuild also passed.
+The bootstrap reported higher resource usage than the stored baseline.
+Stage 2 peaked at 2.39 GiB with 73 modules compiled and 390 reused.
+Stage 3 compiled all 463 modules, reused 476 objects and recorded 333.9 s
+wall, 932.6 s CPU and 2.44 GiB peak RSS against reference values of
+412.4 s CPU and 1.08 GiB. The changed-source probe peaked at 2.91 GiB.
+Other tests ran during the bootstrap.
+
+The opaque pointer round trip, library ABI and cross-module dictionary
+fixtures produced identical IR and interfaces on the old compiler at
+one worker and the new compiler at one and four workers. All 26
+profiling and benchmark tooling tests passed.
+
+## Parallel proofs inside a recursive group
+
+The explicit termination checker used to put the entire group on
+one worker. With the complete group and hints already in hand,
+each member's check can read the same immutable environment. For
+groups of at least 16 fully annotated definitions, `2ccc334f3` uses
+the existing `parMap` scheduler and tuning for contiguous batches.
+Each batch returns its first failure. The parent chooses the first
+failure in the original group traversal order. No worker appends
+to the diagnostic store. Small groups, one-worker requests, mixed
+annotations and inferred descent retain their existing paths.
+
+The four-worker prototype beat the previous build in eight of nine
+paired requests for `cinch/parse/expr` (1,328 to 1,236 ms). The
+final code also skips counting group members when the worker budget
+is one. Between the two builds, the column fill loop was rewritten
+to expose its strictly growing prefix to termination checking. The
+test now covers overflowing row counts as well as a partial final copy,
+empty and singleton columns and snapshot isolation.
+
+The test for a 16-member cycle checks all decreases, one failure
+and three competing failures. The Rust seed and self-hosted compiler
+already have different traversal orders. With failures at members
+2, 7 and 10 the seed picked 2 and the previous self-hosted compiler
+picked 10. The shared regression uses members 0, 7 and 10, for which
+both pick 0. The independent object-server comparison retains the
+2, 7 and 10 case to check that self-hosted diagnostics stay identical.
+
+The bootstrap from the previous verified compiler (`82c5e5e5e`)
+also reached a fixed point with the parallel checks. Both stages
+passed the smoke tests. Both executables, all 463 IR files, interfaces
+and deltas, and all 30 root files were again identical. Checking against
+the emitted interfaces and the changed-source probe succeeded. The
+bootstrap still warned about CPU and memory against the stored baseline.
+Stage 2 peaked at 2.39 GiB (80 modules compiled, 383 reused). Stage 3
+compiled 463 modules, reused 476 objects, took 322.6 s wall and 903.5 s
+CPU, and peaked at 2.40 GiB. The changed-source probe peaked at
+2.86 GiB. These runs overlapped with additional tests.
+
+### Tests and module cache reuse
+
+A separate object-server check used cycles of 15, 16, 17 and 75 members.
+Each size had an accepted case, a refusal at the last member and a
+refusal with three bad edges. For these 12 inputs the baseline at
+one worker and the final compiler at one, two and four workers agreed
+on return status, IR, interfaces and diagnostics. All four servers
+reported zero leaks. The Rust seed passed the new test.
+
+The Stage 3 `stage4_soa` suite passed all 11 tests. The
+`sct_termination` suite passed 12 of 13 on both `2461cec75` and
+`2ccc334f3` using the same provider. Both rejected `tree-count`
+in `higher_order_map_and_foldr_structural_descent_pass_sct` because
+the checker could not establish descent through `foldr`. This open
+failure is in the check for a spec definition.
+
+Two runtime-library fixtures needed their IO entry arity corrected.
+The test cases now carry the source module names used by their roots,
+and the ABI test includes exported lent symbols in its exact public
+symbol set. Representation code 3 denotes a wide word. The ABI test
+requests an invalid physical shape and the worker test supplies two
+representation arguments to a unary worker. The emitters check for
+zero leaks, allowing immortal compiler constants. Both linked C callers
+still require zero live blocks, including immortals.
+
+The fixtures also exposed a cache invalidation problem in the test
+harness. A hash of the temporary project path was embedded in
+`cinch/host` as well as the separate `cinch/epoch` leaf. Comparing
+two ABI fixture directories, 171 out of 269 dependency keys changed,
+yet only `cinch/host` produced different IR. The harness now puts
+that hash only in `cinch/epoch`, matching the bootstrap's module split.
+Two worker-emitter fixtures with separate directories then matched all
+248 dependency keys and IR hashes. On the second build no dependency
+was checked and emitted again. These comparisons exclude the test
+entry, which is rebuilt. The production compiler already uses the
+separate epoch module. The final rerun also matched all 269 ABI
+dependency keys and IR hashes and passed both runtime-library tests,
+including their C callers. All 28 profiling and benchmark tests passed.
+
+One separate limitation surfaced while choosing the negative cases.
+The checked ABI emitter rejects class code 255 for the polymorphic
+identity root. The internal raw worker emitter interprets codes above
+3 as packed value layouts. Feeding it 255 directly produced a
+zero-byte layout with LLVM alignment 251, which is invalid. The
+raw worker test now exercises an arity mismatch with valid classes.
+Malformed packed layouts on this internal path remain unchecked.
+
+### Final paired runs
+
+A fresh comparison of `2461cec75` and `2ccc334f3` used seven warmed
+`cinch/parse/expr` requests per configuration, with the same frozen
+Stage 3 inputs and output checks as above.
+
+| Workers | Before ms | After ms | Change | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,990.64 | 1,868.92 | -6.1% | 5/7 |
+| 2 | 1,925.27 | 1,641.23 | -14.8% | 5/7 |
+| 3 | 1,839.40 | 1,521.45 | -17.3% | 7/7 |
+| 4 | 1,616.46 | 1,510.42 | -6.6% | 4/7 |
+
+One-to-four-worker speedup moved from 1.23× to 1.24×. The
+four-worker trials varied substantially and the final median was
+only 11 ms lower than at three workers. The speedup for this
+single object request is far from linear.
+
+A separate instrumented run measured 56.55 ms elapsed and 201.08 ms
+of CPU inside the new termination map, about 3.6 cores. The next gap,
+before the first parallel IR post-pass, still took 499.19 ms elapsed
+and 499.65 ms CPU. The gap now has a different start point
+because the termination map splits the old interval. The instrumented
+run had a 2,097 ms median request and high variation. Use its timings
+to locate work, with the paired runs above for elapsed comparisons.
+
+### Independent modules
+
+The throughput probe uses a fixed batch of 16 real compiler modules
+with no imports of one another, even transitively. They were selected
+for similar compile times. Every dependency layer is already available.
+Each server has one job, as in the bootstrap pool. Warm all 16 modules
+on each server first. A shared queue dispatches the same batch to one
+through four servers in rotating order, with five samples each. Batch
+time includes client dispatch and output comparisons. Each server must
+return identical IR and interfaces and report no leaks on shutdown.
+
+```sh
+ulimit -s 262144
+taskset -c 0-3 python3 tooling/bench_compiler_throughput.py --workers 1 2 3 4 --samples 5
+```
+
+This measures ready modules through object IR and interface emission.
+A real bootstrap also has dependency chains, uneven module weights,
+server startup, native code generation and linking. There is no
+before/after claim for the batch. The first run used the prototype.
+The repeat uses the checked-in command with the same compiler and modules.
+
+| Servers | First ms | First speedup | Repeat ms | Repeat speedup |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 4,030 | 1.00× | 3,811 | 1.00× |
+| 2 | 2,058 | 1.96× | 2,062 | 1.85× |
+| 3 | 1,583 | 2.55× | 1,400 | 2.72× |
+| 4 | 1,203 | 3.35× | 1,257 | 3.03× |
+
+With four CPUs the batch reached 13.30 and 12.73 modules per second.
+The independent workload scales better than a single large request.
+A useful next measurement is to split the remaining serial interval
+between proof checking and IR work, especially contract validation
+during interface export and ownership analysis before emission.
