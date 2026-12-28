@@ -21,6 +21,7 @@ main =
     b6 = cbuild-set b5 idx 42
     frozen = freeze-col (cbuild-set b6 n 33)
     zero = (pcol-replicate 0 42: PackedCol U64 U64)
+    overflow = (pcol-replicate (wrapping-sub-u64 0 1) 42: PackedCol U64 U64)
     one = (pcol-replicate 1 257: PackedCol U64 U64)
     repeated = (pcol-replicate 4099 16909060: PackedCol U64 U64)
     edited = case pcol-set repeated 4097 42 of Some col -> col; None -> repeated
@@ -31,7 +32,8 @@ main =
     && eq-u64 first 7 && eq-u64 missing 99
     && eq-u64 (fcol-get-or 0 frozen idx) 42 && eq-u64 (fcol-get-or 0 frozen 1) 4096 && eq-u64 (fcol-get-or 0 frozen 4096) 1
     && eq-u64 (pcol-get-or 0 original idx) 7 && eq-u64 (pcol-get-or 0 changed idx) 42
-    && eq-u64 (pcol-length zero) 0 && eq-u64 (pcol-get-or 0 one 0) 257
+    && eq-u64 (pcol-length zero) 0 && eq-u64 (pcol-length overflow) 0
+    && eq-u64 (pcol-get-or 0 one 0) 257
     && eq-u64 (pcol-length repeated) 4099 && eq-u64 (pcol-get-or 0 repeated 4097) 16909060
     && eq-u64 (pcol-get-or 0 grown 0) 16909060 && eq-u64 (pcol-get-or 0 grown 2048) 16909060
     && eq-u64 (pcol-get-or 0 grown 4097) 42 && eq-u64 (pcol-get-or 0 grown 4098) 16909060

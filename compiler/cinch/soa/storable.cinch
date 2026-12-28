@@ -349,14 +349,15 @@ pcol-with-capacity cap =
 
 -- Only called on a fresh, unpublished buffer. Copy complete rows
 -- from the initialized prefix, including a possibly shorter last copy.
-#[diverges]
 repeat-prefix: Bytes -> U64 -> U64 -> Unit
 repeat-prefix buf used total =
   if lt-u64 used total then
     let left = wrapping-sub-u64 total used
-        amount = if lt-u64 left used then left else used
-        copied = copy-bytes-u64 buf buf used 0 amount
-    in repeat-prefix buf (wrapping-add-u64 used amount) total
+    in if le-u64 left used then copy-bytes-u64 buf buf used 0 left
+    else if gt-u64 used 0 then
+      let copied = copy-bytes-u64 buf buf used 0 used
+      in repeat-prefix buf (wrapping-add-u64 used used) total
+    else ()
   else ()
 
 -- | Construct a full column in one allocation. Encode the value once
