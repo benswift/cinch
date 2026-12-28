@@ -111,7 +111,7 @@ class ParserTimings(unittest.TestCase):
                          [f"src/file{i:03d}.cinch".encode() for i in range(256)])
         self.assertGreater(sum(map(len, sections[:32])), 10 * sum(map(len, sections[32:])))
 
-    def measure(self, phases, timed_probe="new", teardown_probe="new", stats=None):
+    def measure(self, phases, timed_probe="new", teardown_probe="new", stats=None, maps=None):
         def run(command, *, cwd, **kwargs):
             (cwd / "result.txt").write_text("M 0 15 1\n")
             for key in ("CINCH_ALLOC_STATS", "CINCH_LEAK_CHECK"):
@@ -120,11 +120,14 @@ class ParserTimings(unittest.TestCase):
                 return bench.subprocess.CompletedProcess(command, 0, stderr=stats)
             if command == [timed_probe]:
                 (cwd / "parse-ns.txt").write_text("125000000")
+            if maps and command == ["new"]:
+                (cwd / "map-ns.txt").write_text(maps)
             if command == [teardown_probe]:
                 (cwd / "teardown-ns.txt").write_text("10000000")
 
         out = io.StringIO()
-        args = Namespace(workers=[1], samples=2, phase_times=phases, alloc_stats=stats is not None)
+        args = Namespace(workers=[1], samples=2, phase_times=phases, alloc_stats=stats is not None,
+                         map_times=maps is not None)
         probes = [("baseline", "old"), ("current", "new")]
         with tempfile.TemporaryDirectory() as tmp, patch.object(bench.subprocess, "run", run):
             bench.measure(Path(tmp), args, probes, "test", b"module M where\n", csv.writer(out))
@@ -143,6 +146,21 @@ class ParserTimings(unittest.TestCase):
     def test_missing_current_timestamp_cannot_borrow_the_baseline_time(self):
         with self.assertRaisesRegex(RuntimeError, "current probe"):
             self.measure(True, timed_probe="old")
+
+    def test_map_times_keep_serial_gaps_and_ignore_old_baselines(self):
+        rows = self.measure(True, maps="125000000 2 5000000 90000000 20000000")
+        self.assertEqual([r[10:] for r in rows], [
+            [""] * 4, ["2", "0.005000", "0.090000", "0.020000"],
+            ["2", "0.005000", "0.090000", "0.020000"], [""] * 4,
+        ])
+        serial = self.measure(True, maps="125000000 0 0 0 0")
+        self.assertEqual(serial[1][10:], ["0", "", "0.000000", ""])
+
+    def test_map_clock_drift_or_double_counting_is_not_reported(self):
+        for maps in ["125000001 1 0 0 0", "125000000 2 5 125000000 2",
+                     "125000000 0 0 1 0", "125000000 2 1 -1 0", ""]:
+            with self.assertRaisesRegex(RuntimeError, "map times"):
+                self.measure(True, maps=maps)
 
     def test_default_csv_shape_is_unchanged(self):
         self.assertTrue(all(len(r) == 7 for r in self.measure(False)))

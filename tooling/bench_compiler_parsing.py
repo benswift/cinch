@@ -8,6 +8,10 @@ the same input. Times include process startup, file I/O and AST teardown.
 --phase-times also reports wall time inside parse-program, process CPU
 seconds across all threads and the return that releases the tree. Saved
 probes leave columns empty for intervals they did not measure.
+On Linux, --map-times includes --phase-times and breaks out wall time
+before the first outermost parMap, across those calls (including joins)
+and after the last. For multiple calls, intervening serial work is the
+remaining parse time. A zero count leaves the two boundaries blank.
 Use --alloc-stats for a separate, leak-checked run reporting process-wide
 allocation counts. The runtime counters affect timings.
 To test changes outside the pinned provider, use --lexer-root packages/stdlib,
@@ -108,7 +112,7 @@ def lexer_sources(parser, root, plain=None):
     return overrides
 
 
-def build_probe(stage, directory, files, *, lexer_root=None, runtime_archive=None):
+def build_probe(stage, directory, files, *, lexer_root=None, runtime_archive=None, map_times=False):
     stage = stage.resolve()
     sources = probe_sources(files)
     source = directory / "Main.cinch"
@@ -150,6 +154,9 @@ def build_probe(stage, directory, files, *, lexer_root=None, runtime_archive=Non
             print(diagnostics.read_text(), file=sys.stderr)
         raise
     link = ["-no-pie", "-ldl", "-lpthread", "-lm"] if sys.platform == "linux" else []
+    if map_times:
+        link.extend([Path(__file__).with_name("data") / "parser-map-times.c",
+                     "-Wl,--wrap=cinch_clock_monotonic_ns", "-Wl,--wrap=cinch_par_map_array"])
     subprocess.run([os.environ.get("CINCH_CLANG", "clang"), "-O2", "-Wno-override-module",
                     ir, *shards, library, runtime, "-o", exe, *link], check=True)
     return exe
@@ -205,6 +212,20 @@ def read_interval(path, label, phase):
     return ""
 
 
+def map_intervals(path, timing, label):
+    if not path.exists():
+        if label == "current":
+            raise RuntimeError("current probe did not record map times")
+        return [""] * 4
+    elapsed, count, before, total, after = map(int, path.read_text().split())
+    if (elapsed != int(timing.read_text()) or min(count, before, total, after) < 0
+            or before + total + after > elapsed or (count == 0 and before + total + after)):
+        raise RuntimeError(f"{label} map times disagree with parse interval")
+    if count == 0:
+        return [0, "", "0.000000", ""]
+    return [count, *(f"{value / 1e9:.6f}" for value in (before, total, after))]
+
+
 def allocations(directory, probe, env):
     run = subprocess.run([probe], cwd=directory, env=dict(env, CINCH_ALLOC_STATS="1", CINCH_LEAK_CHECK="1"),
                          stderr=subprocess.PIPE, text=True)
@@ -221,6 +242,7 @@ def measure(directory, args, probes, case, data, writer):
     report = directory / "result.txt"
     timing = directory / "parse-ns.txt"
     teardown = directory / "teardown-ns.txt"
+    maps = directory / "map-ns.txt"
     expected = None
     env = os.environ.copy()
     for key in ("CINCH_ALLOC_STATS", "CINCH_LEAK_CHECK"):
@@ -235,6 +257,8 @@ def measure(directory, args, probes, case, data, writer):
                 if args.phase_times:
                     timing.unlink(missing_ok=True)
                     teardown.unlink(missing_ok=True)
+                    if args.map_times:
+                        maps.unlink(missing_ok=True)
                     cpu_start = child_cpu_seconds()
                 row = [label, workers, trial + 1]
                 if args.alloc_stats:
@@ -248,6 +272,8 @@ def measure(directory, args, probes, case, data, writer):
                     parse = read_interval(timing, label, "parse")
                     release = read_interval(teardown, label, "teardown")
                     row.extend([parse, f"{cpu:.6f}", release])
+                    if args.map_times:
+                        row.extend(map_intervals(maps, timing, label))
                 result = report.read_bytes()
                 if not result or (expected is not None and result != expected):
                     raise RuntimeError(f"{case} module names or spans differ with {label} at {workers} workers")
@@ -280,7 +306,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--phase-times", action="store_true", help="include parse, process CPU and tree teardown times")
     mode.add_argument("--alloc-stats", action="store_true", help="measure process allocations and check leaks without timing")
+    parser.add_argument("--map-times", action="store_true",
+                        help="include phase times and outermost parMap wall times (Linux linker wrapping)")
     args = parser.parse_args()
+    if args.map_times:
+        if sys.platform != "linux" or args.alloc_stats:
+            parser.error("--map-times requires Linux and cannot be combined with --alloc-stats")
+        args.phase_times = True
     soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
     stack = 256 << 20
     if soft != resource.RLIM_INFINITY and soft < stack:
@@ -292,7 +324,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         probe = build_probe(args.stage, directory, files, lexer_root=args.lexer_root,
-                            runtime_archive=args.runtime_archive)
+                            runtime_archive=args.runtime_archive, map_times=args.map_times)
         probes = [("current", probe)]
         if args.baseline:
             probes.insert(0, ("baseline", args.baseline.resolve()))
@@ -308,6 +340,8 @@ def main():
             columns.append("seconds")
         if args.phase_times:
             columns.extend(["parse_seconds", "cpu_seconds", "teardown_seconds"])
+        if args.map_times:
+            columns.extend(["map_calls", "before_first_map_seconds", "map_seconds", "after_last_map_seconds"])
         writer.writerow(columns)
         if args.source:
             measure(directory, args, probes, args.source.name, args.source.read_bytes(), writer)
