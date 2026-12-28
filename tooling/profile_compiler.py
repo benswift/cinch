@@ -95,7 +95,20 @@ def load_address(maps, exe):
     return matches[0]
 
 
-def cpu_view(exe, capture):
+def select_cpu_stacks(stacks, parallel_frames):
+    """Select whole call paths, including work on the initiating thread."""
+    if parallel_frames == "all":
+        return stacks
+    inside = parallel_frames == "inside"
+    return {
+        stack: count
+        for stack, count in stacks.items()
+        if any("cinchruntime::par::" in frame or frame.startswith("cinch_par_")
+               for frame in stack) == inside
+    }
+
+
+def cpu_view(exe, capture, parallel_frames="all"):
     stacks, period, maps = read_cpu(capture.read_bytes())
     symbols = Symbols(exe)
     start = load_address(maps, exe)
@@ -105,14 +118,22 @@ def cpu_view(exe, capture):
     resolved = Counter()
     for stack, count in stacks.items():
         resolved[tuple(names[pc] for pc in stack)] += count
+    selected = select_cpu_stacks(resolved, parallel_frames)
+    notes = ["Aggregate gperftools samples weighted by the nominal sampling period."]
+    if parallel_frames != "all":
+        notes.append(
+            f"{sum(selected.values())} of {sum(resolved.values())} CPU samples "
+            f"{parallel_frames} visible parallel runtime frames. "
+            "Missing frames can hide parallel work. Samples do not measure elapsed time."
+        )
     # The viewer's differential consumes whole-run weights. gperftools does
     # not preserve sample timestamps or the identity of the running task.
-    rows = [[0, n * period, i, -1, "", None] for i, n in enumerate(resolved.values())]
+    rows = [[0, n * period, i, -1, "", None] for i, n in enumerate(selected.values())]
     return {
         "service": exe.name,
-        "stacks": list(resolved),
+        "stacks": list(selected),
         "signals": {"cpu": {"unit": "nanoseconds", "period": period, "rows": rows}},
-        "notes": ["Aggregate gperftools samples weighted by the nominal sampling period."],
+        "notes": notes,
     }
 
 
@@ -143,18 +164,29 @@ def main():
         parser.add_argument(side + "_exe", type=Path)
         parser.add_argument(side + "_capture", type=Path)
     parser.add_argument("-o", "--output", required=True, type=Path)
+    parser.add_argument(
+        "--parallel-frames", choices=("all", "inside", "outside"), default="all",
+        help="filter CPU stacks by the presence of Cinch parallel runtime frames",
+    )
     args = parser.parse_args()
+    if args.kind != "cpu" and args.parallel_frames != "all":
+        parser.error("--parallel-frames requires CPU profiles")
     import cinch_profile as viewer
 
     def load(exe, capture):
         if args.kind == "cpu":
-            return cpu_view(exe, capture)
+            return cpu_view(exe, capture, args.parallel_frames)
         return heap_view(exe, capture, viewer)
 
     try:
         before = load(args.before_exe, args.before_capture)
         after = load(args.after_exe, args.after_capture)
-        viewer.report(viewer.differential(before, after), args.output)
+        delta = viewer.differential(before, after)
+        if args.parallel_frames != "all":
+            if not delta["stacks"]:
+                raise ValueError("no CPU stacks matched the parallel frame filter")
+            delta["service"] += f" · {args.parallel_frames} parallel frames"
+        viewer.report(delta, args.output)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

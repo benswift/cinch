@@ -150,6 +150,14 @@ python3 tooling/profile_compiler.py cpu \
   -o "$work/cpu.html"
 ```
 
+To look for work that still runs between parallel batches, repeat the CPU
+comparison with `--parallel-frames outside` and a different output path.
+Use `--parallel-frames inside` to see work under the runtime, including
+the initiating thread. Both filters keep entire stacks and report how many
+samples matched per capture. Missing frames can misclassify parallel work.
+Check elapsed gaps separately with
+`tooling/bench_compiler_resident.py --parallel-timeline`.
+
 ### Capture allocations
 
 This branch's base object still calls `cinch_utf8_validate`. The profiling
