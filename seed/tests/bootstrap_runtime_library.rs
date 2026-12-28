@@ -26,7 +26,8 @@ fn checked_library_roots_emit_linkable_owned_and_specialized_workers() {
         (common::cinch_corpus::source("bootstrap_runtime_library", "checked_library_roots_emit_linkable_owned_and_specialized_workers_2"), r#"[["other",[]]]"#, 0, ""),
         (source, r#"[["missing",[]]]"#, 5, "demanded runtime definition is absent"),
         (source, r#"[["identity",[]]]"#, 5, "first-order runtime representation specialization"),
-        (source, r#"[["identity",[255]]]"#, 5, "first-order runtime representation specialization"),
+        // A unary polymorphic worker cannot take two representation arguments.
+        (source, r#"[["identity",[0,0]]]"#, 5, "first-order runtime representation specialization"),
         (source, r#"[["answer",[0]]]"#, 5, "first-order runtime representation specialization"),
         (common::cinch_corpus::source("bootstrap_runtime_library", "checked_library_roots_emit_linkable_owned_and_specialized_workers_3"), r#"[["wrong",[]]]"#, 4, ""),
     ];
