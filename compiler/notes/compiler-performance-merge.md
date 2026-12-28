@@ -2798,3 +2798,251 @@ c=build/bootstrap/stage3/cinch
 bench=tooling/bench_compiler_scaling.py
 taskset -c 0-3 python3 "$bench" "$c" --case fanout --types 2560 --workers 1 4 --samples 5 --parallel-timeline
 ```
+
+## Building ANF type and ownership columns under one owner
+
+The four-worker timeline put a long serial interval between specialization
+and the frame checks. Sampling inside that interval pointed to type
+interning during ANF lowering. Counting replacements in
+`cinch_bytes_ensure_unique` showed why a flat type pool still moved so
+much data. On the 2,560-call fanout case, all 10,240 writes of new
+type rows and nominal heads replaced their buffers. With spare capacity
+for 10,244 entries, each row and head together copied 204,880 bytes.
+Just marking the append helper's pool parameter linear and avoiding
+unused result indices left the copy count unchanged.
+
+`TypeBuilder` now owns linear columns through seeding, collision checks,
+child reads and appends. ANF freezes the builder once after lowering
+the last definition. The 16-byte type rows, parallel four-byte nominal
+heads, builtin numbering, extra ranges and full-key comparison within
+each hash bucket are unchanged. `cbuild-to-packed` transfers the storage
+and capacity. Published columns still check uniqueness on writes.
+The borrow, frame-borrow and consumption tables now use the same
+construction path before worklist settlement.
+
+### Copy volume
+
+The Linux scaling probe now reports `cow_buffers` and `cow_bytes` with
+`--map-times`, `--map-timeline` or `--parallel-timeline`. Only the separate
+allocation run counts replacements. The byte count uses the returned
+buffer's length because the runtime consumes its input. It excludes
+explicit capacity growth, slot replacements and other copies. These
+are cumulative bytes copied through this entry point, not peak memory.
+
+One-worker fanout through IR emission gave the following totals.
+The middle column of measurements isolates the type builder before
+changing ownership initialization. These runs used a temporary
+link wrapper with phase counters.
+
+| Calls | Previous bytes | With type builder | With both changes |
+| ---: | ---: | ---: | ---: |
+| 640 | 80,786,512 | 13,968,672 | 820,480 |
+| 1,280 | 320,495,952 | 55,790,112 | 3,279,360 |
+| 2,560 | 1,276,689,232 | 222,991,392 | 13,112,320 |
+
+The remaining 5,120 replacements at 2,560 calls occurred during
+ownership settlement. Their volume still grows quadratically with
+this input. The change removes repeated copies during initialization.
+It does not change the worklist's update or convergence rules.
+
+### CPU profiles
+
+I relinked with frame pointers and used the compiler profiling tools
+to compare eight fanout runs per binary at 2,560 calls and four workers.
+The profiles include samples from all threads. The bootstrap was also
+active, so use the paired runs below for timing.
+
+| Interval and inclusive stack | Before samples | After samples |
+| --- | ---: | ---: |
+| Specialization to frame checks | 718 | 614 |
+| ↳ ANF bundle construction | 471 | 380 |
+| ↳ Type pool | 170 | 88 |
+| ↳ Packed column fast append | 87 | 0 |
+| Frame checks to IR emission | 580 | 644 |
+| ↳ Ownership analysis | 203 | 166 |
+| ↳ Packed column fast append | 23 | 0 |
+
+Inclusive counts overlap. The second interval had fewer samples in
+ownership analysis but more overall. Its time includes other passes.
+
+### Seed correctness
+
+The new builder test also exposed an unsound optimization in the Rust
+seed. A tuple can retain a builder while a projection passes another
+reference to a function taking a linear parameter. Checking the
+reference count at each supposed unique free caught three shared
+objects in the failing program. Linearity still constrains source use.
+The seed now requires a post-RC call-site proof before eliding the
+runtime uniqueness check for a parameter. This change affects the
+Rust seed separately from the self-hosted compiler measurements.
+
+### Dictionary search on a real compiler module
+
+To check whether fanout represented normal workloads, I used
+`tooling/profile_compiler.py` and `tooling/cinch_profile.py` on a
+frame-pointer build compiling `cinch/parse/expr` with four workers.
+I switched on gperftools after the first `--serve-object` request and
+stopped it after three more requests. This profile includes the linear
+builders and precedes the dictionary change. It had 1,832 CPU samples
+across all threads. The profiled build emitted identical IR and
+interface bytes to the ordinary Stage 3 compiler.
+
+* 154 samples included `is-many-handle-head`. A prototype using byte
+  length to filter the builtin names left allocation counts unchanged
+  and showed no clear elapsed time improvement. I dropped it.
+* 114 samples included `decode-identity`. The two most common caller
+  paths alone accounted for 69 of these, both rendering enriched
+  mismatches under `dictionary.matching-heads`. Those messages never
+  reach the user. Rejected candidates just cause search to continue.
+* 41 samples included `pcol-push-fast`. They include scratch columns
+  in `anf/opt`, outside the two construction paths changed here.
+
+`try-unify` now calls the same inner unifier as `unify`, including
+type index validation and normalization. It returns a store only if
+its total error count is zero, matching the old `clean` test even for
+an incoming store with errors. Each candidate starts with the same
+persistent store. Successful trials still run the scope, goal and
+resolve ladder checks. Ordinary unification retains mismatch enrichment.
+
+I compared temporary relinks with and without this change to isolate
+its contribution. Four requests including warmup at four workers
+went from 184,475,999 to 126,254,923 allocated blocks and from
+12,873,159,276 to 11,465,070,733 cumulative bytes. Peak live bytes
+stayed near 271 MB. Both runs reported zero leaks. This comparison
+used allocation instrumentation and overlapped other tests.
+
+Repeating the profile with the rebuilt dictionary and substitution
+modules gave 1,995 samples. Across all callers, mismatch enrichment
+appeared in 19 samples, down from 269 of 1,832. Identity decoding
+appeared in 11, down from 114. I used the same frame-pointer objects
+for the unchanged modules and verified both outputs against Stage 2.
+These profiles show where CPU time went. Their overall sample counts
+vary with scheduling, so they cannot measure the wall-time gain.
+
+### End-to-end timing
+
+Nine pairs per configuration compared the previous compiler with
+`d3340d7cb` through IR emission on a four-CPU quota. Both binaries
+and inputs were on tmpfs with affinity restricted to CPUs 0–3.
+Compiler order alternated within pairs and configurations rotated.
+Separate warmups compared emitted IR across builds, checked for
+leaks and measured allocations. Pairs compare builds at the same
+worker count. Speedup compares the new build to its own one-worker
+median at the same size.
+
+| Calls | Workers | Before ms | After ms | Faster pairs | Speedup |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 640 | 1 | 311.31 | 306.39 | 6/9 | 1.00× |
+| 640 | 4 | 271.10 | 275.03 | 6/9 | 1.11× |
+| 1,280 | 1 | 712.69 | 756.75 | 5/9 | 1.00× |
+| 1,280 | 2 | 747.89 | 752.05 | 5/9 | 1.01× |
+| 1,280 | 4 | 668.98 | 662.53 | 6/9 | 1.14× |
+| 2,560 | 1 | 1734.78 | 1527.75 | 7/9 | 1.00× |
+| 2,560 | 2 | 1588.74 | 1614.08 | 4/9 | 0.95× |
+| 2,560 | 3 | 1628.56 | 1434.54 | 7/9 | 1.06× |
+| 2,560 | 4 | 1359.47 | 1365.66 | 6/9 | 1.12× |
+
+At 2,560 calls and one worker, allocated bytes fell from 1,949,556,886
+to 685,608,789. Peak live bytes stayed near 36 MB. The median wall time
+fell 11.9% at one worker. At four workers the two medians differed by
+less than 1%, although the new compiler won six of nine pairs. The
+median of the paired differences was −122 ms. The two-worker median
+rose 1.6%. At 1,280 calls the one-worker median also rose 6.2%. The
+timing results are mixed despite the consistent drop in allocation.
+
+A separate five-sample `--parallel-timeline` run on the new compiler
+counted 5,120 byte buffer replacements totalling 13,112,320 bytes at
+both one and four workers. At four workers the seven outer parallel
+calls took 296 ms wall and 756 ms CPU. The remaining 1,151 ms wall used
+1,124 ms CPU. That leaves about 80% of elapsed time outside those calls.
+The largest gaps were 269 ms after parsing, 206 ms after body inference,
+198 ms before frame checks and 182 ms before IR emission. These gaps
+include all intervening work. They do not measure blocked worker time.
+
+The shorter 640-function cases were sensitive to sampling. Five samples
+showed a four-worker slowdown on the typed chain from 264 to 320 ms.
+A 15-sample repeat measured 257 to 244 ms. In that repeat one-worker
+chain time fell from 294 to 281 ms. Exported functions went from 332
+to 300 ms with one worker and 284 to 285 ms with four workers. These
+short cases do not establish a consistent four-worker win.
+
+### Warm object requests
+
+I also measured the 1,947-line `cinch/parse/expr` module, compiling it
+through object IR and interface emission. Four resident `--serve-object`
+processes used the same base and upstream layers, one request at a time.
+I excluded startup and one warmup per process, rotated the order for
+five measured requests each and checked for leaks on shutdown. All
+requests returned identical IR (1,450,337 bytes) and CPK (695,436 bytes).
+
+| Build | One worker ms | Four workers ms | Speedup |
+| --- | ---: | ---: | ---: |
+| `15e488832` | 2,566.91 | 1,624.30 | 1.58× |
+| `d3340d7cb` | 2,018.79 | 1,607.78 | 1.26× |
+
+One-worker time fell 21.4%, with the new build winning all five pairs.
+The four-worker median fell 1.0% and the new build won three pairs.
+The one-worker gain reduced the measured scaling ratio. There is no
+clear four-worker improvement on this module.
+
+A separate three-sample probe of the same four-worker request spent
+438 of 1,510 ms inside outer parallel calls. The gap between the last
+temporal check map and the first runtime post-pass map took 659 ms
+wall and 659 ms CPU. That gap alone accounts for 44% of request time.
+This probe starts timing at the request write and stops on its reply.
+It groups work before the first and after the last parallel call into
+one residual to exclude client idle time.
+
+The final CPU profile points to a specific repeated pass to investigate.
+Excluding stacks with runtime parallel frames left 1,129 samples.
+Of those, 206 included `index-bindings-and-anf`, 194 included
+`anf-build-bundle`, and 105 included `runtime-library-unit-roots`.
+Counts overlap. Root discovery calls `index-bindings`, which constructs
+an ANF bundle and drops the bundle after deriving the index. Emission
+constructs another bundle. Before sharing it, check whether the
+definitions have changed during specialization and inlining. A smaller
+index for root discovery could avoid that dependency entirely.
+
+### Verification and interpretation
+
+The N-1 self-hosted bootstrap from `15e488832` reached a fixed point.
+Stages 2 and 3 of `d3340d7cb` were byte-identical. Both passed the
+fib, precedence and refusal smokes. The interface self-check and
+changed-source rebuild also passed.
+
+The bootstrap warned about CPU time and peak RSS relative to the stored
+telemetry baseline. Stage 2 compiled 254 modules and reused 209. Stage 3
+compiled all 463 and reused 476 objects. Stage 3 took 369.5 seconds wall
+and 1,015.3 seconds CPU with peak RSS of 2.40 GiB. Its stored reference
+values were 412.4 CPU seconds and 1.08 GiB. The changed-source probe
+peaked at 2.87 GiB. Other verification ran concurrently. These are
+resource warnings to investigate with equivalent cache states and
+workloads. The paired measurements above cover individual compiles.
+
+I compared the prior compiler at one worker with the rebuilt compiler
+at one and four workers on 1,402 standalone fixture inputs. Exit codes,
+diagnostic files and emitted bytes all matched. There were 346 successful
+IR emissions and 396 successful interface emissions. This comparison
+also includes refusals and inputs missing their normal project context.
+It checks equivalence, not that every fixture is a valid standalone
+program.
+
+The earlier builder revision passed all 21 Stage 3 tests across
+`stage4_soa`, `perceus_coalesce_moves` and `perceus_reuse_elision`.
+The Rust seed passed the new builder test, all nine multiplicity tests
+and five focused RC unit tests. The profiling and benchmark tooling
+passed 24 tests.
+
+On the combined build 38 of 40 Stage 3 tests passed across
+`type_multiplicities`, `resolve_instance`,
+`bootstrap_instance_resolution`, `native_dictionary_checks` and
+`stage4_soa`. I reran both failures with the previous compiler
+(`15e488832`) and the same base and runtime.
+
+* `extend_policy_from_package_without_source` failed at line 12 with
+  `unknown resolve instance parent` on both builds.
+* `self_values_initialize_once_and_survive_escaping_methods` returned
+  239 instead of zero in the C probe, with zero leaks. Both compilers
+  emitted identical `program.ll` bytes for this probe.
+
+These two baseline failures remain open.
