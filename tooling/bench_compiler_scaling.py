@@ -6,14 +6,21 @@ To measure scaling through IR emission, run
 python3 tooling/bench_compiler_scaling.py build/bootstrap/stage3/cinch --workers 1 2 4 --case ir
 The timed samples alternate configuration order. A separate instrumented run
 counts allocations, checks for leaks and compares packed interfaces and IR.
+
+With --map-times, timings come from a temporary relink of each Linux
+bootstrap stage. Counts still come from the supplied compiler. The probe
+must pass the same leak checks and emit identical artifacts. Its process
+CPU time includes all workers, and its map wall time includes waiting.
 """
 import argparse
+import json
 import os
 from pathlib import Path
 import re
 import resource
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -142,7 +149,27 @@ def seed_inputs(root):
     (folds / "Main.cinch").write_text("\n".join(lines) + "\n")
 
 
-def run(compiler, directory, mode, instrument, workers=None):
+def build_map_probe(compiler, directory):
+    """Relink a modular bootstrap stage temporarily, keeping the stage untouched."""
+    stage = compiler.parent
+    if compiler.name != "cinch" or not (stage / "link-objects.json").is_file():
+        raise ValueError(f"--map-times requires a modular bootstrap stage: {compiler}")
+    link = json.loads((stage / "link-objects.json").read_text())
+    base = json.loads((stage / "base-objects.json").read_text())
+    directory.mkdir()
+    probe = directory / "cinch"
+    (directory / "base.cpk").symlink_to(stage / "base.cpk")
+    subprocess.run([
+        os.environ.get("CINCH_CLANG", "clang"), "-O2", "-no-pie", "-Wl,--gc-sections",
+        *(stage / obj for obj in link["objects"]),
+        Path(__file__).with_name("data") / "compiler-map-times.c",
+        "-Wl,--wrap=cinch_par_map_array", base["object"], base["runtime_archive"],
+        "-o", probe, "-ldl", "-lpthread", "-lm",
+    ], check=True)
+    return probe
+
+
+def run(compiler, directory, mode, instrument, workers=None, *, map_times=False):
     env = os.environ.copy()
     options = []
     if workers is not None:
@@ -171,7 +198,17 @@ def run(compiler, directory, mode, instrument, workers=None):
         raise RuntimeError(f"{compiler} {mode} exited {result.returncode}\n"
                            f"{result.stdout}{result.stderr}{detail}")
     if not instrument:
-        return wall * 1000, cpu * 1000
+        elapsed = wall * 1000, cpu * 1000
+        if not map_times:
+            return elapsed
+        match = re.search(r"^cinch-maps: (\d+) (\d+) (\d+)$", result.stderr, re.MULTILINE)
+        if not match:
+            raise RuntimeError(f"missing parMap timing report from {compiler}")
+        calls, map_ns, cpu_ns = map(int, match.groups())
+        # Subtract within each sample before taking medians. Outside time
+        # includes process startup, teardown and other forms of parallelism.
+        return (*elapsed, calls, map_ns / 1e6, cpu_ns / 1e6,
+                elapsed[0] - map_ns / 1e6, elapsed[1] - cpu_ns / 1e6)
     if not re.search(r"cinch-leak: .*leaked=0\b", result.stderr):
         raise RuntimeError(f"missing clean leak report from {compiler}\n{result.stderr}")
     stats = re.search(r"cinch-alloc: blocks=(\d+) bytes=(\d+) peak=(\d+)", result.stderr)
@@ -183,10 +220,14 @@ def run(compiler, directory, mode, instrument, workers=None):
     return stats.groups(), output
 
 
-def compare(configs, directory, mode, samples):
+def compare(configs, directory, mode, samples, probes):
     counts = {}
     for compiler, workers in configs:
         stats, output = run(compiler, directory, mode, True, workers)
+        if compiler in probes:
+            _, probe_output = run(probes[compiler], directory, mode, True, workers)
+            if probe_output != output:
+                raise RuntimeError(f"{mode} probe output differs for {compiler} workers={workers}")
         if not counts:
             reference = output
         elif output != reference:
@@ -200,16 +241,23 @@ def compare(configs, directory, mode, samples):
         offset = (i // 2) % len(configs) if len(configs) > 2 else 0
         order = configs[offset:] + configs[:offset]
         for compiler, workers in (order if i % 2 == 0 else reversed(order)):
-            timings[compiler, workers].append(run(compiler, directory, mode, False, workers))
+            timings[compiler, workers].append(run(
+                probes.get(compiler, compiler), directory, mode, False, workers,
+                map_times=compiler in probes))
     medians = {k: tuple(map(statistics.median, zip(*v))) for k, v in timings.items()}
     for compiler, workers in configs:
         blocks, size, peak = counts[compiler, workers]
-        wall, cpu = medians[compiler, workers]
+        wall, cpu, *maps = medians[compiler, workers]
+        detail = ""
+        if maps:
+            calls, inside, inside_cpu, outside, outside_cpu = maps
+            detail = (f" maps={calls:g} map_ms={inside:.2f} map_cpu_ms={inside_cpu:.2f}"
+                      f" outside_ms={outside:.2f} outside_cpu_ms={outside_cpu:.2f}")
         label = "" if workers is None else f" workers={workers}"
         if workers is not None and (compiler, 1) in medians:
             label += f" speedup={medians[compiler, 1][0] / wall:.2f}x"
         print(f"  {compiler}{label} wall_ms={wall:.2f} cpu_ms={cpu:.2f} "
-              f"blocks={blocks} bytes={size} peak={peak}", flush=True)
+              f"blocks={blocks} bytes={size} peak={peak}{detail}", flush=True)
 
 
 def positive(value):
@@ -224,6 +272,8 @@ def main():
     parser.add_argument("compilers", nargs="*", type=Path)
     parser.add_argument("--write-seed-inputs", type=Path, metavar="NEW_DIRECTORY",
                         help="generate seed workloads for separate profiling")
+    parser.add_argument("--map-times", action="store_true",
+                        help="time a relinked Linux stage inside and outside outer parMap calls")
     parser.add_argument("--workers", nargs="+", type=positive,
                         help="set both --jobs and CINCH_THREADS for each worker count")
     parser.add_argument("--case", choices=["all", "ir", "nested"], default="all",
@@ -241,6 +291,8 @@ def main():
             return
     if not args.compilers:
         parser.error("provide a self-hosted compiler or --write-seed-inputs")
+    if args.map_times and sys.platform != "linux":
+        parser.error("--map-times requires Linux with linker --wrap support")
     compilers = [path.resolve(strict=True) for path in args.compilers]
     configs = [(c, n) for c in compilers for n in (args.workers or [None])]
     if len(set(configs)) != len(configs):
@@ -248,12 +300,16 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         directory = Path(work)
         source = directory / "Main.cinch"
+        probes = {}
+        if args.map_times:
+            for i, compiler in enumerate(compilers):
+                probes[compiler] = build_map_probe(compiler, directory / f"probe-{i}")
 
         def nested():
             for families in (0, args.families):
                 source.write_text(representation_module(families))
                 print(f"{families} type families, 64 functions --emit-ir-only", flush=True)
-                compare(configs, directory, "--emit-ir-only", args.samples)
+                compare(configs, directory, "--emit-ir-only", args.samples, probes)
 
         if args.case == "nested":
             nested()
@@ -262,26 +318,26 @@ def main():
             source.write_text(wide_module(count))
             for mode in (["--emit-ir-only"] if args.case == "ir" else ["--check", "--emit-interfaces"]):
                 print(f"{count} functions {mode}", flush=True)
-                compare(configs, directory, mode, args.samples)
+                compare(configs, directory, mode, args.samples, probes)
         source.write_text(backend_module(args.types))
         print(f"{args.types} data types --emit-ir-only", flush=True)
-        compare(configs, directory, "--emit-ir-only", args.samples)
+        compare(configs, directory, "--emit-ir-only", args.samples, probes)
         if args.case == "ir":
             return
         for values in sorted({0, 1, args.types // 2, args.types}):
             source.write_text(layout_module(args.types, values))
             print(f"{values} of {args.types} records by value --emit-ir-only", flush=True)
-            compare(configs, directory, "--emit-ir-only", args.samples)
+            compare(configs, directory, "--emit-ir-only", args.samples, probes)
         nested()
         for eligible in (True, False):
             source.write_text(forwarding_module(args.branches, eligible))
             print(f"{args.branches} branches, CSR eligible={eligible} --emit-ir-only", flush=True)
-            compare(configs, directory, "--emit-ir-only", args.samples)
+            compare(configs, directory, "--emit-ir-only", args.samples, probes)
             if (b"Main.f4#csr" in (directory / "out").read_bytes()) != eligible:
                 raise RuntimeError("unexpected register return for forwarding workload")
         source.write_text(array_module(args.array_size))
         print(f"{args.array_size} array elements --emit-interfaces", flush=True)
-        compare(configs, directory, "--emit-interfaces", args.samples)
+        compare(configs, directory, "--emit-interfaces", args.samples, probes)
 
 
 if __name__ == "__main__":
