@@ -31,13 +31,10 @@ import cinch/core/syntax (
   handler-is-evidence
 )
 import cinch/nominal (GlobalSymbol)
-import cinch/soa/index (
-  ExtraPool, MkNodeHeader, NodeHeader, extra-len, extra-push-all, extra-with-capacity,
-  nat-to-u64-clamped
-)
+import cinch/soa/index (ExtraPool, MkNodeHeader, NodeHeader, nat-to-u64-clamped)
 import cinch/soa/storable (
-  ColBuilder, CompactSpan, cbuild-length-keep, cbuild-push, cbuild-with-capacity, compact-span-from,
-  freeze-col
+  ColBuilder, CompactSpan, cbuild-length-keep, cbuild-push, cbuild-push-only, cbuild-with-capacity,
+  compact-span-from, fcol-get-or, fcol-length, freeze-col
 )
 import cinch/soa/sym-pool (
   SymPool, sflag-main-entry, sflag-proxy-step, sym-pool-has-flag-u32, sym-pool-intern-u32,
@@ -50,6 +47,7 @@ import cinch/type (scheme-body)
 import cinch/type/syntax (
   KEffect, KProp, KRegion, KRow, Kind, UApp, UArg, UCon, UEnd, UError, URigid, URow, URowJoin, UType
 )
+import data/array-list (arraylist-tabulate)
 import data/bool as bool
 import data/list (Cons, List, Nil, all, elem, reverse)
 import data/machine (
@@ -73,7 +71,7 @@ data AnfBuilder = {
   ab-extra: ColBuilder AnfNodeId U32,
   ab-sub-start: ColBuilder AnfNodeId U32,
   ab-spans: ColBuilder AnfNodeId CompactSpan,
-  ab-extra-pool: ExtraPool,
+  ab-extra-pool: ColBuilder U64 U64,
   ab-clauses: ColBuilder ClauseId AnfClauseRow,
   ab-defs: ColBuilder DefId AnfDefRow,
   ab-max-local: U16,
@@ -90,7 +88,7 @@ anf-builder-with-capacity def-cap node-cap = AnfBuilder {
   ab-extra = cbuild-with-capacity node-cap,
   ab-sub-start = cbuild-with-capacity node-cap,
   ab-spans = cbuild-with-capacity node-cap,
-  ab-extra-pool = extra-with-capacity node-cap,
+  ab-extra-pool = cbuild-with-capacity node-cap,
   ab-clauses = cbuild-with-capacity def-cap,
   ab-defs = cbuild-with-capacity def-cap,
   ab-max-local = 0,
@@ -329,51 +327,26 @@ intern-type-in-builder bld ty =
         }
       in (next, tid)
 
-push-extra-in-builder-only: AnfBuilder %1 -> List U64 -> AnfBuilder
-push-extra-in-builder-only bld ws = case bld of
-  AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls defs mloc ->
-    let (epool1, _) = extra-push-all epool ws
-    in AnfBuilder {
-      ab-syms = syms,
-      ab-types = tpool,
-      ab-headers = hdrs,
-      ab-type-col = tcol,
-      ab-a = ca,
-      ab-b = cb,
-      ab-extra = ce,
-      ab-sub-start = csub,
-      ab-spans = spans,
-      ab-extra-pool = epool1,
-      ab-clauses = cls,
-      ab-defs = defs,
-      ab-max-local = mloc,
-    }
+-- Variable-arity child lists are append-only until the slab is published.
+-- Keep the scratch words in a linear column, then materialize the shared
+-- ExtraPool once. Tabulation reads exactly the live prefix.
+append-extra: (ColBuilder U64 U64) %1 -> List U64 -> ColBuilder U64 U64
+append-extra pool words = case words of
+  Nil -> pool
+  Cons word rest -> append-extra (cbuild-push-only pool word) rest
+
+freeze-extra: (ColBuilder U64 U64) %1 -> ExtraPool
+freeze-extra pool =
+  let col = freeze-col pool
+  in ExtraPool (arraylist-tabulate (fcol-length col) (\i -> fcol-get-or 0 col i))
 
 push-extra-in-builder: AnfBuilder %1 -> List U64 -> (AnfBuilder, U32, U32)
-push-extra-in-builder bld ws =
-  let cnt = list-len-u64 ws 0
-  in case push-extra-in-builder-only bld ws of
-    AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls defs mloc ->
-      let
-        end = extra-len epool
-        start = wrapping-u64-to-u32 (wrapping-sub-u64 end cnt)
-        len = wrapping-u64-to-u32 cnt
-        next = AnfBuilder {
-          ab-syms = syms,
-          ab-types = tpool,
-          ab-headers = hdrs,
-          ab-type-col = tcol,
-          ab-a = ca,
-          ab-b = cb,
-          ab-extra = ce,
-          ab-sub-start = csub,
-          ab-spans = spans,
-          ab-extra-pool = epool,
-          ab-clauses = cls,
-          ab-defs = defs,
-          ab-max-local = mloc,
-        }
-      in (next, start, len)
+push-extra-in-builder bld ws = case bld of
+  AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls defs mloc ->
+    let (ready, start) = cbuild-length-keep epool
+        (updated, end) = cbuild-length-keep (append-extra ready ws)
+        next = AnfBuilder syms tpool hdrs tcol ca cb ce csub spans updated cls defs mloc
+    in (next, wrapping-u64-to-u32 start, wrapping-u64-to-u32 (wrapping-sub-u64 end start))
 
 bump-builder-max-local: AnfBuilder %1 -> CorePattern -> AnfBuilder
 bump-builder-max-local bld pat = case bld of
@@ -970,7 +943,7 @@ lower-core-defs-to-anf defs =
         anf-extra = freeze-col ce,
         anf-sub-start = freeze-col csub,
         anf-spans = freeze-col spans,
-        anf-extra-pool = epool,
+        anf-extra-pool = freeze-extra epool,
         anf-clauses = freeze-col cls,
         anf-defs = freeze-col def-rows,
       })

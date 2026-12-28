@@ -270,3 +270,18 @@ fn column_growth_preserves_rows_and_persistent_snapshots() {
     }
     common::cleanup(&dir);
 }
+
+#[test]
+fn anf_extra_ranges_preserve_nested_arguments_after_growth() {
+    let source = common::cinch_corpus::source("stage4_soa", "extra_growth");
+    let dir = common::project("extra_growth", &[("Main.cinch", source)]);
+    let exe = common::build_executable(&dir, "Main.cinch", "extra_growth").unwrap();
+    let output = Command::new(exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .output()
+        .expect("run extra_growth");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
+    assert!(stderr.contains("leaked=0"), "{stderr}");
+    common::cleanup(&dir);
+}
