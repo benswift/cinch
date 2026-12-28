@@ -2454,3 +2454,208 @@ parallel runtime emission.
 * All 24 profiler importer and benchmark tests passed. The native
   probe test checks the three return values and excludes nested maps
   when their enclosing fork is timed.
+
+## Shortening serial work between parallel calls
+
+The previous CPU capture put 153 of 550 samples before body inference
+in name resolution. The interval before runtime emission included
+260 ANF samples out of 593. The work below targets repeated index
+construction, graph passes and the frame checks before ownership analysis.
+All measurements use the 1,280-function fanout unless noted.
+
+### Which work can we skip?
+
+* The resolver now skips the declared and imported binding index when
+  there are no implicit constructors to disambiguate. Its name index
+  still gives the first binding precedence. Reference sets check
+  membership before inserting so a repeated use of the same symbol
+  avoids copying a path through the persistent map.
+* Body scheduling checks duplicate identities first. If every local
+  dependency points backward, each component consists of one body and
+  the usual dependency-first traversal visits them in declaration
+  order. The scheduler computes each body's level as it reads its
+  dependencies and appends it to the corresponding wave. A runtime
+  self-call leaves the level unchanged. Forward references and
+  signature self-references go through the full component and
+  diagnostic passes.
+* The tail-call graph keeps isolated vertices in traversal order but
+  omits empty adjacency lists. With no edges there are no cyclic
+  groups to record. Otherwise the traversal retains the original
+  component numbering.
+* With multiple workers and at least 256 definitions, the compiler
+  checks frame borrowing in batches of 48 via the work-stealing pool.
+  Each batch builds a private writer from the shared program plan.
+  The caller merges the unsafe names in definition order. Smaller
+  inputs and single-worker runs use the original serial fold.
+
+### Isolated measurements
+
+Temporary entry and exit timers in the affected Stage 3 modules
+recorded these median wall times in milliseconds. The first three
+rows come from five trials of the resolver and scheduler changes.
+The last two come from seven trials of tail grouping and frame checks.
+The timers can nest. Each trial checked the emitted IR against the
+previous single-worker compiler.
+
+| Operation | Workers | Before | After |
+| --- | ---: | ---: | ---: |
+| Resolve context | 1 | 54.23 | 45.27 |
+| Build reference index | 1 | 8.66 | 4.53 |
+| Schedule body waves | 1 | 11.48 | 2.36 |
+| Plan tail groups | 4 | 6.02 | 3.01 |
+| Check frame safety | 4 | 19.53 | 12.10 |
+
+A separate experiment split renaming into 256-declaration batches.
+It added 10,353 allocations to the otherwise serial variant and
+increased the four-worker median from 665 to 743 ms. Its effect
+alongside parallel frame checks was small and inconsistent. Renaming
+stays serial.
+
+### What remains between parallel calls?
+
+The CPU profiler sampled eight four-worker compiles. The probe stopped
+sampling on entry to each outer parallel call and restarted on return.
+Each run produced the same IR as the baseline. This capture overlapped
+verification. Sample counts describe the work inside each interval,
+and the elapsed-time benchmark runs separately.
+
+| Between outer calls | Samples | Examples of inclusive counts |
+| --- | ---: | --- |
+| Parsing and body inference | 370 | 143 resolution, 55 declaration planning |
+| Body inference and Core checking | 298 | Core operations, dictionaries and inferred expressions |
+| Core checking and first specialization | 213 | Termination and Core operations |
+| Specialization calls | 40 | Specialization and its environment |
+| Specialization and frame checks | 257 | 166 building ANF, including 141 lowering Core |
+| Frame checks and runtime IR emission | 227 | 67 ANF ownership, 29 processing function lines |
+
+The ANF builder still interns symbols and types and writes the slab
+in a single pass. Parallel lowering needs to account for the cost of
+merging local IDs and rebasing child ranges. A change that only moves
+that work into a serial merge could make the frontiers wider without
+reducing elapsed time.
+
+### Verification
+
+* The four-job N-1 self-hosted bootstrap used Stage 3 from
+  `2fbbfba7e` with PGO disabled. Stages 2 and 3 passed the smoke
+  tests and produced byte-identical executables. The interface and
+  changed-source probes passed. Stage 3 checked 463 modules and
+  reused all 476 native objects. Bootstrap exceeded its historical
+  telemetry thresholds for Stage 3 CPU time (1,038 s) and memory
+  (2.39 GiB for Stage 2, 2.40 GiB for Stage 3, 2.94 GiB for the
+  changed-source probe). Verification overlapped the rebuild.
+* Compared both schedulers in one executable across all 262,144
+  directed three-vertex graphs with independent signature and runtime
+  edges, including self-edges. The ordered waves or exact diagnostic
+  agreed in every case. The runtime reported no leaks. The committed
+  fixture adds external names, duplicate references and duplicate
+  declarations. It passed via the Rust seed. An initial concurrent
+  build ran out of memory. Building from `seed/` picked up its
+  32-codegen-unit Cargo setting and succeeded.
+* Compared 892 standalone inputs against the previous one-worker
+  compiler at one and four workers. Exit status, diagnostics and
+  outputs matched, including 248 emitted IR files and 278 emitted
+  interfaces. The other inputs exercised refusals.
+* For 14 fanout sizes from 46 to 512, compiled both plain functions
+  and a variant with mutually recursive functions of different
+  arities. These 28 cases span the frame batch and dispatch
+  boundaries. IR matched the previous compiler at one, two and
+  four workers, and all leak checks passed.
+* The profiler importer and benchmark harnesses passed all 24 tests.
+* Six of nine `tail_calls` tests failed on both builds with matching
+  first diagnostic lines. Four lacked termination proofs, one had
+  a type mismatch for a returned function and one could not find
+  the recursive group for `Main.fingerprint`. As a separate runtime
+  check, added explicit `#[diverges]` annotations to a temporary copy
+  of the mixed-arity mutual recursion example. It completed a million
+  calls on an 8 MiB stack with no leaks both alone and with 300
+  independent functions. Both variants retained two `musttail` calls
+  and matched baseline IR at one, two and four workers.
+* The Stage 3 runner passed all 15 tests across `order_independence`,
+  `perceus_coalesce_moves` and `perceus_reuse_elision`. Two of three
+  `bootstrap_resolve` tests passed, including the new wave test.
+  The namespace runner at `Run.Resolve.cinch:200` matched `None` on
+  a list-valued row tail. Replaying the entry via both compilers
+  produced the identical diagnostic. Changing only the two row
+  patterns in a scratch copy exposed additional entry point type
+  errors. The pre-existing fixtures are unchanged.
+
+### Whole-compile results
+
+Compared `2fbbfba7e` with `a3206663d` using
+`tooling/bench_compiler_scaling.py`. After the tests finished,
+both binaries ran on the same tmpfs with identical base interfaces,
+affinity restricted to CPUs 0–3 and a four-CPU quota. Thirteen trials
+per configuration rotated and reversed execution order. Timed runs
+used no allocation or leak instrumentation. Separate runs verified
+identical IR and zero reported leaks at all worker counts.
+
+| 1,280 independent functions | 1 worker | 2 workers | 4 workers |
+| --- | ---: | ---: | ---: |
+| Baseline median wall ms | 727.51 | 758.98 | 753.86 |
+| Updated median wall ms | 704.11 | 736.94 | 706.23 |
+| Baseline allocation count | 10,150,179 | 10,179,538 | 10,178,466 |
+| Updated allocation count | 9,635,789 | 9,669,463 | 9,668,391 |
+
+The four-worker median fell by 6.3% against the previous build.
+The middle half of the times overlapped substantially (616–787 ms
+before and 644–1,004 ms after). The allocation reduction of 5.0%
+was more consistent. Peak live bytes stayed near 18 MB. Four
+workers took about as long as one on the updated build (1.00×).
+
+The separate run below used the Stage 3 path and default CPU
+affinity. Times are median milliseconds for seven trials of each
+fanout and five of each other input. The mixed direction of the
+timing changes warrants caution about the size of any speedup.
+
+| Workload | Baseline 1 | Baseline 4 | Updated 1 | Updated 4 |
+| --- | ---: | ---: | ---: | ---: |
+| 1,280 independent calls | 701.51 | 626.10 | 725.62 | 603.03 |
+| 640 independent calls | 358.51 | 299.85 | 329.83 | 349.23 |
+| 640 functions in a chain | 313.13 | 306.61 | 400.90 | 330.48 |
+| 640 data types | 363.95 | 314.32 | 321.94 | 266.20 |
+
+Repeated the two mixed 640-function cases with both binaries on
+tmpfs, affinity restricted to CPUs 0–3 and a warmup. Each pair ran
+the compilers back to back with the order reversed on alternating
+trials. The last column is the median of the 20 within-pair changes.
+
+| Workload | Workers | Baseline ms | Updated ms | Updated faster | Paired change ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Independent calls | 1 | 381.70 | 377.07 | 10/20 | −1.61 |
+| Independent calls | 4 | 330.62 | 361.83 | 9/20 | +10.82 |
+| Chain | 1 | 306.67 | 291.48 | 15/20 | −28.98 |
+| Chain | 4 | 277.67 | 264.86 | 13/20 | −16.29 |
+
+The initial single-worker chain slowdown did not repeat. The
+four-worker independent case remains a possible regression. To
+isolate the frame checks, we compared two relinked probe builds
+with the other changes held fixed. On the same 640 independent
+calls, four workers took a median 326 ms with serial frame checks
+and 316 ms with parallel frame checks. The latter won 12 of 20
+pairs (median paired change −11.6 ms). This does not isolate a
+reliable cause for the end-to-end slowdown.
+
+### Interpreting the worker timeline
+
+In a separate five-trial run with `--parallel-timeline`, the seven
+outer calls on four workers took a median 159 ms wall and 404 ms
+CPU. Outside those calls, 655 ms wall corresponded to 658 ms CPU.
+The frame checks consumed 11.3 ms wall and 29.2 ms CPU. The gaps
+between parsing and body inference (124 ms), body inference and
+Core checks (106 ms), and Core checks and specialization (188 ms)
+all averaged roughly one core. The gaps include setup and teardown
+and may include other forms of parallelism. Individual medians need
+not sum to the median total.
+
+To collect the unpinned timings and timeline, use a previous Stage 3
+compiler with its own adjacent `base.cpk` for `$before`.
+
+```sh
+c=build/bootstrap/stage3/cinch
+bench=tooling/bench_compiler_scaling.py
+python3 "$bench" "$before" "$c" --case fanout --types 1280 --workers 1 4 --samples 7
+python3 "$bench" "$before" "$c" --case fanout --types 640 --workers 1 2 4 --samples 7
+python3 "$bench" "$before" "$c" --case ir --types 640 --widths 640 --workers 1 4 --samples 5
+python3 "$bench" "$c" --case fanout --types 1280 --workers 1 4 --samples 5 --parallel-timeline
+```
