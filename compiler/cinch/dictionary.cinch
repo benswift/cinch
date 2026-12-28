@@ -1038,6 +1038,9 @@ filter-candidates owner instances = case instances of
     case class-root (scheme-body sc) of
       Some (name, kind) | name /= owner -> more
       other -> (symbol, sc) : more
+-- Reject candidates without rendering diagnostics that search would
+-- discard. try-unify returns the same substitution as unify on success
+-- and rejects any store with errors, including errors already in st.
 #[diverges]
 matching-heads: Resolution -> list/List CoreGiven -> Span -> UType -> list/List (String, Scheme) -> Store -> list/List (String, Scheme)
 matching-heads context allowed sp wanted instances st = case instances of
