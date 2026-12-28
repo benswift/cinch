@@ -1744,3 +1744,85 @@ for opaque constructors. Most modules contain neither. This suggests
 indexing the two kinds of hidden symbol once per module. Instruction
 pointers alone cannot attribute the generic list and string operations
 to a specific caller.
+
+## Indexing hidden symbols in the resolver
+
+The resolver now walks the renamed declarations once to collect the
+definition-site symbols for opaque constructors and mutation helpers.
+An empty index returns the original export surface unchanged. Otherwise
+a single stable filter checks the target symbol of each binding. Testing
+the visible name instead would let an alias escape or hide a same-named
+binding from another module. Only string-valued helper fields in
+`#mutation-targets` metadata contribute to the index.
+
+This removes two full declaration scans per exported binding in the
+common case with no hidden symbols. Excluding the cost of hashing and
+equality, expected work is linear in the declarations, hidden symbols
+and bindings. The table occupies space proportional to the number of
+distinct hidden symbols and is local to the module.
+
+A temporary link replacing only the resolver scope object in the
+previous Stage 3 reduced allocation on 640 independent typed calls from
+14,042,351 to 7,472,102 blocks at one worker. Bytes fell from 482.0 to
+376.7 MB. Five alternating samples gave wall medians of 942 → 649 ms
+at one worker and 1,120 → 697 ms at four. Both executables produced the
+same IR at both worker counts with clean leak checks.
+
+### Checking export visibility
+
+The new `bootstrap_resolve` case passed on the seed and Stage 3. It
+uses a module with two opaque constructors. Importing the public factory under an alias returns 42.
+Importing the second constructor under an alias must give a diagnostic
+naming that constructor. A separate local fixture linked against the
+Stage 2 compiler modules checked repeated aliases, unrelated symbols,
+multiple opaque types, mutation helpers, malformed metadata and the
+relative order of surviving bindings. It exited zero without leaks.
+
+A nine-case differential run combined implicit exports, explicit exports
+and an explicit constructor export with factory use, direct construction
+and aliased construction. The old compiler at one worker and the new
+Stage 2 at one and four workers agreed on the three successes and six
+refusals. Another run expanded the earlier standalone comparison to 262
+inputs, including 30 that produced IR. Exit statuses, diagnostics and
+emitted bytes still matched `93cb6214b`.
+
+A separate ten-run sample of code outside the maps with the new Stage 2
+found 31% of 1,831 instruction pointers in reference counting, including
+17% in `release_graph`. These are shares of the remaining work. An
+increase in share alone does not establish an increase in absolute cost.
+
+The N-1 rebuild from the previous Stage 3 compiled 462 Stage 3 modules
+and reused 475 native objects. Layout, smoke, interface and changed-source
+checks passed. The two compiler executables matched byte for byte.
+Stage 3 still exceeded the stored CPU and memory thresholds at 1,106
+CPU seconds and 2.39 GiB peak RSS. The changed-source probe peaked at
+2.86 GiB. Other tests overlapped this four-job Linux build without PGO.
+
+### Scaling through IR emission
+
+The following runs used the pinned provider. They compare `93cb6214b`,
+`65820dba8` and the rebuilt resolver in that order. The earlier commands
+were repeated with five samples and `--workers 1 4`. Compare columns
+within this run since timings varied significantly between runs.
+
+| 640 items | Workers | Original (ms) | Before resolver (ms) | Final (ms) | Final 1→4 speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Exports | 1 | 363.20 | 378.03 | 296.38 | |
+| Exports | 4 | 368.59 | 344.31 | 262.02 | 1.13× |
+| Typed chain | 1 | 1,619.99 | 728.18 | 456.42 | |
+| Typed chain | 4 | 1,107.65 | 715.07 | 468.68 | 0.97× |
+| Independent calls | 1 | 947.75 | 1,461.76 | 537.62 | |
+| Independent calls | 4 | 1,016.57 | 839.97 | 594.40 | 0.90× |
+
+Every configuration passed the leak and IR equivalence checks. The
+one-worker median for independent calls before the resolver change is
+unusually high compared with both earlier measurements. Results with
+the instrumented executable also varied, giving 815 and 552 ms at one
+and four workers. The evidence for reduced allocation is more stable.
+The final compiler allocated 341 MB for the typed chain at one worker
+versus 1,428 MB originally, and 377 MB versus 906 MB for independent calls.
+
+The instrumented four-worker independent case spent 47 ms in five maps
+and 506 ms outside them. The work outside consumed 519 ms of CPU.
+Widening parallel coverage and eliminating more serial work still
+matter much more on this input than faster stealing between maps.
