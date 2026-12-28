@@ -22,6 +22,9 @@ Use --map-timeline for a per-module breakdown with objcopy. Before each
 outer map the gap includes all time since the preceding map, which may
 include other kinds of parallel work. The end row covers the final gap.
 Use --map-times alone to avoid the cost of logging each interval.
+Use --parallel-timeline to include parBoth and parTabulate alongside
+parMap. Only outer calls on the initiating thread contribute to totals.
+Each interval includes the join and any nested work.
 """
 import argparse
 import json
@@ -175,23 +178,34 @@ def seed_inputs(root):
     (folds / "Main.cinch").write_text("\n".join(lines) + "\n")
 
 
-def tag_map_sites(objects, directory):
-    # Local functions can lose their symbols during optimization. Give
-    # each calling shard a distinct target before the temporary relink.
+def tag_map_sites(objects, directory, *, parallel=False):
+    # Tag all the requested entries in a shard in one objcopy invocation.
+    entries = [("cinch_par_map_array", "parMap")]
+    if parallel:
+        entries.extend([("cinch_par_both", "parBoth"), ("cinch_par_tabulate", "parTabulate")])
     sites = []
     for i, obj in enumerate(objects):
-        if b"cinch_par_map_array\0" not in obj.read_bytes():
-            continue
-        tagged = directory / f"site-{i}.o"
-        subprocess.run(["objcopy", "--redefine-sym",
-                        f"cinch_par_map_array=cinch_map_site_{i}", obj, tagged], check=True)
-        objects[i] = tagged
+        data = obj.read_bytes()
         module = obj.parent.parent.name.replace("__", "/") if obj.parent.name.startswith("objects.") else "other"
-        sites.append(f"MAP_SITE({i}, {json.dumps(module)})\n")
+        flags = []
+        for symbol, label in entries:
+            if symbol.encode() + b"\0" not in data:
+                continue
+            tag = f"{i}_{label}" if parallel else str(i)
+            site = json.dumps(f"{module}/{label}" if parallel else module)
+            flags.extend(["--redefine-sym", f"{symbol}=cinch_map_site_{tag}"])
+            if symbol == "cinch_par_map_array":
+                sites.append(f"MAP_SITE({tag}, {site})\n")
+            else:
+                sites.append(f"PAR_SITE({tag}, {site}, {symbol})\n")
+        if flags:
+            tagged = directory / f"site-{i}.o"
+            subprocess.run(["objcopy", *flags, obj, tagged], check=True)
+            objects[i] = tagged
     (directory / "map-sites.h").write_text("".join(sites))
 
 
-def build_map_probe(compiler, directory, *, timeline=False):
+def build_map_probe(compiler, directory, *, timeline=False, parallel=False):
     """Relink a modular bootstrap stage temporarily, keeping the stage untouched."""
     stage = compiler.parent
     if compiler.name != "cinch" or not (stage / "link-objects.json").is_file():
@@ -201,8 +215,8 @@ def build_map_probe(compiler, directory, *, timeline=False):
     directory.mkdir()
     objects = [stage / obj for obj in link["objects"]]
     flags = []
-    if timeline:
-        tag_map_sites(objects, directory)
+    if timeline or parallel:
+        tag_map_sites(objects, directory, parallel=parallel)
         flags = ["-DCINCH_MAP_TIMELINE", "-I", directory]
     probe = directory / "cinch"
     (directory / "base.cpk").symlink_to(stage / "base.cpk")
@@ -251,13 +265,13 @@ def run(compiler, directory, mode, instrument, workers=None, *, map_times=False,
             return elapsed
         match = re.search(r"^cinch-maps: (\d+) (\d+) (\d+)$", result.stderr, re.MULTILINE)
         if not match:
-            raise RuntimeError(f"missing parMap timing report from {compiler}")
+            raise RuntimeError(f"missing parallel timing report from {compiler}")
         calls, map_ns, cpu_ns = map(int, match.groups())
         if intervals is not None:
             rows = re.findall(r"^cinch-interval: (\S+) (\d+) (\d+) (\d+) (\d+)$",
                               result.stderr, re.MULTILINE)
             if rows and (len(rows) != calls + 1 or rows[-1][0] != "end"):
-                raise RuntimeError(f"incomplete parMap timeline from {compiler}")
+                raise RuntimeError(f"incomplete parallel timeline from {compiler}")
             intervals.append(rows)
         # Subtract within each sample before taking medians. Outside time
         # includes process startup, teardown and other forms of parallelism.
@@ -279,21 +293,22 @@ def run(compiler, directory, mode, instrument, workers=None, *, map_times=False,
     return stats.groups(), output
 
 
-def print_intervals(samples):
+def print_intervals(samples, *, parallel=False):
+    metric = "parallel" if parallel else "map"
     if not any(samples):
         return
     sites = [row[0] for row in samples[0]]
     if any([row[0] for row in sample] != sites for sample in samples[1:]):
-        print("    map order varied across samples, skipping interval medians")
+        print(f"    {metric} order varied across samples, skipping interval medians")
         return
     for site, rows in zip(sites, zip(*samples)):
         _, *columns = zip(*rows)
         gap, gap_cpu, wall, cpu = (statistics.median(map(int, col)) / 1e6 for col in columns)
-        detail = "" if site == "end" else f" map_ms={wall:.2f} map_cpu_ms={cpu:.2f}"
+        detail = "" if site == "end" else f" {metric}_ms={wall:.2f} {metric}_cpu_ms={cpu:.2f}"
         print(f"    {site} gap_ms={gap:.2f} gap_cpu_ms={gap_cpu:.2f}{detail}", flush=True)
 
 
-def compare(configs, directory, mode, samples, probes):
+def compare(configs, directory, mode, samples, probes, *, parallel=False):
     counts = {}
     slot_counts = {}
     for compiler, workers in configs:
@@ -329,7 +344,9 @@ def compare(configs, directory, mode, samples, probes):
         if maps:
             calls, inside, inside_cpu, outside, outside_cpu = maps
             replacements, elements = slot_counts[compiler, workers]
-            detail = (f" maps={calls:g} map_ms={inside:.2f} map_cpu_ms={inside_cpu:.2f}"
+            metric = "parallel" if parallel else "map"
+            count = "parallel_calls" if parallel else "maps"
+            detail = (f" {count}={calls:g} {metric}_ms={inside:.2f} {metric}_cpu_ms={inside_cpu:.2f}"
                       f" outside_ms={outside:.2f} outside_cpu_ms={outside_cpu:.2f}"
                       f" slot_replacements={replacements} slot_elements={elements}")
         label = "" if workers is None else f" workers={workers}"
@@ -337,7 +354,7 @@ def compare(configs, directory, mode, samples, probes):
             label += f" speedup={medians[compiler, 1][0] / wall:.2f}x"
         print(f"  {compiler}{label} wall_ms={wall:.2f} cpu_ms={cpu:.2f} "
               f"blocks={blocks} bytes={size} peak={peak}{detail}", flush=True)
-        print_intervals(intervals[compiler, workers])
+        print_intervals(intervals[compiler, workers], parallel=parallel)
 
 
 def positive(value):
@@ -354,8 +371,11 @@ def main():
                         help="generate seed workloads for separate profiling")
     parser.add_argument("--map-times", action="store_true",
                         help="time a relinked Linux stage inside and outside outer parMap calls")
-    parser.add_argument("--map-timeline", action="store_true",
-                        help="include outer map sites and intervening gaps (implies --map-times, needs objcopy)")
+    timelines = parser.add_mutually_exclusive_group()
+    timelines.add_argument("--parallel-timeline", action="store_true",
+                           help="include outer parMap, parBoth and parTabulate sites and gaps (Linux, needs objcopy)")
+    timelines.add_argument("--map-timeline", action="store_true",
+                           help="include outer map sites and intervening gaps (implies --map-times, needs objcopy)")
     parser.add_argument("--workers", nargs="+", type=positive,
                         help="set both --jobs and CINCH_THREADS for each worker count")
     parser.add_argument("--case", choices=["all", "ir", "fanout", "layout", "nested"], default="all",
@@ -373,7 +393,7 @@ def main():
             return
     if not args.compilers:
         parser.error("provide a self-hosted compiler or --write-seed-inputs")
-    if args.map_timeline:
+    if args.map_timeline or args.parallel_timeline:
         args.map_times = True
     if args.map_times and sys.platform != "linux":
         parser.error("--map-times requires Linux with linker --wrap support")
@@ -387,19 +407,23 @@ def main():
         probes = {}
         if args.map_times:
             for i, compiler in enumerate(compilers):
-                probes[compiler] = build_map_probe(compiler, directory / f"probe-{i}", timeline=args.map_timeline)
+                probes[compiler] = build_map_probe(compiler, directory / f"probe-{i}", timeline=args.map_timeline,
+                                                   parallel=args.parallel_timeline)
+
+        def measure(mode):
+            compare(configs, directory, mode, args.samples, probes, parallel=args.parallel_timeline)
 
         def layouts():
             for values in sorted({0, 1, args.types // 2, args.types}):
                 source.write_text(layout_module(args.types, values))
                 print(f"{values} of {args.types} records by value --emit-ir-only", flush=True)
-                compare(configs, directory, "--emit-ir-only", args.samples, probes)
+                measure("--emit-ir-only")
 
         def nested():
             for families in (0, args.families):
                 source.write_text(representation_module(families))
                 print(f"{families} type families, 64 functions --emit-ir-only", flush=True)
-                compare(configs, directory, "--emit-ir-only", args.samples, probes)
+                measure("--emit-ir-only")
 
         if args.case == "layout":
             layouts()
@@ -410,7 +434,7 @@ def main():
         if args.case in ("fanout", "all"):
             source.write_text(backend_module(args.types, fanout=True))
             print(f"{args.types} independent calls --emit-ir-only", flush=True)
-            compare(configs, directory, "--emit-ir-only", args.samples, probes)
+            measure("--emit-ir-only")
             workers = set(re.findall(rb'^define .*@"cinch\.typed\.m\.Main\.f(\d+)[#"]',
                                      (directory / "out").read_bytes(), re.MULTILINE))
             if len(workers) != args.types:
@@ -421,10 +445,10 @@ def main():
             source.write_text(wide_module(count))
             for mode in (["--emit-ir-only"] if args.case == "ir" else ["--check", "--emit-interfaces"]):
                 print(f"{count} functions {mode}", flush=True)
-                compare(configs, directory, mode, args.samples, probes)
+                measure(mode)
         source.write_text(backend_module(args.types))
         print(f"{args.types} data types --emit-ir-only", flush=True)
-        compare(configs, directory, "--emit-ir-only", args.samples, probes)
+        measure("--emit-ir-only")
         if args.case == "ir":
             return
         layouts()
@@ -432,12 +456,12 @@ def main():
         for eligible in (True, False):
             source.write_text(forwarding_module(args.branches, eligible))
             print(f"{args.branches} branches, CSR eligible={eligible} --emit-ir-only", flush=True)
-            compare(configs, directory, "--emit-ir-only", args.samples, probes)
+            measure("--emit-ir-only")
             if (b"Main.f4#csr" in (directory / "out").read_bytes()) != eligible:
                 raise RuntimeError("unexpected register return for forwarding workload")
         source.write_text(array_module(args.array_size))
         print(f"{args.array_size} array elements --emit-interfaces", flush=True)
-        compare(configs, directory, "--emit-interfaces", args.samples, probes)
+        measure("--emit-interfaces")
 
 
 if __name__ == "__main__":

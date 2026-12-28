@@ -1,5 +1,5 @@
 // Linux link-time probe for bench_compiler_scaling.py. Time the outer
-// parMap calls of the first participant only. Nested calls (including
+// parallel calls of the first participant only. Nested calls (including
 // work stolen by another thread) are already inside the outer interval.
 #define _GNU_SOURCE
 #include <inttypes.h>
@@ -41,20 +41,23 @@ static void interval(const char *site, int64_t begin, int64_t cpu,
 }
 #endif
 
-static int64_t time_map(const char *site, int64_t f, int64_t arr, int64_t cls) {
+// All three parallel primitives use three word arguments and return a word.
+typedef int64_t (*parallel_fn)(int64_t, int64_t, int64_t);
+
+static int64_t time_call(const char *site, parallel_fn run, int64_t f, int64_t arr, int64_t cls) {
     (void)site;
     if (inside)
-        return __real_cinch_par_map_array(f, arr, cls);
+        return run(f, arr, cls);
     long tid = syscall(SYS_gettid);
     long unset = 0;
     if (atomic_load(&initiator) != tid &&
         !atomic_compare_exchange_strong(&initiator, &unset, tid))
-        return __real_cinch_par_map_array(f, arr, cls);
+        return run(f, arr, cls);
 
     inside = 1;
     int64_t begin = now_ns(CLOCK_MONOTONIC);
     int64_t cpu = now_ns(CLOCK_PROCESS_CPUTIME_ID);
-    int64_t result = __real_cinch_par_map_array(f, arr, cls);
+    int64_t result = run(f, arr, cls);
     int64_t end_cpu = now_ns(CLOCK_PROCESS_CPUTIME_ID);
     int64_t end = now_ns(CLOCK_MONOTONIC);
     cpu_ns += end_cpu - cpu;
@@ -68,16 +71,19 @@ static int64_t time_map(const char *site, int64_t f, int64_t arr, int64_t cls) {
 }
 
 int64_t __wrap_cinch_par_map_array(int64_t f, int64_t arr, int64_t cls) {
-    return time_map("other", f, arr, cls);
+    return time_call("other", __real_cinch_par_map_array, f, arr, cls);
 }
 
 #ifdef CINCH_MAP_TIMELINE
 // Each temporary object refers to its own shim. No unwinding, symbol
 // addresses or knowledge of the runtime closure layout is required.
-#define MAP_SITE(id, site) \
-    int64_t cinch_map_site_##id(int64_t f, int64_t arr, int64_t cls) { \
-        return time_map(site, f, arr, cls); \
+int64_t cinch_par_both(int64_t, int64_t, int64_t);
+int64_t cinch_par_tabulate(int64_t, int64_t, int64_t);
+#define PAR_SITE(id, site, entry) \
+    int64_t cinch_map_site_##id(int64_t x, int64_t y, int64_t z) { \
+        return time_call(site, entry, x, y, z); \
     }
+#define MAP_SITE(id, site) PAR_SITE(id, site, __real_cinch_par_map_array)
 #include "map-sites.h"
 #endif
 
