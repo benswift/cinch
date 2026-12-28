@@ -3315,6 +3315,13 @@ during interface export and ownership analysis before emission.
 
 ## Precomputing ANF parameter uses and replaying contracts in parallel
 
+**Bootstrap compatibility.** The measurements below describe the
+`c1ccdfe9d` prototype. The pinned Stage 0 checker rejects a parallel
+callback capturing the frozen ANF mask column. The landing version
+fills the same table once with sequential tabulation and keeps retained
+contract replay parallel. The parallel ANF timings below apply only to
+the prototype.
+
 The four-worker timeline on `cinch/parse/expr` showed a long interval
 between termination checking and the first IR emission batch. The CPU
 profile put ownership analysis and retained contract replay in this

@@ -279,10 +279,10 @@ prepare-escape-def slab masks i =
       in prepare-escape-clauses slab start (wrapping-add-u32 start len) Nil
 
 -- Build the table only from the initial masks, before the first worklist
--- update. Each worker reads the same slab and owns its result slot.
+-- update. The pinned bootstrap compiler cannot share FrozenCol across
+-- workers, so fill the table once on the initiating thread.
 prepare-escape-inputs: AnfSlab -> FrozenCol DefId U64 -> Array (List EscapeClause)
 prepare-escape-inputs slab initial =
   let ndefs = anf-slab-def-count slab
       count = u64-to-nat-clamped (u32-to-u64 ndefs)
-  in if lt-u32 ndefs 16 then array/tabulate count (prepare-escape-def slab initial)
-  else parTabulate count (\i -> prepare-escape-def slab initial i)
+  in array/tabulate count (prepare-escape-def slab initial)
