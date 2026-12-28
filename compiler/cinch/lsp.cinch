@@ -44,6 +44,11 @@ import cinch/lsp/core (
   core-definition-json, core-diagnostics-json, core-document-symbols-json, core-folding-ranges-json,
   core-hover-json, core-semantic-tokens-json, core-workspace-symbols-json, is-core-uri
 )
+import cinch/lsp/datalog (
+  DatalogLspIndex, build-datalog-lsp-index, collect-lsp-external-bundle, datalog-code-lenses-list,
+  datalog-elab-info-json, datalog-hover-md, datalog-inlay-hints-list, empty-datalog-lsp-index,
+  merge-json-arrays
+)
 import cinch/lsp/elab-info (elab-info-json)
 import cinch/lsp/fmt (lsp-format-document-json, lsp-format-range-json)
 import cinch/lsp/meta (
@@ -58,6 +63,8 @@ import cinch/lsp/types (
   FileBand, LspDiag, SymDef, TypeMembers, bare-ident, byte-offset-to-line-col, compare-nat,
   compare-str, find-def-matching, is-ident-char, is-qual-ident-char, json-get, json-nat, json-str
 )
+import cinch/meta/driver (has-meta-work, run-meta-inspection-with-rel)
+import cinch/meta/types (empty-table-store)
 import cinch/parallel (parse-nat-word)
 import cinch/parse (parse-program, parse-program-with-index)
 import cinch/proof-goals (
@@ -69,6 +76,7 @@ import cinch/proof-goals (
 import cinch/query/item-tree (
   BodyMap, ModuleProjection, body-map-hash-of, item-tree-hash, project-module
 )
+import cinch/rel/types (RelInspectionReport)
 import cinch/report (Diagnostic)
 import cinch/resolve (resolve-program-with)
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
@@ -136,6 +144,7 @@ data LspState = {
   lsp-type-members: list/List TypeMembers,
   lsp-fingerprints: HashMap String (String, String),
   lsp-machines: list/List McMachineReport,
+  lsp-datalog: DatalogLspIndex,
   lsp-shutdown: Bool,
   -- Interface schemes live as long as the loaded interface snapshot.
   lsp-imports: HashMap String String,
@@ -146,7 +155,7 @@ data LspState = {
 empty-lsp-state: list/List LoadedInterface -> Bool -> LspState
 empty-lsp-state ifaces explicit =
   let imports = index-interface-schemes ifaces hash-map/empty
-  in LspState "" "" ifaces explicit [] [] [] [] imports [] hash-map/empty [] False imports None
+  in LspState "" "" ifaces explicit [] [] [] [] imports [] hash-map/empty [] empty-datalog-lsp-index False imports None
 
 -- ------------------------------------------------------------- JSON helpers
 
@@ -725,13 +734,30 @@ filter-local-type-diags ds = case ds of
     in if string-contains "type mismatch" msg then d : filter-local-type-diags rest
        else filter-local-type-diags rest
 
-reanalyze: LspState -> LspState
+count-mods: list/List Module -> Nat
+count-mods ms = case ms of
+  [] -> 0
+  _ : rest -> 1 + count-mods rest
+
+split-user-ext-mods: Nat -> list/List Module -> (list/List Module, list/List Module)
+split-user-ext-mods n ms =
+  if n == 0 then ([], ms)
+  else case ms of
+    [] -> ([], [])
+    m : rest ->
+      let (us, es) = split-user-ext-mods (saturating-sub n 1) rest
+      in (m : us, es)
+
+has-mod-name: String -> list/List Module -> Bool
+has-mod-name wanted ms = any (\m -> ((m: Module).name) == wanted) ms
+
+reanalyze: LspState -> [IO] LspState
 reanalyze st =
   let docs = st.lsp-docs
       ifaces = st.lsp-interfaces
       base-schemes = st.lsp-imports
   in case docs of
-    [] -> LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) [] [] [] [] base-schemes [] (st.lsp-fingerprints) [] (st.lsp-shutdown) (st.lsp-imports) (st.lsp-cursor)
+    [] -> LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) [] [] [] [] base-schemes [] (st.lsp-fingerprints) [] empty-datalog-lsp-index (st.lsp-shutdown) (st.lsp-imports) (st.lsp-cursor)
     _ : _ ->
       let (bundle-text, bands) = build-bundle docs in
       let bundle-bytes = to-bytes bundle-text
@@ -743,15 +769,31 @@ reanalyze st =
               kept-members = case st.lsp-type-members of
                 [] -> index-type-members render-type-expr [] docs
                 existing -> existing
-          in LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) docs diags [] (st.lsp-defs) kept-schemes kept-members (st.lsp-fingerprints) (st.lsp-machines) (st.lsp-shutdown) (st.lsp-imports) (st.lsp-cursor)
-        Parsed prog _ ->
-          let defs = source-defs docs (index-program-defs (prog.modules) bands [])
+          in LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) docs diags [] (st.lsp-defs) kept-schemes kept-members (st.lsp-fingerprints) (st.lsp-machines) (st.lsp-datalog) (st.lsp-shutdown) (st.lsp-imports) (st.lsp-cursor)
+        Parsed prog0 _ -> do
+          ext-pair <- collect-lsp-external-bundle (st.lsp-root-path) ifaces (prog0.modules) (\nm bs -> parse-program-with-index nm bs fix-headers)
+          let ext-suffix = case ext-pair of (s, _) -> s
+              user-n = count-mods (prog0.modules)
+              (prog, user-mods) =
+                if length ext-suffix == 0 then
+                  (prog0, prog0.modules)
+                else
+                  case parse-program-with-index "<workspace>" (to-bytes (bundle-text <> ext-suffix)) fix-headers of
+                    Parsed full-prog _ ->
+                      let (umods, emods) = split-user-ext-mods user-n (full-prog.modules)
+                      in (Program (full-prog.span) (emods <> umods), umods)
+                    _ -> (prog0, prog0.modules)
+              defs = source-defs docs (index-program-defs user-mods bands [])
+              (meta-prog, _, rel-rep, _, meta-errs) =
+                if has-meta-work prog then run-meta-inspection-with-rel prog hash-map/empty
+                else (prog, empty-table-store, RelInspectionReport [] [], [], [])
+              datalog-idx = build-datalog-lsp-index bands rel-rep
               resolve-fn = \input -> resolve-program-with input ifaces
-          in case expand-stages-with-report check-and-retain resolve-fn (\_ -> interface-headers ifaces) prog of
+          case expand-stages-with-report check-and-retain resolve-fn (\_ -> interface-headers ifaces) meta-prog of
             Err exp-errs ->
-              let diags = map (diag-from-compiler bands) (explain-expansion-errors prog exp-errs)
-                  type-members = index-type-members render-type-expr (prog.modules) docs in
-              LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) docs diags [] defs base-schemes type-members (st.lsp-fingerprints) [] (st.lsp-shutdown) (st.lsp-imports) (st.lsp-cursor)
+              let diags = map (diag-from-compiler bands) (meta-errs <> explain-expansion-errors meta-prog exp-errs)
+                  type-members = index-type-members render-type-expr user-mods docs in
+              LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) docs diags [] defs base-schemes type-members (st.lsp-fingerprints) [] datalog-idx (st.lsp-shutdown) (st.lsp-imports) (st.lsp-cursor)
             Ok (expanded, _) ->
               let (resolved, res-errs) = resolve-program-with expanded ifaces in
               let elab = elaborate-for-lsp ifaces "cinch" resolved in
@@ -764,12 +806,13 @@ reanalyze st =
                         _ : _ -> local-type
                         [] -> explain-expansion-errors expanded res-errs
                     [] -> elab-errs in
-              let err-diags = map (diag-from-compiler bands) raw-diags
+              let err-diags = map (diag-from-compiler bands) (meta-errs <> raw-diags)
                   goals = sort-by compare-located-goal (unband-goals bands (elaboration-proof-goals elab))
                   diags = err-diags <> todo-warnings-from-goals goals err-diags
                   schemes = prefer-written defs (index-checked-schemes (slot-labels (elaboration-declarations elab)) (elaboration-all-bindings elab) base-schemes)
-                  all-members = index-type-members render-type-expr (expanded.modules) docs
-              in LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) docs diags goals defs schemes all-members (st.lsp-fingerprints) machines (st.lsp-shutdown) (st.lsp-imports) (st.lsp-cursor)
+                  user-meta-mods = filter (\m -> has-mod-name ((m: Module).name) user-mods) (expanded.modules)
+                  all-members = index-type-members render-type-expr user-meta-mods docs
+              in LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) docs diags goals defs schemes all-members (st.lsp-fingerprints) machines datalog-idx (st.lsp-shutdown) (st.lsp-imports) (st.lsp-cursor)
 
 -- ---------------------------------------------------------- goal queries
 
@@ -864,7 +907,8 @@ hover-at st file lines line col =
           (JObj "value" (JStr md) JObjEnd))
         (JObj "range" (range-json (g.loc-start-line) (g.loc-start-col) (g.loc-end-line) (g.loc-end-col)) JObjEnd)
     [] ->
-      let sym-hover = case ident-at-pos lines line col of
+      let ident-opt = ident-at-pos lines line col
+          sym-hover = case ident-opt of
             None -> None
             Some ident ->
               let bare = bare-ident ident in
@@ -887,9 +931,10 @@ hover-at st file lines line col =
                                           string-starts-with "shape " sch || string-starts-with "effects " sch
                                       then sch else bare <> ": " <> sch in
                       Some (concat-all ["```cinch\n", shown, "\n```"])
-          final-md = case sym-hover of
+          base-md = case sym-hover of
             Some md -> Some md
             None -> optic-hover-md (st.lsp-type-members) (st.lsp-schemes) lines line col
+          final-md = datalog-hover-md (st.lsp-datalog) file line col ident-opt base-md
       in case final-md of
         None -> JNull
         Some md ->
@@ -1131,9 +1176,9 @@ handle-message st body = case parse-json "<lsp>" body of
           fps1 = update-fingerprint key (lsp-semantic-fingerprint key text) (st.lsp-fingerprints)
           st1 = LspState { ..st, lsp-docs = upsert-doc key text (st.lsp-docs), lsp-fingerprints = fps1, lsp-cursor = None }
       in if is-core-uri key then (st1, [publish-single-note st1 key text], False)
-         else
-           let st2 = reanalyze st1
-           in (st2, publish-all-notes st2, False)
+         else do
+           st2 <- reanalyze st1
+           (st2, publish-all-notes st2, False)
     else if method == "textDocument/didChange" then
       let uri = extract-doc-uri params in
       let text = case json-get "contentChanges" params of
@@ -1155,16 +1200,17 @@ handle-message st body = case parse-json "<lsp>" body of
                   None -> False
                 _ -> False in
           if same-semantic then (st1, [], False)
-          else
-            let st2 = reanalyze st1 in
+          else do
+            st2 <- reanalyze st1
             (st2, publish-all-notes st2, False)
     else if method == "textDocument/didClose" then
       let uri = extract-doc-uri params
           key = key-of-uri st uri
           fps1 = hash-map/delete key (st.lsp-fingerprints)
           st1 = LspState { ..st, lsp-docs = remove-doc key (st.lsp-docs), lsp-fingerprints = fps1, lsp-cursor = None }
-          st2 = reanalyze st1
-      in (st2, [diagnostics-note uri []], False)
+      in do
+        st2 <- reanalyze st1
+        (st2, [diagnostics-note uri []], False)
     else if method == "textDocument/hover" then
       let (uri, line, col) = extract-doc-pos params
           key = key-of-uri st uri
@@ -1195,7 +1241,11 @@ handle-message st body = case parse-json "<lsp>" body of
           matched = goals-at-pos key line col (st.lsp-goals)
           (next, lines) = cursor-lines st key
           ident-opt = ident-at-pos lines line col
-          res = elab-info-json matched lines ident-opt (st.lsp-defs) (st.lsp-schemes) key (saturating-sub line 1)
+          res = case matched of
+            _ : _ -> elab-info-json matched lines ident-opt (st.lsp-defs) (st.lsp-schemes) key (saturating-sub line 1)
+            [] -> case datalog-elab-info-json (st.lsp-datalog) key line col ident-opt of
+              Some dj -> dj
+              None -> elab-info-json [] lines ident-opt (st.lsp-defs) (st.lsp-schemes) key (saturating-sub line 1)
       in (next, [result-response id-opt res], False)
     else if method == "textDocument/definition" then
       let (uri, line, col) = extract-doc-pos params
@@ -1243,14 +1293,14 @@ handle-message st body = case parse-json "<lsp>" body of
       let uri = extract-doc-uri params
           key = key-of-uri st uri
           res = case lookup key (st.lsp-docs) of
-            Some text -> meta-inlay-hints-json text
+            Some text -> merge-json-arrays (meta-inlay-hints-json text) (datalog-inlay-hints-list (st.lsp-datalog) key text)
             None -> JArrEnd
       in (st, [result-response id-opt res], False)
     else if method == "textDocument/codeLens" then
       let uri = extract-doc-uri params
           key = key-of-uri st uri
           res = case lookup key (st.lsp-docs) of
-            Some text -> meta-code-lenses-with-json text (machine-code-lenses (st.lsp-machines) text)
+            Some text -> meta-code-lenses-with-json text (machine-code-lenses (st.lsp-machines) text <> datalog-code-lenses-list (st.lsp-datalog) key)
             None -> JArrEnd
       in (st, [result-response id-opt res], False)
     else if method == "codeLens/resolve" then
@@ -1402,7 +1452,7 @@ run-proof-state-cli manifest-opt extra-args =
             (ifaces, explicit) -> do
               let initial = empty-lsp-state ifaces explicit
               let st0 = LspState { ..initial, lsp-docs = [(file-path, src)] }
-              let st1 = reanalyze st0
+              st1 <- reanalyze st0
               let matched = filter-goals-line (parsed.ps-line) (st1.lsp-goals)
               case parsed.ps-json of
                 True -> do
