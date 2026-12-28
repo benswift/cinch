@@ -82,14 +82,15 @@ import cinch/usage (
 )
 import data/array as array
 import data/array-list (
-  ArrayList, arraylist-empty, arraylist-foldl, arraylist-get, arraylist-length, arraylist-push, arraylist-set
+  ArrayList, arraylist-empty, arraylist-foldl, arraylist-from-list, arraylist-get, arraylist-length,
+  arraylist-push, arraylist-set
 )
 import data/bool as bool
 import data/hash-map (HashMap)
 import data/hash-map as hash-map
 import data/list (any, elem, filter-map, find, foldl, map)
 import data/list as list
-import data/machine (eq-u64)
+import data/machine (eq-u64, wrapping-add-u64)
 import data/nat (from-int)
 import data/string as string
 import text/lex (span-col)
@@ -798,6 +799,14 @@ check-global-core-retaining tuning kinds bindings instances datas definitions us
 -- global name identifies a carrier, including across interface boundaries.
 data RuntimeCarriers
   | RuntimeCarriers: (HashMap String U64) -> (ArrayList CoreData) -> RuntimeCarriers
+-- Build the initial dense prefix in one allocation. Assign duplicate
+-- names to their last slot, just as incremental registration does.
+carrier-slots: list/List CoreData -> U64 -> HashMap String U64 -> HashMap String U64
+carrier-slots entries slot slots = case entries of
+  [] -> slots
+  entry : rest ->
+    carrier-slots rest (wrapping-add-u64 slot 1) (hash-map/insert (core-data-name entry) slot slots)
+
 register-carrier: RuntimeCarriers -> CoreData -> RuntimeCarriers
 register-carrier carriers entry = case carriers of
   RuntimeCarriers slots entries -> RuntimeCarriers (hash-map/insert (core-data-name entry) (arraylist-length entries) slots) (arraylist-push entries entry)
@@ -872,7 +881,8 @@ complete-tables classes kinds before (CarrierPass more pending checked) =
   else complete-tables classes kinds count (arraylist-foldl (complete-table classes kinds) (CarrierPass more arraylist-empty checked) pending)
 complete-runtime-data: NominalIndex -> list/List Decl -> list/List (String, Kind) -> TypeContext -> list/List CoreData -> Store -> (list/List CoreData, String -> Option CoreData, Store)
 complete-runtime-data index ds classes kinds datas st =
-  let initial = foldl register-carrier (RuntimeCarriers hash-map/empty arraylist-empty) (reverse datas) in
+  let rows = reverse datas in
+  let initial = RuntimeCarriers (carrier-slots rows 0 hash-map/empty) (arraylist-from-list rows) in
   let (seeded, checked) = checked-nominal-data ds kinds initial st in
   let (completed, final) = case store-errors checked of
         [] -> complete-tables classes kinds (carrier-count seeded)

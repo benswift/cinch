@@ -17,7 +17,7 @@ import cinch/core/syntax (
 )
 import cinch/document
 import cinch/elaboration (
-  BindingTable, CheckedBinding, ConstructorFamilies, EnvCache, MkBodyContext, MkCheckedBodies,
+  CheckedBinding, ConstructorFamilies, EnvCache, MkBodyContext, MkCheckedBodies,
   MkErasedBinding, MkLocalBinding, MkProofBinding, MkRefinedLocal, binding-table-extend,
   binding-table-slots
 )
@@ -28,7 +28,7 @@ import cinch/elaboration (MkIntrinsicBinding, MkMethodBinding, MkOverloadBinding
 import cinch/elaboration (MkRegistrationLookup)
 import cinch/elaboration (MkSyntaxBinding, MkValueBinding)
 import cinch/elaboration (SourceMethod)
-import cinch/elaboration (binding-table-empty, binding-table-from-list, binding-table-push)
+import cinch/elaboration (SealedBinding, binding-table-empty, registration-push)
 import cinch/elaboration (checked-name)
 import cinch/elaboration (checked-scheme)
 import cinch/elaboration (core-value-identity)
@@ -568,7 +568,7 @@ register-with-verify: (Option TargetProfile, Nat, Bool, String, list/List SpecDe
 register-with-verify vcfg all rows classes kinds ds env st =
   -- Small scopes cost less to scan than to index. Limit the size probe to
   -- the cutoff so a wide declaration list is not traversed twice.
-  if registration-wide ds 512 then register-indexed vcfg all rows classes kinds ds env (binding-table-from-list env) st
+  if registration-wide ds 512 then register-indexed vcfg all rows classes kinds ds env (foldr registration-push hash-map/empty env) st
   else register-linear vcfg all rows classes kinds ds env st
 registration-wide: list/List Decl -> Nat -> Bool
 registration-wide ds remaining = if remaining == 0 then True else case ds of
@@ -583,16 +583,16 @@ register-linear vcfg all rows classes kinds ds env st = case ds of
 registration-index: list/List CheckedBinding -> HashMap String CheckedBinding
 registration-index = index-by checked-name
 
--- The registration routines prepend their new bindings. Move only this
--- prefix into the flat SoA `BindingTable` and return the list in its original order.
-index-new-bindings: list/List CheckedBinding -> BindingTable -> (list/List CheckedBinding, BindingTable)
+-- Index only the prefix added by this declaration, oldest first so
+-- the frontmost binding shadows the others. Drop the lookup boundary.
+index-new-bindings: list/List CheckedBinding -> HashMap String SealedBinding -> (list/List CheckedBinding, HashMap String SealedBinding)
 index-new-bindings env table = case env of
-  [] -> ([], binding-table-empty)
+  [] -> ([], hash-map/empty)
   (MkRegistrationLookup _) : rest -> (rest, table)
   binding : rest -> case index-new-bindings rest table of
-    (more, previous) -> (binding : more, binding-table-push binding previous)
+    (more, previous) -> (binding : more, registration-push binding previous)
 
-register-indexed: (Option TargetProfile, Nat, Bool, String, list/List SpecDef, list/List (String, String), Bool) -> DataGraph -> ImportedClasses -> list/List (String, Kind) -> TypeContext -> list/List Decl -> list/List CheckedBinding -> BindingTable -> Store -> (list/List CheckedBinding, Store)
+register-indexed: (Option TargetProfile, Nat, Bool, String, list/List SpecDef, list/List (String, String), Bool) -> DataGraph -> ImportedClasses -> list/List (String, Kind) -> TypeContext -> list/List Decl -> list/List CheckedBinding -> HashMap String SealedBinding -> Store -> (list/List CheckedBinding, Store)
 register-indexed vcfg all rows classes kinds ds env table st = case ds of
   [] -> (env, st)
   (DFun sp name clauses) : rest -> register-indexed vcfg all rows classes kinds rest env table st
@@ -600,7 +600,7 @@ register-indexed vcfg all rows classes kinds ds env table st = case ds of
     -- Defining methods may replace kernel placeholders anywhere in the
     -- environment, so give this operation the actual list and reindex it.
     (case register-declaration vcfg all rows classes kinds (DClass sp name parameters members) env st of
-      (more, checked) -> register-indexed vcfg all rows classes kinds rest more (binding-table-from-list more) checked)
+      (more, checked) -> register-indexed vcfg all rows classes kinds rest more (foldr registration-push hash-map/empty more) checked)
   d : rest -> case register-declaration vcfg all rows classes kinds d ((MkRegistrationLookup table) : env) st of
     (added, checked) -> case index-new-bindings added table of
       (more, updated) -> register-indexed vcfg all rows classes kinds rest more updated checked
