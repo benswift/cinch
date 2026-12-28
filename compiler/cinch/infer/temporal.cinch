@@ -310,7 +310,8 @@ source-check-declarations tuning imports classes families all declarations prepa
     Ok plan ->
       let base = source-plan-base plan in
       let kinds = retain-quotation-sources body-declarations (run.run-kinds) in
-      let (values, registered) = register-with-verify vcfg (data-graph all) rows classes kinds base (run.run-bindings) (run.run-store) in
+      let graph = data-graph all in
+      let (values, registered) = register-with-verify vcfg graph rows classes kinds base (run.run-bindings) (run.run-store) in
       let (ordinary, imported) = register-implicit-instances transitions classes kinds base values None registered in
       let (conditional, conditional-store) = register-conditional-instances transitions rows classes kinds base ordinary imported in
       let bv = MkBvContext (tuning.word-size) spec-defs (collect-spec-record-defs (tuning.word-size) kinds all) (tuning.proof-cache) in
@@ -327,7 +328,7 @@ source-check-declarations tuning imports classes families all declarations prepa
       let sources = extend-core-source-primitives (source-header-primitives base bindings) data-sources
           prepared = SourceBodyRun linked bindings (run.run-outcomes) sources all-data (run.run-todos) checked (run.run-instances) (source-header-descriptions base (linked.source-classes) (run.run-descriptions)) (reverse effects <> run.run-effects) (reverse defaults <> run.run-defaults) (run.run-refinements) module-dict-table
           ready = if store-error-count checked == 0 then source-publish-group [] prepared else prepared
-      in source-check-waves tuning imports vcfg (data-graph all) rows classes families all contract-index body-clauses plan (source-plan-waves plan) ready
+      in source-check-waves tuning imports vcfg graph rows classes families all contract-index body-clauses plan (source-plan-waves plan) ready
 source-module-families: ElaborationImports -> list/List Decl -> ConstructorFamilies
 source-module-families imports declarations = case imports of
   ElaborationImports admitted rows syntax ordered external nominals reader seed ->

@@ -35,7 +35,7 @@ import cinch/type/syntax (
 )
 import data/array as array
 import data/array-list (
-  ArrayList, arraylist-empty, arraylist-get, arraylist-length, arraylist-push
+  ArrayList, arraylist-append, arraylist-empty, arraylist-from-list, arraylist-get, arraylist-length, arraylist-push
 )
 import data/bool as bool
 import data/hash-map (
@@ -44,6 +44,7 @@ import data/hash-map (
 import data/hash-map as hash-map
 import data/list (all, any, elem, filter, filter-map, find, foldl, reverse)
 import data/list as list
+import data/machine (wrapping-add-u64)
 import data/string (compare)
 import prim/machine (ge-i64, lt-i64)
 import text/lex/token (Span)
@@ -287,9 +288,27 @@ binding-table-push b tbl = case seal-binding b of
       next-slots = if key == "" then tbl.slots else insert-str key slot tbl.slots
     in BindingTable { slots = next-slots, entries = arraylist-push tbl.entries sb }
 
--- | Append a list of bindings (oldest-first) into an existing `BindingTable`.
+-- | Append bindings oldest-first. The existing table can be shared with
+-- another scope. Build a single dense suffix so we copy its prefix at
+-- most once, even when the caller keeps the original table alive.
 binding-table-extend: list/List CheckedBinding -> BindingTable -> BindingTable
-binding-table-extend bs tbl = foldl (\acc b -> binding-table-push b acc) tbl bs
+binding-table-extend bs tbl = case bs of
+  [] -> tbl
+  b : [] -> binding-table-push b tbl
+  _ ->
+    let (slots, backwards) = index-bindings bs tbl.slots (binding-table-len tbl) []
+        suffix = arraylist-from-list (reverse backwards)
+    in BindingTable slots (arraylist-append tbl.entries suffix)
+
+index-bindings: list/List CheckedBinding -> HashMap String U64 -> U64 -> list/List SealedBinding -> (HashMap String U64, list/List SealedBinding)
+index-bindings bs slots slot acc = case bs of
+  [] -> (slots, acc)
+  b : rest -> case seal-binding b of
+    None -> index-bindings rest slots slot acc
+    Some sb ->
+      let key = checked-name b
+          next-slots = if key == "" then slots else insert-str key slot slots
+      in index-bindings rest next-slots (wrapping-add-u64 slot 1) (sb : acc)
 
 -- | Index a front-most-shadows binding list into a flat `BindingTable`.
 binding-table-from-list: list/List CheckedBinding -> BindingTable

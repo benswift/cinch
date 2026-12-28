@@ -1115,45 +1115,34 @@ type-names-list: list/List TypeExpr -> list/List String
 type-names-list elems = concat-map type-names elems
 data DataGraph = {
   graph-declarations: list/List Decl,
-  candidates: list/List String,
-  out: HashMap String (list/List String),
-  into: HashMap String (list/List String),
+  roots: HashMap String String,
+  groups: HashMap String (list/List String),
 }
-data-neighbors: String -> HashMap String (list/List String) -> list/List String
-data-neighbors name edges = case hash-map/lookup name edges of Some found -> found; None -> []
--- Every name a chain of edges leads to from the pending ones, the pending
--- ones included.
-#[diverges]
-data-reached: HashMap String (list/List String) -> list/List String -> HashMap String Bool -> HashMap String Bool
-data-reached edges pending seen = case pending of
-  [] -> seen
-  first : rest -> (case hash-map/lookup first seen of
-    Some found -> data-reached edges rest seen
-    None -> data-reached edges (data-push (data-neighbors first edges) rest) (hash-map/insert first True seen))
-data-push: list/List String -> list/List String -> list/List String
-data-push names pending = foldl (\acc name -> name : acc) pending names
--- The group a name belongs to, by mutual reachability: `b` is reachable
--- from `a` when a chain of constructor field types leads from `a` to `b`,
--- and two names lie in one strongly connected component exactly when each
--- reaches the other. That is two searches from the name, one along the
--- out edges and one along the in edges, and a candidate is in the group
--- when both found it. A name on no cycle is its own group, which keeps
--- its diagnostic exactly what the single-declaration rule gave. The
--- members keep declaration order with the name itself last, the order
--- the per-candidate definition produced.
+
+-- Only nontrivial components need an entry. Constructor result types
+-- usually give each owner a self edge, which is still a singleton.
+index-mutual-group: Nat -> String -> list/List String -> HashMap String String -> HashMap String String
+index-mutual-group _ root members roots = case members of
+  _ : _ : _ -> foldl (\acc name -> hash-map/insert name root acc) roots members
+  _ -> roots
+
+-- DFS order is not diagnostic order. Walk declarations backwards and
+-- consume each name once, keeping its last occurrence. Records can be
+-- present both as a record and as the data declaration it lowers to.
+order-data-groups: list/List String -> HashMap String String -> HashMap String (list/List String) -> HashMap String (list/List String)
+order-data-groups names pending groups = case names of
+  [] -> groups
+  name : rest -> case hash-map/lookup name pending of
+    None -> order-data-groups rest pending groups
+    Some root ->
+      let members = name : graph-neighbors groups root in
+      order-data-groups rest (hash-map/delete name pending) (hash-map/insert root members groups)
+
+-- Keep the owner last, as in the original mutual reachability check.
 data-group: DataGraph -> String -> list/List String
-data-group graph name = case graph of
-  DataGraph all candidates out into ->
-    data-group-members name (data-reached out [name] hash-map/empty) (data-reached into [name] hash-map/empty) candidates
-data-group-members: String -> HashMap String Bool -> HashMap String Bool -> list/List String -> list/List String
-data-group-members name below above candidates = case candidates of
-  [] -> [name]
-  first : rest ->
-    let more = data-group-members name below above rest in
-    if elem first more then more
-    else (case (hash-map/lookup first below, hash-map/lookup first above) of
-      (Some down, Some up) -> first : more
-      other -> more)
+data-group graph name = case hash-map/lookup name (graph.roots) of
+  None -> [name]
+  Some root -> foldr (\member acc -> if member == name then acc else member : acc) [name] (graph-neighbors (graph.groups) root)
 
 structural-type-names-list: list/List TypeExpr -> list/List String
 structural-type-names-list elems = concat-map structural-type-names elems
@@ -1164,24 +1153,18 @@ structural-type-names-list elems = concat-map structural-type-names elems
 -- dependent binder's carrier are structural occurrences too.
 ctor-data-references: list/List (String, TypeExpr) -> list/List String
 ctor-data-references cs = concat-map (\pair -> case pair of (name, ty) -> structural-type-names ty) cs
--- The reference graph of a module's data declarations, built once.
---
--- A declaration's group is a question about the whole module, and
--- `register` asks it for every data declaration. Answered from the
--- declaration list each time, one group costs a reachability search per
--- candidate whose every step scans every declaration, which is cubic in
--- the module and was most of a self-compile (design/compilation-speed.md
--- section 2.22). The graph holds what those scans computed: the data and
--- record names in declaration order, each name's out edges, and each
--- name's in edges. A record contributes through both of its forms (the
--- single-constructor data it lowers to and its own field list), so a name
--- can be declared twice and its edges are the union. The declarations
--- ride along for the one other question `register` asks of the module.
+-- Compute mutual reachability once for the module. All declarations of
+-- a name, including extensions, contribute edges to the same vertex.
 data-graph: list/List Decl -> DataGraph
 data-graph ds = data-graph-from ds ds [] hash-map/empty hash-map/empty
 data-graph-from: list/List Decl -> list/List Decl -> list/List String -> HashMap String (list/List String) -> HashMap String (list/List String) -> DataGraph
 data-graph-from all ds names out into = case ds of
-  [] -> DataGraph all (reverse names) out into
+  [] ->
+    let roots = fold-graph-components out into names index-mutual-group hash-map/empty in
+    if hash-map/is-empty roots then DataGraph all roots hash-map/empty
+    else
+      let groups = order-data-groups names roots hash-map/empty in
+      DataGraph all roots groups
   d : rest -> (case d of
     DExtend s name cs -> data-graph-declared all name (ctor-data-references cs) rest names out into
     DData s name ps cs -> data-graph-declared all name (ctor-data-references cs) rest names out into
@@ -1189,11 +1172,8 @@ data-graph-from all ds names out into = case ds of
     other -> data-graph-from all rest names out into)
 data-graph-declared: list/List Decl -> String -> list/List String -> list/List Decl -> list/List String -> HashMap String (list/List String) -> HashMap String (list/List String) -> DataGraph
 data-graph-declared all name references rest names out into =
-  data-graph-from all rest (name : names) (hash-map/insert name (references <> data-neighbors name out) out) (data-graph-into name references into)
-data-graph-into: String -> list/List String -> HashMap String (list/List String) -> HashMap String (list/List String)
-data-graph-into from references into = case references of
-  [] -> into
-  referenced : rest -> data-graph-into from rest (hash-map/insert referenced (from : data-neighbors referenced into) into)
+  data-graph-from all rest (name : names) (hash-map/insert name (references <> graph-neighbors out name) out) (reverse-graph-edges name references into)
+
 checked-prefix-body-context: list/List CheckedBinding -> Option BodyBindings
 checked-prefix-body-context env = case env of
   [] -> Some empty-body-bindings
