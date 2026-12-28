@@ -1,5 +1,5 @@
 import cinch/soa/storable (
-  ColBuilder, PackedCol, cbuild-length-keep, cbuild-push, cbuild-push-only, cbuild-set,
+  ColBuilder, PackedCol, cbuild-get-or-keep, cbuild-length-keep, cbuild-push, cbuild-push-only, cbuild-set,
   cbuild-with-capacity, fcol-get-or, fcol-length, freeze-col, pcol-get-or, pcol-push-only,
   pcol-set, pcol-with-capacity
 )
@@ -16,11 +16,14 @@ main =
     (b1, idx) = cbuild-push b 7
     b2 = fill b1 4096
     (b3, n) = cbuild-length-keep b2
-    b4 = cbuild-set b3 idx 42
-    frozen = freeze-col (cbuild-set b4 n 33)
+    (b4, first) = cbuild-get-or-keep 99 b3 idx
+    (b5, missing) = cbuild-get-or-keep 99 b4 n
+    b6 = cbuild-set b5 idx 42
+    frozen = freeze-col (cbuild-set b6 n 33)
     original = pcol-push-only (pcol-with-capacity 2: PackedCol U64 U64) 7
     changed = case pcol-set original idx 42 of Some col -> col; None -> original
   in if eq-u64 n 4097 && eq-u64 (fcol-length frozen) n
+    && eq-u64 first 7 && eq-u64 missing 99
     && eq-u64 (fcol-get-or 0 frozen idx) 42 && eq-u64 (fcol-get-or 0 frozen 1) 4096 && eq-u64 (fcol-get-or 0 frozen 4096) 1
     && eq-u64 (pcol-get-or 0 original idx) 7 && eq-u64 (pcol-get-or 0 changed idx) 42
     then 42 else 1

@@ -37,8 +37,8 @@ import cinch/soa/storable (
   compact-span-from, fcol-get-or, fcol-length, freeze-col
 )
 import cinch/soa/sym-pool (
-  SymPool, sflag-main-entry, sflag-proxy-step, sym-pool-has-flag-u32, sym-pool-intern-u32,
-  sym-pool-lookup-u32, sym-pool-with-capacity, sym-raw-none, sym-raw-tuple
+  SymBuilder, SymPool, freeze-symbols, sym-builder-intern-u32, sym-is-main-or-proxy,
+  sym-builder-with-capacity, sym-raw-none, sym-raw-tuple
 )
 import cinch/soa/type-pool (
   TypeId, TypePool, type-id-raw, type-pool-intern-utype, type-pool-with-capacity
@@ -62,7 +62,7 @@ import text/show (nat-to-string)
 export lower-core-defs-to-anf
 
 data AnfBuilder = {
-  ab-syms: SymPool,
+  ab-syms: SymBuilder,
   ab-types: TypePool,
   ab-headers: ColBuilder AnfNodeId NodeHeader,
   ab-type-col: ColBuilder AnfNodeId TypeId,
@@ -79,7 +79,7 @@ data AnfBuilder = {
 
 anf-builder-with-capacity: U64 -> U64 -> AnfBuilder
 anf-builder-with-capacity def-cap node-cap = AnfBuilder {
-  ab-syms = sym-pool-with-capacity (wrapping-mul-u64 def-cap 4),
+  ab-syms = sym-builder-with-capacity (wrapping-mul-u64 def-cap 4),
   ab-types = type-pool-with-capacity (wrapping-mul-u64 def-cap 4),
   ab-headers = cbuild-with-capacity node-cap,
   ab-type-col = cbuild-with-capacity node-cap,
@@ -241,34 +241,14 @@ emit-anf-leaf bld sp ty tag flags arity aux a b ext =
   let (bld1, start) = builder-cur-node-idx bld
   in emit-anf-node-at bld1 start sp ty tag flags arity aux a b ext
 
-intern-in-builder-only: AnfBuilder %1 -> String -> AnfBuilder
-intern-in-builder-only bld text = case bld of
-  AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls defs mloc ->
-    let (syms1, _) = sym-pool-intern-u32 syms text
-    in AnfBuilder {
-      ab-syms = syms1,
-      ab-types = tpool,
-      ab-headers = hdrs,
-      ab-type-col = tcol,
-      ab-a = ca,
-      ab-b = cb,
-      ab-extra = ce,
-      ab-sub-start = csub,
-      ab-spans = spans,
-      ab-extra-pool = epool,
-      ab-clauses = cls,
-      ab-defs = defs,
-      ab-max-local = mloc,
-    }
-
 intern-in-builder: AnfBuilder %1 -> String -> (AnfBuilder, U32)
 intern-in-builder bld text =
-  case intern-in-builder-only bld text of
+  case bld of
     AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls defs mloc ->
       let
-        sid = (case sym-pool-lookup-u32 syms text of Some id -> id; None -> 0)
+        (syms1, sid) = sym-builder-intern-u32 syms text
         next = AnfBuilder {
-          ab-syms = syms,
+          ab-syms = syms1,
           ab-types = tpool,
           ab-headers = hdrs,
           ab-type-col = tcol,
@@ -284,29 +264,9 @@ intern-in-builder bld text =
         }
       in (next, sid)
 
-intern-type-in-builder-only: AnfBuilder %1 -> UType -> AnfBuilder
-intern-type-in-builder-only bld ty = case bld of
-  AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls defs mloc ->
-    let (syms1, tpool1, _) = type-pool-intern-utype syms tpool ty
-    in AnfBuilder {
-      ab-syms = syms1,
-      ab-types = tpool1,
-      ab-headers = hdrs,
-      ab-type-col = tcol,
-      ab-a = ca,
-      ab-b = cb,
-      ab-extra = ce,
-      ab-sub-start = csub,
-      ab-spans = spans,
-      ab-extra-pool = epool,
-      ab-clauses = cls,
-      ab-defs = defs,
-      ab-max-local = mloc,
-    }
-
 intern-type-in-builder: AnfBuilder %1 -> UType -> (AnfBuilder, TypeId)
 intern-type-in-builder bld ty =
-  case intern-type-in-builder-only bld ty of
+  case bld of
     AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls defs mloc ->
       let
         (syms1, tpool1, tid) = type-pool-intern-utype syms tpool ty
@@ -818,15 +778,15 @@ lower-clauses bld def-sp clauses ar0 cl-count acc = case clauses of
 u32-to-u64-low32: U16 -> U32
 u32-to-u64-low32 w = wrapping-u64-to-u32 (u16-to-u64 w)
 
-compute-def-flags: SymPool -> U32 -> CoreDefinition -> U16 -> U16
-compute-def-flags syms name-sym d first-arity = case d of
-  CoreDefinition _ _ _ openings givens _ clauses ->
+compute-def-flags: CoreDefinition -> U16 -> U16
+compute-def-flags d first-arity = case d of
+  CoreDefinition _ name _ openings givens _ clauses ->
     let
       no-givens = (case givens of Nil -> True; _ -> False)
       no-openings = (case openings of Nil -> True; _ -> False)
       has-clause = (case clauses of Cons _ _ -> True; Nil -> False)
       pure-open = if no-givens && no-openings && has-clause then adef-flag-pure-openings else 0
-      is-main-or-proxy = sym-pool-has-flag-u32 syms name-sym (bit-or-u16 sflag-main-entry sflag-proxy-step)
+      is-main-or-proxy = sym-is-main-or-proxy name
       single-stage = case clauses of
         Cons (CoreClause _ pats _) _ -> borrow-single-stage-pats pats False
         Nil -> False
@@ -880,7 +840,7 @@ lower-one-def bld d = case d of
     in case bld4 of
       AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls defs mloc ->
         let
-          dflags = compute-def-flags syms name-sym d first-arity
+          dflags = compute-def-flags d first-arity
           row = AnfDefRow {
             adef-name-sym = name-sym,
             adef-start-node = start-idx,
@@ -935,7 +895,7 @@ lower-core-defs-to-anf defs =
     done = lower-def-list bld0 defs
   in case done of
     AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls def-rows _ ->
-      (syms, tpool, AnfSlab {
+      (freeze-symbols syms, tpool, AnfSlab {
         anf-headers = freeze-col hdrs,
         anf-types = freeze-col tcol,
         anf-a = freeze-col ca,

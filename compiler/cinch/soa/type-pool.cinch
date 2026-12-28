@@ -27,7 +27,7 @@ import cinch/soa/storable (
   storable-poke, storable-size
 )
 import cinch/soa/sym-pool (
-  SymPool, sym-pool-intern-u32, sym-raw-bool, sym-raw-bytes, sym-raw-char, sym-raw-f32,
+  SymBuilder, sym-builder-intern-u32, sym-raw-bool, sym-raw-bytes, sym-raw-char, sym-raw-f32,
   sym-raw-f64, sym-raw-i128, sym-raw-i16, sym-raw-i32, sym-raw-i64, sym-raw-i8, sym-raw-int,
   sym-raw-isize, sym-raw-nat, sym-raw-none, sym-raw-string, sym-raw-symbol, sym-raw-u128,
   sym-raw-u16, sym-raw-u32, sym-raw-u64, sym-raw-u8, sym-raw-unit, sym-raw-usize
@@ -519,7 +519,7 @@ is-closure-usage-wrapper head = case head of
 -- Post-order UType -> TypeId interning (`child < parent`)
 -- ------------------------------------------------------------------
 
-intern-uarg-list: SymPool %1 -> TypePool -> UType -> List U64 -> U16 -> (SymPool, TypePool, List U64, U16)
+intern-uarg-list: SymBuilder %1 -> TypePool -> UType -> List U64 -> U16 -> (SymBuilder, TypePool, List U64, U16)
 intern-uarg-list syms pool cur acc flg = case cur of
   UArg head tail ->
     let
@@ -551,7 +551,7 @@ type-pool-push-range pool ws =
     end = type-pool-exact-extra-len pool1
   in (pool1, ExtraRange { start = wrapping-u64-to-u32 (wrapping-sub-u64 end cnt), len = wrapping-u64-to-u32 cnt })
 
-type-pool-intern-utype: SymPool %1 -> TypePool -> UType -> (SymPool, TypePool, TypeId)
+type-pool-intern-utype: SymBuilder %1 -> TypePool -> UType -> (SymBuilder, TypePool, TypeId)
 type-pool-intern-utype syms pool ty = case ty of
   UError -> (syms, pool, type-id-error)
   UEnd -> (syms, pool, type-id-unit)
@@ -562,18 +562,18 @@ type-pool-intern-utype syms pool ty = case ty of
         Some builtin-tid -> (syms, pool, builtin-tid)
         None ->
           let
-            (syms1, sid) = sym-pool-intern-u32 syms name
+            (syms1, sid) = sym-builder-intern-u32 syms name
             (rep, flg) = con-rep-and-flags name kind
             (pool1, tid) = type-pool-intern-row-with-head pool tpool-tag-con rep flg sid 0 sid
           in (syms1, pool1, tid)
     else
       let
-        (syms1, sid) = sym-pool-intern-u32 syms name
+        (syms1, sid) = sym-builder-intern-u32 syms name
         (pool1, tid) = type-pool-intern-row-with-head pool tpool-tag-con trep-erased tflag-is-prop sid 0 sid
       in (syms1, pool1, tid)
   UBound id name kind ->
     let
-      (syms1, sid) = sym-pool-intern-u32 syms name
+      (syms1, sid) = sym-builder-intern-u32 syms name
       kf = kind-flag kind
       rep = if ne-u16 kf 0 then trep-erased else trep-unknown
       flg = bit-or-u16 tflag-has-bound kf
@@ -691,14 +691,14 @@ type-pool-intern-utype syms pool ty = case ty of
     in (syms2, pool3, tid)
   URefineFormer name _ carrier ->
     let
-      (syms1, sid) = sym-pool-intern-u32 syms name
+      (syms1, sid) = sym-builder-intern-u32 syms name
       (syms2, pool1, cid) = type-pool-intern-utype syms1 pool carrier
       flg = bit-or-u16 tflag-has-refine (type-pool-flags pool1 cid)
       (pool2, tid) = type-pool-intern-row-with-head pool1 tpool-tag-refine (type-pool-rep-hint pool1 cid) flg (type-id-raw cid) sid (type-pool-head-sym pool1 cid)
     in (syms2, pool2, tid)
   UVia target inst-name ->
     let
-      (syms1, sid) = sym-pool-intern-u32 syms inst-name
+      (syms1, sid) = sym-builder-intern-u32 syms inst-name
       (syms2, pool1, tid0) = type-pool-intern-utype syms1 pool target
       (pool2, tid) = type-pool-intern-row-with-head pool1 tpool-tag-via trep-unknown (type-pool-structural-flags pool1 tid0) (type-id-raw tid0) sid (type-pool-head-sym pool1 tid0)
     in (syms2, pool2, tid)
@@ -766,7 +766,7 @@ type-pool-intern-utype syms pool ty = case ty of
   UPropNonNegative x -> intern-unary-prop syms pool x
   _ -> (syms, pool, type-id-error)
 
-intern-unary-prop: SymPool %1 -> TypePool -> UType -> (SymPool, TypePool, TypeId)
+intern-unary-prop: SymBuilder %1 -> TypePool -> UType -> (SymBuilder, TypePool, TypeId)
 intern-unary-prop syms pool x =
   let
     (syms1, pool1, xid) = type-pool-intern-utype syms pool x
@@ -774,7 +774,7 @@ intern-unary-prop syms pool x =
     (pool2, tid) = type-pool-intern-row pool1 tpool-tag-prop trep-erased flg (type-id-raw xid) 0
   in (syms1, pool2, tid)
 
-intern-binary-prop: SymPool %1 -> TypePool -> UType -> UType -> (SymPool, TypePool, TypeId)
+intern-binary-prop: SymBuilder %1 -> TypePool -> UType -> UType -> (SymBuilder, TypePool, TypeId)
 intern-binary-prop syms pool l r =
   let
     (syms1, pool1, lid) = type-pool-intern-utype syms pool l

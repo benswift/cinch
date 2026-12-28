@@ -285,3 +285,19 @@ fn anf_extra_ranges_preserve_nested_arguments_after_growth() {
     assert!(stderr.contains("leaked=0"), "{stderr}");
     common::cleanup(&dir);
 }
+
+#[test]
+fn packed_callers_preserve_order_and_filter_repeated_edges() {
+    let source = common::cinch_corpus::source("stage4_soa", "packed_callers");
+    let dir = common::project("packed_callers", &[("Main.cinch", source)]);
+    let exe = common::build_executable(&dir, "Main.cinch", "packed_callers").unwrap();
+    let output = Command::new(exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(42), "{stderr}");
+    assert!(stderr.contains("leaked=0"), "{stderr}");
+    common::cleanup(&dir);
+}

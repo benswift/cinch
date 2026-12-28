@@ -54,7 +54,7 @@ export safe-load-u8, safe-store-u8, safe-load-u16-le, safe-store-u16-le
 export safe-load-u32-le, safe-store-u32-le, safe-load-u64-le, safe-store-u64-le
 export ColBuilder, cbuild-empty, cbuild-with-capacity, cbuild-length, cbuild-length-keep,
   cbuild-is-empty
-export cbuild-push, cbuild-push-only, cbuild-set, freeze-col
+export cbuild-get-or-keep, cbuild-push, cbuild-push-only, cbuild-set, freeze-col
 export FrozenCol, fcol-empty, fcol-from-packed, fcol-to-packed, fcol-length, fcol-is-empty
 export fcol-byte-length, fcol-get, fcol-get-or, fcol-slice, fcol-raw-bytes
 export DenseCol, dcol-empty, dcol-with-capacity, dcol-length, dcol-is-empty
@@ -527,6 +527,17 @@ cbuild-push builder val =
   in case cbuild-push-fast ready val of
     MkColBuilder buf len cap ->
       (MkColBuilder buf len cap, u64-to-idx (wrapping-sub-u64 len 1))
+
+-- | Read a live row and return ownership of the same builder. Unlike
+-- freezing and thawing, this does not create a shared buffer snapshot.
+cbuild-get-or-keep: forall idx a. (ArenaIndex idx, Storable a) => a -> (ColBuilder idx a) %1 -> idx -> (ColBuilder idx a, a)
+cbuild-get-or-keep fallback builder k = case builder of
+  MkColBuilder buf len cap ->
+    let i = idx-to-u64 k in
+    if lt-u64 i len then
+      let stride = storable-size (Proxy: Proxy a) in
+      (MkColBuilder buf len cap, storable-peek buf (wrapping-u64-to-i64 (wrapping-mul-u64 i stride)))
+    else (MkColBuilder buf len cap, fallback)
 
 cbuild-set: forall idx a. (ArenaIndex idx, Storable a) => (ColBuilder idx a) %1 -> idx -> a -> ColBuilder idx a
 cbuild-set builder k val = case builder of

@@ -8,12 +8,16 @@
 -- `AnfBundle` (`SymPool` + `TypePool` + `AnfSlab`) using 64-bit `U64` parameter
 -- bitmasks indexed by unboxed `DefId` and `SymId` handles.
 
+import cinch/anf/callers (
+  CallerIndex, build-reverse-callers-col, build-sym-to-def-col, callers-of,
+  is-plain-cuse-flags, lookup-sym-def
+)
 import cinch/anf/slab (
   AnfClauseRow, AnfDefRow, AnfNodeId, AnfSlab, ClauseId, DefId, adef-flag-borrow-elig,
   adef-flag-pure-openings, anf-alt-is-ctor, anf-alt-is-pas, anf-alt-is-pvar, anf-gflag-foreign,
   anf-gflag-method, anf-gflag-plain-use, anf-gflag-qualified, anf-hflag-plain-local, anf-slab-a,
   anf-slab-arity, anf-slab-aux, anf-slab-b, anf-slab-clause, anf-slab-def, anf-slab-def-count,
-  anf-slab-extra, anf-slab-flags, anf-slab-node-count, anf-slab-tag, anf-slab-type, anf-tag-alt,
+  anf-slab-extra, anf-slab-flags, anf-slab-tag, anf-slab-type, anf-tag-alt,
   anf-tag-app, anf-tag-ctor, anf-tag-global, anf-tag-if, anf-tag-join, anf-tag-lambda, anf-tag-let,
   anf-tag-lit, anf-tag-local, anf-tag-prim, anf-tag-region, anf-tag-switch, def-id-raw,
   no-local-u32, unpack-def-arity, unpack-def-clause-len, unpack-def-flags
@@ -22,14 +26,13 @@ import cinch/anf/summary (AnfBundle)
 import cinch/ownership (ImportedBorrows)
 import cinch/soa/index (ExtraPool, SymId, extra-get)
 import cinch/soa/storable (
-  ArenaIndex, DenseCol, PackedCol, Storable, dcol-empty, dcol-get-or, dcol-length, dcol-push,
-  dcol-set, idx-to-u64, pcol-empty, pcol-get-or, pcol-length, pcol-push, pcol-set,
-  pcol-with-capacity
+  ArenaIndex, PackedCol, Storable, idx-to-u64, pcol-empty, pcol-get-or, pcol-length,
+  pcol-push, pcol-set, pcol-with-capacity
 )
 import cinch/soa/sym-pool (
   SymPool, sflag-auto-borrow, sflag-auto-borrow-call, sflag-bool-ctor, sflag-closure-env,
   sflag-closure-inspect, sflag-frame-readonly, sflag-main-entry, sflag-readonly-builtin,
-  sym-pool-has-flag-u32, sym-pool-len, sym-pool-lookup-u32, sym-pool-resolve-u32, sym-raw-none,
+  sym-pool-has-flag-u32, sym-pool-lookup-u32, sym-pool-resolve-u32, sym-raw-none,
   sym-raw-tuple
 )
 import cinch/soa/table (DenseBitSet, bitset-clear, bitset-empty, bitset-set, bitset-test)
@@ -40,7 +43,7 @@ import cinch/soa/type-pool (
 import data/bool as bool
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
-import data/list (Cons, List, Nil, elem, foldl, reverse)
+import data/list (Cons, List, Nil, foldl, reverse)
 import data/machine (
   bit-and-u16, bit-and-u64, bit-and-u8, bit-not-u64, bit-or-u64, bit-or-u8, eq-u16, eq-u32, eq-u64,
   eq-u8, gt-u16, le-u16, le-u32, lt-u32, lt-u64, max-bound-u64, ne-u16, ne-u32, ne-u64, ne-u8,
@@ -127,14 +130,6 @@ pcol-put col k val =
       None -> pcol-empty
   else col
 
-dcol-put: forall idx a. ArenaIndex idx => DenseCol idx a -> idx -> a -> DenseCol idx a
-dcol-put col k val =
-  if lt-u64 (idx-to-u64 k) (dcol-length col) then
-    case dcol-set col k val of
-      Some next -> next
-      None -> dcol-empty
-  else col
-
 anf-plain-local-var: AnfSlab -> AnfNodeId -> Option U32
 anf-plain-local-var slab nid =
   if eq-u8 (anf-slab-tag slab nid) anf-tag-local
@@ -186,10 +181,6 @@ extra-range-contains-u32 epool cur lim needle =
     if eq-u32 (extra-u32 epool cur) needle then True
     else extra-range-contains-u32 epool (wrapping-add-u32 cur 1) lim needle
   else False
-
-is-plain-cuse-flags: U8 -> Bool
-is-plain-cuse-flags hflags =
-  eq-u8 (bit-and-u8 hflags (bit-or-u8 anf-gflag-foreign (bit-or-u8 anf-gflag-qualified anf-gflag-method))) 0
 
 -- ------------------------------------------------------------------
 -- Exact Shadowing-Aware Liveness & Bounded Use-Count over `AnfSlab`
@@ -636,94 +627,8 @@ anf-imported-frame-masks syms name-sym n-args imported =
       in (if ne-u64 bm 0 then Some bm else None, if ne-u64 cm 0 then Some cm else None)
 
 -- ------------------------------------------------------------------
--- Zero-`Nat` SoA `SymId -> DefId` Table & Reverse-Caller Adjacency
+-- Ownership worklists
 -- ------------------------------------------------------------------
-
-fill-sym-to-def-init: U64 -> U64 -> PackedCol SymId U32 -> PackedCol SymId U32
-fill-sym-to-def-init cur lim col =
-  if lt-u64 cur lim then
-    let (col1, _) = pcol-push col no-local-u32
-    in fill-sym-to-def-init (wrapping-add-u64 cur 1) lim col1
-  else col
-
-populate-sym-to-def: U32 -> U32 -> AnfSlab -> PackedCol SymId U32 -> PackedCol SymId U32
-populate-sym-to-def cur lim slab col =
-  if lt-u32 cur lim then
-    let
-      col1 = case anf-slab-def slab (DefId cur) of
-        Some drow -> pcol-put col (SymId (u32-to-u64 drow.adef-name-sym)) cur
-        None -> col
-    in populate-sym-to-def (wrapping-add-u32 cur 1) lim slab col1
-  else col
-
-build-sym-to-def-col: AnfSlab -> SymPool -> PackedCol SymId U32
-build-sym-to-def-col slab syms =
-  let
-    nsyms = sym-pool-len syms
-    init-col = fill-sym-to-def-init 0 nsyms (pcol-with-capacity nsyms)
-  in populate-sym-to-def 0 (anf-slab-def-count slab) slab init-col
-
-lookup-sym-def: PackedCol SymId U32 -> U32 -> U32
-lookup-sym-def sym-to-def sym =
-  pcol-get-or no-local-u32 sym-to-def (SymId (u32-to-u64 sym))
-
-fill-empty-rev-callers: U32 -> U32 -> DenseCol DefId (List U32) -> DenseCol DefId (List U32)
-fill-empty-rev-callers cur lim col =
-  if lt-u32 cur lim then
-    let (col1, _) = dcol-push col Nil
-    in fill-empty-rev-callers (wrapping-add-u32 cur 1) lim col1
-  else col
-
-scan-def-callees-nodes: U32 -> U32 -> AnfSlab -> PackedCol SymId U32 -> U32 -> List U32 -> List U32
-scan-def-callees-nodes cur lim slab sym-to-def self-did acc =
-  if lt-u32 cur lim then
-    let
-      nid = AnfNodeId cur
-      tag = anf-slab-tag slab nid
-      hflags = anf-slab-flags slab nid
-      acc1 =
-        if eq-u8 tag anf-tag-global && is-plain-cuse-flags hflags then
-          let cdid = lookup-sym-def sym-to-def (anf-slab-a slab nid)
-          in if ne-u32 cdid no-local-u32 && ne-u32 cdid self-did && bool/not (elem cdid acc) then
-            Cons cdid acc
-          else acc
-        else acc
-    in scan-def-callees-nodes (wrapping-add-u32 cur 1) lim slab sym-to-def self-did acc1
-  else acc
-
-add-rev-edges-for-def: U32 -> List U32 -> DenseCol DefId (List U32) -> DenseCol DefId (List U32)
-add-rev-edges-for-def caller callees rev-col = case callees of
-  Nil -> rev-col
-  Cons callee rest ->
-    let
-      existing = dcol-get-or Nil rev-col (DefId callee)
-      rev1 = dcol-put rev-col (DefId callee) (Cons caller existing)
-    in add-rev-edges-for-def caller rest rev1
-
-populate-rev-callers: U32 -> U32 -> AnfSlab -> PackedCol SymId U32 -> DenseCol DefId (List U32) -> DenseCol DefId (List U32)
-populate-rev-callers cur lim slab sym-to-def rev-col =
-  if lt-u32 cur lim then
-    let
-      rev1 = case anf-slab-def slab (DefId cur) of
-        None -> rev-col
-        Some drow ->
-          let
-            total-nodes = anf-slab-node-count slab
-            end-excl = if lt-u32 drow.adef-root-node total-nodes then wrapping-add-u32 drow.adef-root-node 1 else total-nodes
-            callees =
-              if le-u32 drow.adef-start-node end-excl then
-                scan-def-callees-nodes drow.adef-start-node end-excl slab sym-to-def cur Nil
-              else Nil
-          in add-rev-edges-for-def cur callees rev-col
-    in populate-rev-callers (wrapping-add-u32 cur 1) lim slab sym-to-def rev1
-  else rev-col
-
-build-reverse-callers-col: AnfSlab -> PackedCol SymId U32 -> DenseCol DefId (List U32)
-build-reverse-callers-col slab sym-to-def =
-  let
-    ndefs = anf-slab-def-count slab
-    init-rev = fill-empty-rev-callers 0 ndefs dcol-empty
-  in populate-rev-callers 0 ndefs slab sym-to-def init-rev
 
 enqueue-def-ids: List U32 -> List U32 -> PackedCol DefId U8 -> (List U32, PackedCol DefId U8)
 enqueue-def-ids dids queue in-q = case dids of
@@ -1030,7 +935,7 @@ all-zero-masks slab =
   let n = anf-slab-def-count slab
   in zero-def-masks 0 n (pcol-with-capacity (if eq-u32 n 0 then 4 else u32-to-u64 n))
 
-borrow-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> DenseCol DefId (List U32) -> PackedCol DefId U8 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> PackedCol DefId U64
+borrow-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> CallerIndex -> PackedCol DefId U8 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> PackedCol DefId U64
 borrow-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers elig arities masks imported =
   case queue of
     Nil -> masks
@@ -1056,7 +961,7 @@ borrow-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers elig ar
             else
               let
                 masks1 = pcol-put masks (DefId did) next-mask
-                callers = dcol-get-or Nil rev-callers (DefId did)
+                callers = callers-of rev-callers (DefId did)
                 to-wake = if ne-u64 next-mask 0 then Cons did callers else callers
                 (next-q, next-in-q) = enqueue-def-ids to-wake rest in-q1
               in borrow-worklist-anf next-step lim next-q next-in-q slab syms sym-to-def rev-callers elig arities masks1 imported
@@ -1270,7 +1175,7 @@ init-fborrow-cols cur lim slab syms borrow-masks frame-unsafe fmasks in-q queue 
     in init-fborrow-cols (wrapping-add-u32 cur 1) lim slab syms borrow-masks frame-unsafe fm1 q1 queue1
   else (fmasks, in-q, reverse queue)
 
-fborrow-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> DenseCol DefId (List U32) -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U64
+fborrow-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> CallerIndex -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U64
 fborrow-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers arities fmasks =
   case queue of
     Nil -> fmasks
@@ -1295,7 +1200,7 @@ fborrow-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers aritie
             else
               let
                 fmasks1 = pcol-put fmasks (DefId did) next-mask
-                callers = dcol-get-or Nil rev-callers (DefId did)
+                callers = callers-of rev-callers (DefId did)
                 to-wake = if ne-u64 next-mask 0 then Cons did callers else callers
                 (next-q, next-in-q) = enqueue-def-ids to-wake rest in-q1
               in fborrow-worklist-anf next-step lim next-q next-in-q slab syms sym-to-def rev-callers arities fmasks1
@@ -1532,7 +1437,7 @@ init-consumed-cols cur lim slab syms c-arities c-masks in-q queue =
         in init-consumed-cols (wrapping-add-u32 cur 1) lim slab syms a1 m1 q1 queue1
   else (c-arities, c-masks, in-q, reverse queue)
 
-consumed-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> DenseCol DefId (List U32) -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> PackedCol DefId U64
+consumed-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> CallerIndex -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> PackedCol DefId U64
 consumed-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers fb-arities fb-masks c-arities c-masks imported =
   case queue of
     Nil -> c-masks
@@ -1557,7 +1462,7 @@ consumed-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers fb-ar
             else
               let
                 c-masks1 = pcol-put c-masks (DefId did) next-mask
-                callers = dcol-get-or Nil rev-callers (DefId did)
+                callers = callers-of rev-callers (DefId did)
                 to-wake = if ne-u64 next-mask 0 then Cons did callers else callers
                 (next-q, next-in-q) = enqueue-def-ids to-wake rest in-q1
               in consumed-worklist-anf next-step lim next-q next-in-q slab syms sym-to-def rev-callers fb-arities fb-masks c-arities c-masks1 imported
@@ -1711,7 +1616,7 @@ queue-unique-callers callers queue seen = case callers of
     if bitset-test seen (u32-to-u64 did) then queue-unique-callers rest queue seen
     else queue-unique-callers rest (Cons did queue) (bitset-set seen (u32-to-u64 did))
 
-remove-unique-defs: List U32 -> AnfSlab -> DenseCol DefId (List U32) -> DenseBitSet -> List U32 -> DenseBitSet -> (DenseBitSet, List U32)
+remove-unique-defs: List U32 -> AnfSlab -> CallerIndex -> DenseBitSet -> List U32 -> DenseBitSet -> (DenseBitSet, List U32)
 remove-unique-defs rejected slab rev-callers fns queue seen = case rejected of
   Nil -> (fns, queue)
   Cons did rest ->
@@ -1719,7 +1624,7 @@ remove-unique-defs rejected slab rev-callers fns queue seen = case rejected of
       next-fns = case anf-slab-def slab (DefId did) of
         None -> fns
         Some drow -> bitset-clear fns (u32-to-u64 drow.adef-name-sym)
-      callers = dcol-get-or Nil rev-callers (DefId did)
+      callers = callers-of rev-callers (DefId did)
     in case (queue, rest) of
       -- A single rejected callee already has a deduplicated caller list.
       (Nil, Nil) -> (next-fns, callers)
@@ -1730,7 +1635,7 @@ remove-unique-defs rejected slab rev-callers fns queue seen = case rejected of
 -- The reverse graph indexes plain calls. Before publishing any result,
 -- check every survivor against the final set, even if an edge was absent.
 -- A sparse round with no removals uses no extra convergence fuel.
-fixpoint-returns-unique-anf: U32 -> U32 -> AnfSlab -> TypePool -> DenseBitSet -> DenseBitSet -> DenseCol DefId (List U32) -> List U32 -> List U32 -> DenseBitSet -> DenseBitSet
+fixpoint-returns-unique-anf: U32 -> U32 -> AnfSlab -> TypePool -> DenseBitSet -> DenseBitSet -> CallerIndex -> List U32 -> List U32 -> DenseBitSet -> DenseBitSet
 fixpoint-returns-unique-anf step lim slab tpool uniq-heads seeded rev-callers candidates pending fns =
   if lt-u32 step lim then
     let
