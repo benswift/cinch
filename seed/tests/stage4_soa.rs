@@ -206,6 +206,7 @@ fn self_hosted_phase4_anf_opt_cqc3_and_cpk_writer_zero_leaks() {
         "cinch/soa/table.cinch",
         "cinch/anf/slab.cinch",
         "cinch/anf/opt.cinch",
+        "cinch/anf/local-uses.cinch",
         "cinch/packed-body.cinch",
         "cinch/document.cinch",
         "cinch/package-write.cinch",
