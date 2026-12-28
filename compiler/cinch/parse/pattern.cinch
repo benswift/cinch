@@ -40,7 +40,7 @@ import text/scan (
 import text/show (char-string, nat-to-string)
 
 export ByBuiltIn, ByMacro, ByTacticStep, ByTerm, ByTodo, after-have-assert-body, apply-by-args
-export attach-bad-target-hints, attach-compile-fail-attrs, attach-hints-for-decl,
+export attach-bad-target-hints, attach-compile-fail-attrs, hints-for-decl,
   attach-mutate-attrs
 export expect-colon-t, expect-punct-t, expect-word-t, finish-app, fold-by-terms, forget-atom-types,
   forget-token-groups
@@ -260,9 +260,12 @@ repeated-hint: String -> List (Span, String, Result String String) -> Option Str
 repeated-hint name hints = case find (\(sp, prior, hint) -> hint-family name == hint-family prior) hints of
   Some (sp, prior, hint) -> Some prior
   None -> None
-attach-hints-for-decl: Decl -> String -> List (Span, String, Result String String) -> List Decl -> List Decl
-attach-hints-for-decl decl name hints prior = case hints of
-  [] -> prior
+
+-- Check the stack against earlier hints for this owner. The caller adds
+-- the resulting group to the block only after the whole stack is checked.
+hints-for-decl: Decl -> String -> List (Span, String, Result String String) -> List Decl -> List Decl
+hints-for-decl decl name hints prior = case hints of
+  [] -> []
   (sp, family, value) : rest ->
     if family == "simp" || family == "rewrite" then
       let checked = case decl of
@@ -273,7 +276,7 @@ attach-hints-for-decl decl name hints prior = case hints of
                   Err ("two `" <> family <> "` attributes on one construct")
                   else value)
             other -> Err ("`#[" <> family <> "]` attaches only to a `proof` declaration") in
-      (DInlineHint sp name checked) : (attach-hints-for-decl decl name rest prior)
+      (DInlineHint sp name checked) : (hints-for-decl decl name rest prior)
     else if family == "trust-contract" then
       let checked = case decl of
             DForeign _ direction _ _ _ _ ->
@@ -285,7 +288,7 @@ attach-hints-for-decl decl name hints prior = case hints of
                     else value)
               else Err "`#[trust-contract]` attaches to a `foreign import` declaration, not `foreign export`"
             other -> Err "`#[trust-contract]` attaches only to a `foreign import` declaration" in
-      (DInlineHint sp name checked) : (attach-hints-for-decl decl name rest prior)
+      (DInlineHint sp name checked) : (hints-for-decl decl name rest prior)
     else if family == "global-allocator" then
       let checked = case decl of
             DForeign _ direction _ _ _ _ ->
@@ -302,11 +305,11 @@ attach-hints-for-decl decl name hints prior = case hints of
                 None -> if prior-function-hint name "global-allocator" prior then
                   Err "two `global-allocator` attributes on one construct"
                   else value) in
-      (DInlineHint sp name checked) : (attach-hints-for-decl decl name rest prior)
+      (DInlineHint sp name checked) : (hints-for-decl decl name rest prior)
     else if family == "allow" || family == "deny" then
-      (DInlineHint sp name value) : (attach-hints-for-decl decl name rest prior)
+      (DInlineHint sp name value) : (hints-for-decl decl name rest prior)
     else if family == "diverges" && (case decl of DProof _ _ -> True; DSpec _ _ -> True; DCorec _ _ -> True; _ -> False) then
-      (DInlineHint sp name (Err "`#[diverges]` cannot attach to `spec`, `proof`, or `corec` definitions")) : (attach-hints-for-decl decl name rest prior)
+      (DInlineHint sp name (Err "`#[diverges]` cannot attach to `spec`, `proof`, or `corec` definitions")) : (hints-for-decl decl name rest prior)
     else let category = hint-family family in
     let hint = (case repeated-hint family rest of
       Some earlier -> if earlier == family then Err ("two `" <> family <> "` attributes on one construct") else Err "one function carries one inline hint"
@@ -319,7 +322,7 @@ attach-hints-for-decl decl name hints prior = case hints of
          else if category == "diverges" || category == "decreases" || category == "recurrence" then Err ("two `" <> category <> "` attributes on one construct")
          else Err "one function carries one inline hint")
         else value) in
-    (if family == "unroll" then DUnrollHint sp name hint else DInlineHint sp name hint) : (attach-hints-for-decl decl name rest prior)
+    (if family == "unroll" then DUnrollHint sp name hint else DInlineHint sp name hint) : (hints-for-decl decl name rest prior)
 attach-bad-target-hints: List (Span, String, Result String String) -> List Decl -> List Decl
 attach-bad-target-hints hints prior = case hints of
   [] -> prior

@@ -474,6 +474,20 @@ fn noinline_and_inline_never_together_are_a_duplicate() {
 }
 
 #[test]
+fn hints_on_separate_declarations_are_scoped_by_owner_and_family() {
+    expect_err(
+        "duplicate across signature and body",
+        common::cinch_corpus::source("attributes", "duplicate_hint_across_declarations"),
+        "inline hint",
+    );
+    expect_ok(
+        "distinct owners and families",
+        common::cinch_corpus::source("attributes", "independent_hint_families"),
+        42,
+    );
+}
+
+#[test]
 fn inline_hint_placement_is_checked() {
     expect_err(
         "inline-on-alt",
