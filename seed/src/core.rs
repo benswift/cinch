@@ -4508,9 +4508,9 @@ pub struct FnMeta {
     /// mult)`); every unlisted parameter behaves as `%many`. Driving
     /// never duplicates or drops these (section 3, linear values).
     pub linear: Vec<(usize, crate::types::Mult)>,
-    /// Owned `Obj` parameters whose type is statically non-`Copy` with `%1`/`%aff`
-    /// usage: any non-nullary heap block passed here is guaranteed uniquely owned
-    /// (`rc == 1`), enabling branchless `Release` and unconditional `Reuse`.
+    /// Parameters whose source type is non-`Copy` with `%1`/`%aff` usage.
+    /// Lowering can retain temporary aliases, so branchless release also
+    /// requires the post-RC call-site proof in `rc::prove_uniqueness`.
     pub unique_params: Vec<usize>,
     /// Parameters whose type is a closed uniform nullary-only `data` enum
     /// (every inhabitant is an immortal static block, so dup/drop are no-ops).

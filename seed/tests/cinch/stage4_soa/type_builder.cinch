@@ -8,7 +8,7 @@ import cinch/soa/type-pool (
   type-id-raw, type-pool-has-meta, type-pool-head-sym, type-pool-intern-row,
   type-pool-is-arrow, type-pool-len, type-pool-row
 )
-import cinch/type/syntax (KType, UApp, UArg, UCon, UEnd, UFun, UMeta, UTuple)
+import cinch/type/syntax (KFun, KType, UApp, UArg, UCon, UEnd, UFun, UFunEff, UMeta, URow, UTuple)
 import data/machine (eq-u32, eq-u64, u32-to-u64, wrapping-add-u64, wrapping-sub-u64)
 import data/option (None, Some)
 import relation/eq (Eq)
@@ -24,14 +24,15 @@ main: Int
 main =
   let
     int = UCon "Int" KType
-    wrapped = UApp (UCon "Wrap" KType) (UMeta 1 KType)
+    wrapped = UApp (UCon "Wrap" (KFun KType KType)) (UMeta 1 KType)
     (s1, t1, first) = type-builder-intern-utype (sym-builder-with-capacity 1) (type-builder-with-capacity 1) wrapped
     (s2, t2) = fill s1 t1 2048
     (s3, t3, again) = type-builder-intern-utype s2 t2 wrapped
     (s4, t4, arrow) = type-builder-intern-utype s3 t3 (UFun wrapped int)
     (s5, t5, tuple) = type-builder-intern-utype s4 t4 (UTuple (UArg int (UArg wrapped UEnd)))
-    names = freeze-symbols s5
-    pool = freeze-types t5
+    (s6, t6, effectful) = type-builder-intern-utype s5 t5 (UFunEff wrapped (URow UEnd) int)
+    names = freeze-symbols s6
+    pool = freeze-types t6
     (more, added) = type-pool-intern-row pool tpool-tag-meta trep-unknown tflag-has-meta 3000 0
     (dup, same) = type-pool-intern-row more tpool-tag-meta trep-unknown tflag-has-meta 1 0
     args-ok = case (extra-get pool.tpool-extra 0, extra-get pool.tpool-extra 1) of
@@ -40,7 +41,9 @@ main =
   in if eq-u32 (type-id-raw first) (type-id-raw again)
     && sym-pool-resolve-u32 names (type-pool-head-sym pool again) == "Wrap"
     && type-pool-is-arrow pool arrow && type-pool-has-meta pool arrow
-    && type-pool-has-meta pool tuple && eq-u64 (extra-len pool.tpool-extra) 2 && args-ok
+    && type-pool-has-meta pool tuple && eq-u64 (extra-len pool.tpool-extra) 4 && args-ok
+    && type-pool-is-arrow pool effectful && type-pool-has-meta pool effectful
+    && eq-u32 (type-pool-row pool effectful).trow-b 2
     && eq-u32 (type-id-raw same) (type-pool-row pool first).trow-b
     && eq-u64 (type-pool-len pool) (u32-to-u64 (type-id-raw added))
     && eq-u64 (type-pool-len dup) (wrapping-add-u64 (type-pool-len pool) 1)
