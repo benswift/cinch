@@ -43,3 +43,11 @@ fn hidden_constructors_cannot_be_imported_by_alias() {
     assert!(error.contains("Second"), "{error}");
     common::cleanup(&bad);
 }
+
+#[test]
+fn source_body_waves_preserve_dependency_and_diagnostic_order() {
+    let source = common::cinch_corpus::source("bootstrap_resolve", "source_body_waves");
+    let dir = common::project("source-waves", &[("Main.cinch", source)]);
+    assert_eq!(common::run_executable(&dir, "Main.cinch").unwrap(), 0);
+    common::cleanup(&dir);
+}
