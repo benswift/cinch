@@ -1115,13 +1115,13 @@ core-sources-index: TotalCoreSources -> TotalCoreIndex
 core-sources-index sources = sources.index
 with-core-source-declarations: list/List CoreData -> TotalCoreSources -> TotalCoreSources
 with-core-source-declarations declarations sources = case sources of
-  TotalCoreSources resolved exported index primitives prior profile -> TotalCoreSources resolved exported index primitives declarations profile
+  TotalCoreSources resolved exported index primitives prior profile holes -> TotalCoreSources resolved exported index primitives declarations profile holes
 extend-core-source-primitives: list/List (String, Scheme, PrimitiveImplementation) -> TotalCoreSources -> TotalCoreSources
 extend-core-source-primitives additions sources = case additions of
   [] -> sources
   first : rest -> case sources of
-    TotalCoreSources resolved exported index primitives declarations profile ->
-      TotalCoreSources resolved exported index (core-index-primitives additions primitives) declarations profile
+    TotalCoreSources resolved exported index primitives declarations profile holes ->
+      TotalCoreSources resolved exported index (core-index-primitives additions primitives) declarations profile holes
 -- Extend the actual declaration set. Conflicting definitions never replace
 -- a checked predecessor or silently gain its source/structural authority.
 extend-total-core-sources: list/List CoreDefinition -> TotalCoreSources -> Option TotalCoreSources
@@ -1134,12 +1134,12 @@ extend-total-core-sources definitions sources = case definitions of
       Ok native -> case hash-map/lookup native (sources.exported) of
         Some prior -> None
         None -> case sources of
-          TotalCoreSources resolved exported (TotalCoreIndex index) primitives declarations profile ->
+          TotalCoreSources resolved exported (TotalCoreIndex index) primitives declarations profile holes ->
             extend-total-core-sources rest (TotalCoreSources
               (hash-map/insert (definition.name) (definition, False) resolved)
               (hash-map/insert native definition exported)
               (TotalCoreIndex (hash-map/insert (definition.name) definition index))
-              primitives declarations profile)
+              primitives declarations profile (holes || core-definition-has-proof-todo definition))
 core-sources-data: TotalCoreSources -> list/List CoreData
 core-sources-data sources = sources.declarations
 -- Match the reduction lookup: ambiguous resolved names are not callable.
@@ -1149,10 +1149,10 @@ core-source-definition-rows: list/List (String, (CoreDefinition, Bool)) -> list/
 core-source-definition-rows rows = filter-map (\(name, pair) -> case pair of (definition, duplicate) -> if duplicate then None else Some definition) rows
 total-core-sources: list/List CoreDefinition -> TotalCoreSources
 total-core-sources definitions =
-  index-source-definitions (reverse definitions) hash-map/empty hash-map/empty hash-map/empty
-index-source-definitions: list/List CoreDefinition -> HashMap String (CoreDefinition, Bool) -> HashMap String CoreDefinition -> HashMap String CoreDefinition -> TotalCoreSources
-index-source-definitions definitions resolved native index = case definitions of
-  [] -> TotalCoreSources resolved native (TotalCoreIndex index) hash-map/empty [] None
+  index-source-definitions (reverse definitions) hash-map/empty hash-map/empty hash-map/empty False
+index-source-definitions: list/List CoreDefinition -> HashMap String (CoreDefinition, Bool) -> HashMap String CoreDefinition -> HashMap String CoreDefinition -> Bool -> TotalCoreSources
+index-source-definitions definitions resolved native index holes = case definitions of
+  [] -> TotalCoreSources resolved native (TotalCoreIndex index) hash-map/empty [] None holes
   definition : rest -> let name = definition.name in
     let duplicate = case hash-map/lookup name resolved of Some entry -> True; None -> False in
     let exported = (case export-global name of
@@ -1160,8 +1160,9 @@ index-source-definitions definitions resolved native index = case definitions of
       Err error -> native) in
     index-source-definitions rest (hash-map/insert name (definition, duplicate) resolved) exported
       (if duplicate then index else hash-map/insert name definition index)
+      (holes || core-definition-has-proof-todo definition)
 replace-source-definition: TotalCoreSources -> CoreDefinition -> String -> TotalCoreSources
-replace-source-definition (TotalCoreSources resolved native (TotalCoreIndex index) primitives declarations profile) definition spelling =
+replace-source-definition (TotalCoreSources resolved native (TotalCoreIndex index) primitives declarations profile holes) definition spelling =
   let name = definition.name in
   let duplicate = case hash-map/lookup name resolved of Some (prior, repeated) -> repeated; None -> False in
   let replace-native = (case hash-map/lookup spelling native of
@@ -1170,11 +1171,11 @@ replace-source-definition (TotalCoreSources resolved native (TotalCoreIndex inde
   TotalCoreSources (hash-map/insert name (definition, duplicate) resolved)
     (if replace-native then hash-map/insert spelling definition native else native)
     (TotalCoreIndex (if duplicate then index else hash-map/insert name definition index)) primitives declarations profile
+    (holes || core-definition-has-proof-todo definition)
 indexed-source-function: list/List BodyBinding -> TotalCoreSources -> list/List CoreData -> String -> Option TotalFunction
-indexed-source-function bindings source datas native = case source of
-  TotalCoreSources resolved exported index primitives declarations profile -> (case hash-map/lookup native exported of
-    Some definition -> source-function-for-definition bindings index datas definition native
-    None -> None)
+indexed-source-function bindings source datas native = case hash-map/lookup native (source.exported) of
+  Some definition -> source-function-for-definition bindings (source.index) datas definition native
+  None -> None
 source-function-for-definition: list/List BodyBinding -> TotalCoreIndex -> list/List CoreData -> CoreDefinition -> String -> Option TotalFunction
 source-function-for-definition bindings index datas definition native = case indexed-total-function bindings index definition native of
   Some function -> Some function
