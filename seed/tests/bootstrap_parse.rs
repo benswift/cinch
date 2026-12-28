@@ -361,6 +361,23 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
         .map(|i| common::cinch_corpus::fill(template, &[("index", &i.to_string())]))
         .collect();
     let module_template = common::cinch_corpus::source("bootstrap_parse", "module_groups");
+    // A single named module with many indented members. Hints must
+    // stay with their subjects and case alternatives with their equations.
+    let member = common::cinch_corpus::source("bootstrap_parse", "layout_member");
+    let body: String = (0..1200)
+        .map(|i| common::cinch_corpus::fill(member, &[("index", &i.to_string())]))
+        .collect();
+    let members = body.trim_end().replace('\n', "\n  ");
+    let layout = common::cinch_corpus::fill(module_template, &[("index", "0"), ("members", &members)]);
+    assert!(layout.len() >= 131_072);
+    // Separate the two hints by more than a full worker range.
+    let duplicate = common::cinch_corpus::fill(
+        common::cinch_corpus::source("bootstrap_parse", "layout_duplicate_hint"),
+        &[("groups", large.trim_end())],
+    );
+    let members = duplicate.trim_end().replace('\n', "\n  ");
+    let hints = common::cinch_corpus::fill(module_template, &[("index", "0"), ("members", &members)]);
+    assert!(hints.len() >= 65_536);
     let modules: String = (0..40)
         .map(|m| {
             let body: String = (m * 64..(m + 1) * 64)
@@ -383,7 +400,8 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
     let operators = common::cinch_corpus::source("bootstrap_parse", "section_operators");
     for (tag, input) in [
         ("PLAIN", plain.as_str()), ("MODULES", modules.as_str()), ("QUERY", query.as_str()),
-        ("GROUPS", large.as_str()), ("BUNDLE", sections), ("REC", recovery), ("MARKERS", markers),
+        ("LAYOUT", layout.as_str()), ("HINTS", hints.as_str()), ("GROUPS", large.as_str()),
+        ("BUNDLE", sections), ("REC", recovery), ("MARKERS", markers),
         ("ISLANDS", islands), ("OPERATORS", operators), ("WINDOWS", windows),
     ] {
         let mut reports = BTreeSet::new();
@@ -396,6 +414,16 @@ fn parallel_module_token_ranges_preserve_layout_and_order() {
                 stderr.split_whitespace().any(|word| word == "leaked=0"),
                 "{tag}, {workers} workers: {stderr}"
             );
+            if tag == "HINTS" {
+                assert!(report.lines().any(|s| s == "H HINTS hinted one function carries one inline hint"));
+            }
+            if tag == "LAYOUT" {
+                assert_eq!(parse_report(&report).0[tag].unmodeled, 0);
+                let ctors = report.lines().filter_map(|s| s.strip_prefix("C LAYOUT "));
+                assert!(ctors.eq((0..1200).map(|i| format!("Wrap{i}"))));
+                let values = report.lines().filter_map(|s| s.strip_prefix("D LAYOUT value"));
+                assert!(values.eq((0..2400).map(|i| (i / 2).to_string())));
+            }
             if matches!(tag, "GROUPS" | "PLAIN" | "MODULES" | "QUERY") {
                 assert_eq!(parse_report(&report).0[tag].unmodeled, 0);
                 let prefix = format!("D {tag} ");

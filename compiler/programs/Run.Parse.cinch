@@ -135,6 +135,7 @@ dump-one tag d acc = case d of
   DDecl _ member rest -> dump-one tag rest (dump-one tag member acc)
   DDeclsEnd _ -> acc
   DGeneratedGroup _ _ _ inner -> dump-one tag inner acc
+  DInlineHint _ n (Err msg) -> Cons (concat-all ["H ", tag, " ", n, " ", msg]) acc
   DData s n params ctors -> dump-ctors tag n ctors (named-line tag n acc)
   DRecord s n params fields -> dump-ctors tag n fields (named-line tag n acc)
   DClass s n ps members -> dump-one tag members (named-line tag n acc)
