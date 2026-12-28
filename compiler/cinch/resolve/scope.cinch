@@ -988,17 +988,25 @@ module-visibility m done base checked =
   in (declared, visible, views, errors <> clashes <> qualified-duplicates (m.span) qualified empty)
 
 hide-mutation-selectors: list/List Decl -> list/List Binding -> list/List Binding
-hide-mutation-selectors body bindings = list/filter (\b -> case b of Binding name owner (GlobalId _ _ (GlobalSymbol symbol)) -> bool/not (mutation-selector-symbol symbol body || opaque-data-ctor-symbol symbol body)) bindings
+hide-mutation-selectors body bindings = case bindings of
+  [] -> []
+  _ ->
+    let hidden = hidden-symbols body empty
+    in if hash-map/is-empty hidden then bindings
+       else list/filter (\b -> bool/not (referenced (binding-symbol b) hidden)) bindings
 
-opaque-data-ctor-symbol: String -> list/List Decl -> Bool
-opaque-data-ctor-symbol symbol declarations = any (\d -> case d of
-  DOpaqueData _ _ ctors -> elem symbol ctors
-  other -> False) declarations
-
-mutation-selector-symbol: String -> list/List Decl -> Bool
-mutation-selector-symbol symbol declarations = any (\d -> case d of
-  DSource sp "#mutation-targets" metadata -> (case context-field "helper" metadata of JStr helper -> symbol == helper; other -> False)
-  other -> False) declarations
+-- Index definition-site symbols once. An alias changes a binding's visible
+-- name, but must never expose an opaque constructor or mutation helper.
+hidden-symbols: list/List Decl -> HashMap String Bool -> HashMap String Bool
+hidden-symbols declarations hidden = case declarations of
+  [] -> hidden
+  d : rest -> case d of
+    DOpaqueData _ _ ctors ->
+      hidden-symbols rest (foldl (\acc symbol -> hash-map/insert symbol True acc) hidden ctors)
+    DSource _ "#mutation-targets" metadata -> case context-field "helper" metadata of
+      JStr helper -> hidden-symbols rest (hash-map/insert helper True hidden)
+      _ -> hidden-symbols rest hidden
+    _ -> hidden-symbols rest hidden
 
 mutation-requested: list/List Decl -> Bool
 mutation-requested declarations = any (\d -> case d of
