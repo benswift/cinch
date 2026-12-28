@@ -7,7 +7,7 @@ import cinch/report (Diagnostic)
 import cinch/structural
 import cinch/structural-document
 import cinch/total (read-total-function, total-function-equal, total-parameters, total-result)
-import cinch/type/mismatch (enrich-type-mismatch, mismatch-message-with)
+import cinch/type/mismatch (enrich-type-mismatch, mismatch-message-with, render-store-error)
 import cinch/type/pretty (
   app-head-name, apply-app-spine, arrow-constructor, display-type-text, empty-store, enter-level,
   fresh-id, function-pi, kind-result-carrier, known-metas, lookup-active-repr, lower, mismatch,
@@ -18,7 +18,7 @@ import cinch/type/pretty (
 import cinch/type/reduction (reduce-tree)
 import cinch/type/syntax (
   ArrowUsage, BufferLength, Cell, ErrorLog, FamilyIndex, KEffect, KFun, KProp, KRegion, KRow, KType,
-  KValue, Kind, MismatchError, PlainError, QCons, QEnd, Quant, Quants, ReplaceBound, ReplaceMeta,
+  KValue, Kind, QCons, QEnd, Quant, Quants, ReplaceBound, ReplaceMeta,
   ReplaceRigid, Store, StoreError, TypeFamilyRule, TypeFamilyRuleSet, TypeSubstitution, UApp, UArg,
   UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead,
   UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath,
@@ -256,19 +256,10 @@ carrier-spine fields values = case fields of
   UEnd -> True
   UArg first rest -> (if values then (carrier-type first || (carrier-node first && (case type-kind first of KValue c -> True; other -> False))) else carrier-node first) && carrier-spine rest values
   other -> False
--- The binder spine and its list form. `UForall` holds the spine so that
--- every occurrence in the `Kind`/`UType` group is a direct constructor
--- field; the rest of the type engine speaks `List Quant`, so the two
--- forms meet here. A spine of `n` binders converts in `n` steps, which is
--- the binder count of one polytype, not the size of a type tree.
-render-store-error: StoreError -> Diagnostic
-render-store-error entry = case entry of
-  PlainError diagnostic -> diagnostic
-  MismatchError label sp a b -> Diagnostic label sp (mismatch-message a b)
 render-store-errors: list/List StoreError -> list/List Diagnostic
 render-store-errors entries = case entries of
   [] -> []
-  entry : rest -> (render-store-error entry) : (render-store-errors rest)
+  entry : rest -> (render-store-error mismatch-message entry) : (render-store-errors rest)
 store-errors: Store -> list/List Diagnostic
 store-errors st = case st of Store label next level cells (ErrorLog count errors _ _ _ _ _) numbers in-law depth fams proms epoch origins fam-map -> render-store-errors (reverse errors)
 fresh-meta: Kind -> Store -> (UType, Store)
