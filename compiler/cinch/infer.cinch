@@ -83,10 +83,9 @@ import cinch/infer/temporal (
   module-has-jpl-profile, source-check-declarations, source-complete-native, source-module-families
 )
 import cinch/infer/termination (
-  check-termination-and-redundant-diverges, collect-initial-div, def-owner-mod, has-decl-lint,
+  check-termination-and-redundant-diverges, def-owner-mod, has-decl-lint,
   has-inline-hint, has-mod-lint, has-profile-tag, imported-diverging
 )
-import cinch/infer/termination/inhabited (check-inhabited)
 import cinch/infer/type-conv (builtins, prelim-mod-nat, primitive-kinds)
 import cinch/instance
 import cinch/layout (check-layouts-with-lookup, fixed-array-parts, pod-type-layout, value-layout-of)
@@ -673,8 +672,7 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
         ElaborationImports (Ok loaded) _ _ _ _ _ _ _ -> imported-diverging (list/map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
         other -> [] in
   let (redundant-div-rows, divergence-rows, term-store) = case store-errors verified of
-        [] -> (case check-termination-and-redundant-diverges tuning home ds (is-corec-name kinds) imported-div specs datas core todo-store of
-          (rows, facts, checked) -> (rows, facts, check-inhabited datas (collect-initial-div ds core) core checked))
+        [] -> check-termination-and-redundant-diverges tuning home ds (is-corec-name kinds) imported-div specs datas core todo-store
         other -> ([], [], todo-store) in
   let (redundant-pat-rows, pat-store) = case store-errors verified of
         [] -> check-redundant-patterns tuning home ds term-store
