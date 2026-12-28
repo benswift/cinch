@@ -945,3 +945,59 @@ contains later candidates and the first diagnostic follows source order.
   had no heap allocation or indirect apply. The top-level `partial`
   entry allocated a one-field constructor and called specialized readers
   directly.
+
+## Scaling the parser after contextual queries
+
+A CPU profile of a file containing 12,000 functions showed why dividing
+a file among four workers appeared to produce a tenfold speedup.
+Before dispatching each declaration, the parser searched the entire
+prefix for a signature named `query`. Splitting the work also shortened
+those searches. The checker for that contextual keyword now runs only
+when the declaration begins with `query`. The token partitioner keeps
+such a block together because a signature in an earlier group can
+change the meaning of the final equation.
+
+For large files of simple signatures and equations, workers now lex
+and parse their own ranges on the existing `parMap` pool. The layout
+wrapper around a sequence of modules used to hide those modules from
+the token range splitter. Whole modules with simple members can also
+use the new path. Proposed cuts start at column one after LF. Each
+worker checks its bounds, token classes, layout and declaration kinds.
+All ranges must finish at EOF with a compatible operator environment.
+If any fails, the normal parser handles the original file and diagnostics.
+Block-wide lowering and the final module order remain deterministic.
+The fast path begins at 128 KiB and targets at least 64 KiB per task.
+
+### Paired Stage 3 measurements
+
+Six alternating pairs per worker count compared `4dc132fae` with
+`da485510f` on Linux x86-64 with a four-CPU quota. Both probes used
+the same pinned library and runtime. The compiler input is the frozen
+16,432,674-byte bundle from the earlier stage, including its entry.
+Each pair produced identical module names, order and source coordinates.
+The table reports median seconds inside the parser. Speedups compare
+one worker with four on the same revision.
+
+| Source | Revision | 1 worker | 2 workers | 4 workers | Speedup |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 12,000 functions | Before | 3.839 | 0.721 | 0.377 | 10.17× |
+| 12,000 functions | After | 0.217 | 0.163 | 0.104 | 2.09× |
+| 128 modules in one file | Before | 0.608 | 0.548 | 0.554 | 1.10× |
+| 128 modules in one file | After | 0.261 | 0.185 | 0.128 | 2.04× |
+| Compiler bundle | Before | 4.223 | 2.298 | 1.923 | 2.20× |
+| Compiler bundle | After | 4.096 | 2.443 | 1.616 | 2.53× |
+
+Both generated files improved in all six pairs at every worker count.
+The bundle still uses its existing file-level scheduling. Only two
+one-worker and four four-worker pairs favored the new parser, and the
+two-worker median grew. The bundle evidence is inconclusive. Including
+startup, input and tree release, the new bundle medians were 4.50 and
+2.24 seconds on one and four workers. None of these ratios measures a
+complete compilation.
+
+A separate leak-checked run on 12,000 functions reduced four-worker
+peak live bytes from 51,076,084 to 28,087,972. Cumulative allocated
+bytes increased from 105,998,869 to 110,250,821. Each range still needs
+its own byte copy of the input. The one-worker run reduced peak bytes
+from 45,340,582 to 41,404,182 and cumulative bytes from 87,584,588 to
+84,415,924.
