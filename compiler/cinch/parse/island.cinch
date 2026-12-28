@@ -15,7 +15,7 @@ import algebra/semigroup
 import cinch/ast
 import cinch/ast/codec (source-expression-children)
 import cinch/parse/boundary (scan-quoted, skip-block-comment, skip-line-comment)
-import cinch/parse/source (normalize-unicode-source, source-candidate)
+import cinch/parse/source (source-candidate, unicode-rewrite-from)
 import cinch/parse/token (Fix)
 import cinch/parse/type (PBad, POk, Ps, is-punct-t, sp-of)
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
@@ -149,6 +149,12 @@ is-bang-island-at src idx =
       let k = count-hashes src (idx + 1) 0 in
       b-at src (idx + 1 + k) == 123
     else False
+
+-- A bang in a name or a target condition does not open an island.
+-- Use exactly the same lookahead during preflight and masking.
+island-opener: Bytes -> Nat -> U8 -> Bool
+island-opener src i b =
+  (b == 96 || (b == 33 && is-bang-island-at src i)) && i > 0 && is-ident-byte (b-at src (i - 1))
 
 bytes-may-have-island: Bytes -> Bool
 bytes-may-have-island src =
@@ -592,7 +598,7 @@ mask-walk src pos output =
       mask-walk src (skip-block-comment src (idx + 2) end 1) output
     else if b == 34 || (b == 39 && is-cinch-char-lit-at src idx) then
       mask-walk src (scan-quoted src (idx + 1) end b) output
-    else if (b == 96 || (b == 33 && is-bang-island-at src idx)) && idx > 0 && is-ident-byte (b-at src (idx - 1)) then
+    else if island-opener src idx b then
       -- Coordinates here are relative to the opener. Only end-byte is used.
       case scan-raw-island-at src idx 1 1 of
         Some scan | scan.end-byte >= idx + 3 ->
@@ -602,36 +608,42 @@ mask-walk src pos output =
         _ -> mask-walk src (idx + 1) output
     else mask-walk src (idx + 1) output
 
--- On compiler bundles most backticks and Unicode occur in comments or
--- strings. Skip both rewrites only while their cursors provably agree.
--- In particular, normalization treats every -- and apostrophe as an
--- opener. Masking distinguishes operators and identifier suffixes.
+-- Return the first byte where the two cursors may diverge. Normalization
+-- treats every -- and apostrophe as an opener. Masking distinguishes
+-- operators and identifier suffixes. Never resume inside a quote or comment.
 #[diverges]
-unchanged-source: Bytes -> Nat -> Bool
-unchanged-source src pos =
+unchanged-prefix: Bytes -> Nat -> Nat
+unchanged-prefix src pos =
   let i = source-candidate src pos True True
       end = len src in
-  if i >= end then True
+  if i >= end then end
   else
     let b = get-u8 src i in
     if b == 45 && b-at src (i + 1) == 45 then
-      if is-cinch-line-comment-at src i then unchanged-source src (skip-line-comment src (i + 2) end)
-      else False
+      if is-cinch-line-comment-at src i then unchanged-prefix src (skip-line-comment src (i + 2) end)
+      else i
     else if b == 123 && b-at src (i + 1) == 45 then
-      unchanged-source src (skip-block-comment src (i + 2) end 1)
+      unchanged-prefix src (skip-block-comment src (i + 2) end 1)
     else if b == 34 || (b == 39 && is-cinch-char-lit-at src i) then
-      unchanged-source src (scan-quoted src (i + 1) end b)
-    else if b == 39 || b >= 128 || b == 96 || b == 33 then False
-    else unchanged-source src (i + 1)
+      unchanged-prefix src (scan-quoted src (i + 1) end b)
+    else if b == 39 || b >= 128 || island-opener src i b then i
+    else unchanged-prefix src (i + 1)
 
 prepare-source: Bytes -> (Bytes, Bytes)
 prepare-source raw =
   if not (bytes-may-have-island raw) then
     -- No Unicode math alias introduces a backtick or an exclamation mark.
-    let src = normalize-unicode-source raw in (src, src)
-  else if unchanged-source raw 0 then (raw, raw)
+    (case unicode-rewrite-from raw 0 of
+      None -> (raw, raw)
+      Some src -> (src, src))
   else
-    let src = normalize-unicode-source raw in (src, mask-walk src 0 None)
+    let pos = unchanged-prefix raw 0 in
+    if pos == len raw then (raw, raw)
+    else case unicode-rewrite-from raw pos of
+      None -> (raw, mask-walk raw pos None)
+      -- A rewrite can change the lookahead of the preceding byte
+      -- (for example - followed by a right arrow becomes --).
+      Some src -> (src, mask-walk src 0 None)
 
 mask-island-source: Bytes -> Bytes
 mask-island-source src =

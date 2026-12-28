@@ -15,7 +15,7 @@ import data/string (concat-all, to-bytes)
 import prim/wide (simd-u8x16-cmpeq, simd-u8x16-movemask, simd-u8x16-splat)
 import text/lex/token (Span)
 
-export normalize-unicode-source, source-candidate
+export unicode-rewrite-from, source-candidate
 
 -- The two passes have different quote and recovery rules. Only skip bytes
 -- that cannot start a token of interest. The overlapping load checks the
@@ -64,13 +64,13 @@ source-run: Bytes -> Nat -> Nat -> String
 source-run src start end = slice-src src (Span (nat-to-u64-clamped start) (nat-to-u64-clamped end) 1 1)
 
 #[diverges]
-normalize-runs: Bytes -> Nat -> Nat -> List String -> Bytes
+normalize-runs: Bytes -> Nat -> Nat -> List String -> Option Bytes
 normalize-runs src start pos acc =
   let i = source-candidate src pos False True
       end = len src in
   if i >= end then case acc of
-    [] -> src
-    _ -> to-bytes (concat-all (reverse (source-run src start end : acc)))
+    [] -> None
+    _ -> Some (to-bytes (concat-all (reverse (source-run src start end : acc))))
   else
     let c = get src i in
     if c == 34 || c == 39 then
@@ -80,7 +80,7 @@ normalize-runs src start pos acc =
       normalize-runs src start next acc
     else if c < 128 then normalize-runs src start (i + 1) acc
     else case utf8-at src i of
-      None -> src
+      None -> None
       Some (ch, width) -> case unicode-math-alias (char/code ch) of
         None -> normalize-runs src start (i + width) acc
         Some ascii -> normalize-runs src (i + width) (i + width) (ascii : source-run src start i : acc)
@@ -97,5 +97,9 @@ ascii-source src pos =
   else if pos < len src then get-u8 src pos < 128 && ascii-source src (pos + 1)
   else True
 
-normalize-unicode-source: Bytes -> Bytes
-normalize-unicode-source src = if ascii-source src 0 then src else normalize-runs src 0 0 []
+-- The caller has already checked the prefix through a shared token
+-- boundary. Keep byte zero as the start of the first unchanged run so
+-- an actual replacement still copies the prefix into the new buffer.
+unicode-rewrite-from: Bytes -> Nat -> Option Bytes
+unicode-rewrite-from src pos =
+  if ascii-source src pos then None else normalize-runs src 0 pos []
