@@ -916,14 +916,16 @@ total-core-term-list terms = case terms of
   CArgumentsEnd sp -> Some []
   CArgument sp first rest -> (case total-core-term-list rest of Some more -> Some (first : more); None -> None)
   other -> None
+-- Reject unsupported signatures before walking the full definition.
+-- Every accepted row must still be closed and have checked result types.
 total-core-row: list/List BodyBinding -> TotalCoreIndex -> CoreDefinition -> Option (Json, list/List String)
-total-core-row bindings index definition = if not (core-definition-closed definition && core-definition-result-types definition) then None else
+total-core-row bindings index definition =
   case scheme-params (definition.scheme) of
     [] -> case scheme-requirements (definition.scheme) of
       [] -> case definition.givens of
         [] -> case definition.clauses of
           [CoreClause sp patterns body] -> case total-core-signature (scheme-body (definition.scheme)) of
-            Some (parameters, result) -> case export-global (definition.name) of
+            Some (parameters, result) | core-definition-closed definition && core-definition-result-types definition -> case export-global (definition.name) of
               Ok native -> case total-core-flatten patterns body of
                 (arguments, inner) -> (case total-core-parameters parameters arguments of
                   Some scope -> (case total-core-expression bindings index scope inner of
@@ -931,7 +933,7 @@ total-core-row bindings index definition = if not (core-definition-closed defini
                     None -> None)
                   None -> None)
               Err error -> None
-            None -> None
+            other -> None
           other -> None
         other -> None
       other -> None
@@ -1088,8 +1090,16 @@ projection-expression sort datas scope term = case term of
             None -> None
           None -> None)
   other -> None
+-- Only a chain of single-arm matches ending in a local can be a
+-- projection. Reject computed results before looking up any constructor.
+projection-candidate: CoreTerm -> Bool
+projection-candidate term = case term of
+  CLocal _ _ _ _ [] -> True
+  CCase _ _ _ (CAlternative _ _ body (CAlternativesEnd _)) -> projection-candidate body
+  other -> False
+
 core-field-projection: list/List CoreData -> CoreDefinition -> String -> Option TotalFunction
-core-field-projection datas definition native = if not (core-definition-closed definition && core-definition-result-types definition) then None else
+core-field-projection datas definition native =
   let sc = definition.scheme in
   case scheme-params sc of
     [] -> case scheme-requirements sc of
@@ -1097,7 +1107,9 @@ core-field-projection datas definition native = if not (core-definition-closed d
         [] -> case scheme-body sc of
           UFun (UCon domain KType) (UCon result KType) -> case definition.clauses of
             [CoreClause sp [CPVar at input id label] body] ->
-              if not (projection-result-sort result && contract-equal input (UCon domain KType) && contract-equal (core-effects body) (URow UEnd)) then None else
+              if not (projection-result-sort result && projection-candidate body
+                && core-definition-closed definition && core-definition-result-types definition
+                && contract-equal input (UCon domain KType) && contract-equal (core-effects body) (URow UEnd)) then None else
                 (case projection-expression result datas [(id, input, [])] body of Some steps -> source-field-projection native domain result steps; None -> None)
             other -> None
           other -> None
