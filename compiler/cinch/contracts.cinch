@@ -186,13 +186,14 @@ field name doc = case doc of
 reference-index: list/List String -> HashMap String Bool
 reference-index names = reference-index-from names empty
 
+-- Repeated references need no new path through the persistent map.
 reference-index-from: list/List String -> HashMap String Bool -> HashMap String Bool
 reference-index-from names index = case names of
   [] -> index
-  name : rest -> reference-index-from rest (hash-map/insert name True index)
+  name : rest -> reference-index-from rest (if referenced name index then index else hash-map/insert-str name True index)
 
 referenced: String -> HashMap String Bool -> Bool
-referenced name index = case hash-map/lookup name index of
+referenced name index = case hash-map/lookup-str name index of
   Some _ -> True
   None -> False
 
