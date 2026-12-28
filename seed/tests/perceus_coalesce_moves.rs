@@ -64,6 +64,20 @@ fn perceus_moves_and_coalesce_run_parity() {
 }
 
 #[test]
+fn shared_return_propagates_through_both_callers() {
+    let src = cinch_corpus::source("perceus_coalesce_moves", "shared_return_diamond");
+    assert_eq!(run_source(src).expect("run shared return diamond"), 42);
+    if external_frontend::configured().unwrap().is_some() {
+        let ir = emit_ir(src).expect("emit shared return diamond");
+        let update = fn_block(&ir, "Main.update\"");
+        assert!(
+            update.contains("@cinch.typed.rc.unique("),
+            "updating a possibly shared return needs a runtime uniqueness check:\n{update}"
+        );
+    }
+}
+
+#[test]
 fn stage3_ir_eliminates_last_use_let_and_ctor_dups() {
     if external_frontend::configured()
         .expect("external frontend check")

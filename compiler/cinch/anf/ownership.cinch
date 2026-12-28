@@ -32,7 +32,7 @@ import cinch/soa/sym-pool (
   sym-pool-has-flag-u32, sym-pool-len, sym-pool-lookup-u32, sym-pool-resolve-u32, sym-raw-none,
   sym-raw-tuple
 )
-import cinch/soa/table (DenseBitSet, bitset-empty, bitset-set, bitset-test)
+import cinch/soa/table (DenseBitSet, bitset-clear, bitset-empty, bitset-set, bitset-test)
 import cinch/soa/type-pool (
   TypeId, TypePool, type-pool-head-sym, type-pool-is-arrow, type-pool-needs-storage,
   type-pool-same-head
@@ -1685,39 +1685,78 @@ init-returns-unique-anf cur lim slab seeded-fns active =
           init-returns-unique-anf (wrapping-add-u32 cur 1) lim slab seeded-fns active
   else (reverse active, seeded-fns)
 
-step-returns-unique-anf: List U32 -> AnfSlab -> TypePool -> DenseBitSet -> DenseBitSet -> DenseBitSet -> List U32 -> Bool -> (List U32, DenseBitSet, Bool)
-step-returns-unique-anf active slab tpool uniq-heads prev-fns next-fns next-active changed = case active of
-  Nil -> (reverse next-active, next-fns, changed)
+-- Within a round every body sees the same optimistic set. Only a
+-- rejected local can invalidate a caller. Imported facts are permanent.
+rejected-unique-defs: List U32 -> AnfSlab -> TypePool -> DenseBitSet -> DenseBitSet -> DenseBitSet -> List U32 -> List U32
+rejected-unique-defs pending slab tpool uniq-heads seeded fns rejected = case pending of
+  Nil -> rejected
   Cons did rest ->
-    case anf-slab-def slab (DefId did) of
-      None -> step-returns-unique-anf rest slab tpool uniq-heads prev-fns next-fns next-active changed
-      Some drow ->
-        let
-          clen = wrapping-u64-to-u32 (u16-to-u64 (unpack-def-clause-len drow))
-          ok = clauses-return-unique-anf slab tpool uniq-heads prev-fns drow.adef-clause-start (wrapping-add-u32 drow.adef-clause-start clen)
-        in if ok then
-          step-returns-unique-anf rest slab tpool uniq-heads prev-fns (bitset-set next-fns (u32-to-u64 drow.adef-name-sym)) (Cons did next-active) changed
-        else
-          step-returns-unique-anf rest slab tpool uniq-heads prev-fns next-fns next-active True
+    let
+      next = case anf-slab-def slab (DefId did) of
+        None -> rejected
+        Some drow ->
+          let
+            sym = u32-to-u64 drow.adef-name-sym
+            clen = wrapping-u64-to-u32 (u16-to-u64 (unpack-def-clause-len drow))
+          in if bitset-test fns sym && bool/not (bitset-test seeded sym)
+            && bool/not (clauses-return-unique-anf slab tpool uniq-heads fns drow.adef-clause-start (wrapping-add-u32 drow.adef-clause-start clen)) then
+            Cons did rejected
+          else rejected
+    in rejected-unique-defs rest slab tpool uniq-heads seeded fns next
 
-fixpoint-returns-unique-anf: U32 -> U32 -> AnfSlab -> TypePool -> DenseBitSet -> DenseBitSet -> List U32 -> DenseBitSet -> List U32
-fixpoint-returns-unique-anf step lim slab tpool uniq-heads seeded-fns active prev-fns =
+queue-unique-callers: List U32 -> List U32 -> DenseBitSet -> (List U32, DenseBitSet)
+queue-unique-callers callers queue seen = case callers of
+  Nil -> (queue, seen)
+  Cons did rest ->
+    if bitset-test seen (u32-to-u64 did) then queue-unique-callers rest queue seen
+    else queue-unique-callers rest (Cons did queue) (bitset-set seen (u32-to-u64 did))
+
+remove-unique-defs: List U32 -> AnfSlab -> DenseCol DefId (List U32) -> DenseBitSet -> List U32 -> DenseBitSet -> (DenseBitSet, List U32)
+remove-unique-defs rejected slab rev-callers fns queue seen = case rejected of
+  Nil -> (fns, queue)
+  Cons did rest ->
+    let
+      next-fns = case anf-slab-def slab (DefId did) of
+        None -> fns
+        Some drow -> bitset-clear fns (u32-to-u64 drow.adef-name-sym)
+      callers = dcol-get-or Nil rev-callers (DefId did)
+    in case (queue, rest) of
+      -- A single rejected callee already has a deduplicated caller list.
+      (Nil, Nil) -> (next-fns, callers)
+      _ ->
+        let (more, seen1) = queue-unique-callers callers queue seen
+        in remove-unique-defs rest slab rev-callers next-fns more seen1
+
+-- The reverse graph indexes plain calls. Before publishing any result,
+-- check every survivor against the final set, even if an edge was absent.
+-- A sparse round with no removals uses no extra convergence fuel.
+fixpoint-returns-unique-anf: U32 -> U32 -> AnfSlab -> TypePool -> DenseBitSet -> DenseBitSet -> DenseCol DefId (List U32) -> List U32 -> List U32 -> DenseBitSet -> DenseBitSet
+fixpoint-returns-unique-anf step lim slab tpool uniq-heads seeded rev-callers candidates pending fns =
   if lt-u32 step lim then
-    let (next-active, next-fns, changed) = step-returns-unique-anf active slab tpool uniq-heads prev-fns seeded-fns Nil False
-    in if changed then
-      fixpoint-returns-unique-anf (wrapping-add-u32 step 1) lim slab tpool uniq-heads seeded-fns next-active next-fns
-    else next-active
-  else Nil
+    let
+      failed = rejected-unique-defs pending slab tpool uniq-heads seeded fns Nil
+      removals = case failed of
+        Nil -> if eq-u32 step 0 then Nil else rejected-unique-defs candidates slab tpool uniq-heads seeded fns Nil
+        _ -> failed
+    in case removals of
+      Nil -> fns
+      rejected ->
+        let (next-fns, callers) = remove-unique-defs rejected slab rev-callers fns Nil bitset-empty
+        in fixpoint-returns-unique-anf (wrapping-add-u32 step 1) lim slab tpool uniq-heads seeded rev-callers candidates callers next-fns
+  else bitset-empty
 
-materialize-returns-unique: List U32 -> AnfSlab -> SymPool -> HashMap String Bool -> HashMap String Bool
-materialize-returns-unique active slab syms out = case active of
+materialize-returns-unique: List U32 -> DenseBitSet -> AnfSlab -> SymPool -> HashMap String Bool -> HashMap String Bool
+materialize-returns-unique candidates fns slab syms out = case candidates of
   Nil -> out
   Cons did rest ->
     let
       out1 = case anf-slab-def slab (DefId did) of
-        Some drow -> hash-map/insert (sym-pool-resolve-u32 syms drow.adef-name-sym) True out
+        Some drow ->
+          if bitset-test fns (u32-to-u64 drow.adef-name-sym) then
+            hash-map/insert (sym-pool-resolve-u32 syms drow.adef-name-sym) True out
+          else out
         None -> out
-    in materialize-returns-unique rest slab syms out1
+    in materialize-returns-unique rest fns slab syms out1
 
 -- ------------------------------------------------------------------
 -- Unified Entry Point: Fused SoA Ownership Settlement
@@ -1766,8 +1805,8 @@ anf-compute-all-ownership bundle allow-cross-def tail-groups imported frame-unsa
       uniq-heads = index-uniq-type-heads syms seed-pairs
       seeded-fns = index-seeded-uniq-fns syms imp-pairs
       (u-active0, u-fns0) = init-returns-unique-anf 0 ndefs slab seeded-fns Nil
-      u-settled-active = fixpoint-returns-unique-anf 0 4096 slab tpool uniq-heads seeded-fns u-active0 u-fns0
-      ret-uniq-map = materialize-returns-unique u-settled-active slab syms imported-unique
+      u-settled = fixpoint-returns-unique-anf 0 4096 slab tpool uniq-heads seeded-fns rev-callers u-active0 u-active0 u-fns0
+      ret-uniq-map = materialize-returns-unique u-active0 u-settled slab syms imported-unique
     in AnfOwnershipResult {
       aown-borrows = borrows-map,
       aown-frame-borrows = fborrows-map,
