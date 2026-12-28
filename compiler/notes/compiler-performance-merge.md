@@ -1996,3 +1996,139 @@ that time to the following module.
   the work still went from 482 to 616 ms in a seven-sample instrumented
   run. These experiments used an earlier layout prototype. Neither
   variant was retained.
+
+## Profiling work between parallel calls
+
+The map timeline on `f7bdeda17` showed long intervals before body
+inference and before the parallel Core checks. To find the callers we
+used [the CPU profile importer](compiler-profiling.md) and Cinch's
+differential flamegraphs. The input was the fanout benchmark with 1,280
+reachable functions and four workers. Both scratch executables used
+the same provider and runtime. We recompiled the module IR at O2 with
+frame pointers and internal symbols, replacing only the five changed
+compiler units for the second build. The emitted IR matched the original.
+
+In the scratch link, the timeline wrapper stopped gperftools at the
+start of each outer map and restarted it in a new file on return.
+The first recording began at startup. We combined eight compiles per
+build at a requested 1,000 Hz. These are sample counts, with timers
+limited by the host. The interval boundaries include other compiler
+work, and the profiles exclude time inside the maps.
+
+| Interval | Original samples | Updated samples | Selected stacks |
+| --- | ---: | ---: | --- |
+| Startup to body inference | 1,046 | 512 | 323 in `data-group-members`, 76 in `binding-table-push`, 45 in `unknown-type-names` |
+| After inference to Core checks | 909 | 235 | 249 in `all-ctors-exported`, 138 in `auto-niche-candidates`, 115 in `try-auto-unbox-rank-n` |
+| After the second specialization map to runtime IR emission | 763 | 800 | 326 updated samples include `lower-core-defs-to-anf` |
+
+The first two rows assign each original sample to the innermost resolved
+`cinch/` frame, including time in runtime and library callees. The last
+row counts the entire lowering subtree. We saw no improvement there.
+
+* Data registration now computes strongly connected components once
+  with the existing graph traversal. Only nontrivial components need
+  membership entries. The final occurrence of a repeated name sets its
+  position and each lookup puts its owner last. Registration and body
+  checking share this graph.
+* The proof precheck looks up module types by name while keeping each
+  declaration's parameters local. Layout decisions use a single export
+  index and check arity before testing constructor visibility.
+* Extending the body environment now builds one array of sealed bindings
+  and appends it once. Skipped markers consume no slot and the most
+  recent named binding still wins. Changing the pattern match alone
+  left a reference to the old array live across every push.
+
+### Remaining array traffic
+
+We attributed backing store replacements by recording a stack whenever
+`cinch_slots_ensure_unique` returned a new pointer. Each row counts live
+elements in those calls, including both moves and copies. The totals
+match the regular map probe. The builds emitted identical IR with one
+worker.
+
+| Caller | 640 before | 640 after | 1,280 before | 1,280 after |
+| --- | ---: | ---: | ---: | ---: |
+| Binding table push | 1,648,656 | 823,686 | 6,574,096 | 3,285,766 |
+| Symbol interning | 855,735 | 855,735 | 3,349,815 | 3,349,815 |
+| All callers | 3,551,697 | 2,726,727 | 14,104,973 | 10,816,643 |
+
+The remaining binding pushes happen during incremental registration,
+where lookup sees the preceding declarations. The code still uses
+persistent snapshots. A separate scratch change returned the IDs
+directly from interning to avoid repeated lookups. It saved 17,918
+allocation blocks on the 640 case but left all 2,726,727 elements in
+the count. These measurements exclude that experiment.
+
+### Elapsed time and scaling
+
+We compared the uninstrumented executables with the same provider on
+a Linux host limited to four CPUs. The commands in
+[Reproducing the measurements](#reproducing-the-measurements) use the
+same workloads. We took seven samples per configuration for 640
+independent calls and five for 1,280, the typed chain and wide exports.
+Wall times are medians in milliseconds. Each comparison also checked
+for leaks and identical IR in separate instrumented runs.
+
+| Input | Old 1 | New 1 | Old 4 | New 4 | New 1 to 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 640 independent calls | 511 | 412 | 654 | 451 | 0.91× |
+| 1,280 independent calls | 1,119 | 908 | 1,318 | 855 | 1.06× |
+| 640 typed chain | 392 | 314 | 421 | 309 | 1.02× |
+| 640 wide exports | 364 | 300 | 276 | 299 | 1.00× |
+
+Two workers on 640 independent calls went from 512 to 506 ms.
+On 1,280 calls the one-worker allocation count went from 12.41 to
+10.79 million blocks and allocated bytes from 1,031 to 953 MB.
+
+A separate five-sample `--map-timeline` run on 1,280 independent calls
+with four workers measured 98 ms inside the five outer maps and 719 ms
+outside. The two longest gaps were 223 ms before body inference and
+258 ms before the runtime IR map. The outside intervals used 727 ms
+of process CPU. The maps used 252 ms. Most elapsed time still goes
+to work with little parallelism. Medians are taken independently.
+
+The first wide-export comparison showed a four-worker slowdown. A
+15-sample repeat on that input gave 268 to 271 ms at four workers,
+with overlapping interquartile ranges of 255–285 and 262–307 ms.
+The one-worker repeat went from 302 to 282 ms. The four-worker result
+does not establish an improvement on wide exports.
+
+On `tooling/bench_compiler_checking.mjs --case positivity --count 240`
+the first five-sample medians for the check phase went from 115 to
+124 ms with one worker and 129 to 119 ms with four. An eleven-sample
+repeat gave 120 to 102 ms and 130 to 104 ms respectively. The
+one-worker direction changed across runs. These are check-phase
+times with the base library loaded, separate from the end-to-end IR
+measurements above.
+
+### Verification
+
+* The four-job N-1 rebuild used the prior Stage 3 executable from
+  `f7bdeda17` without PGO. Stages 2 and 3 matched byte for byte and
+  passed their smoke tests. Stage 3 rebuilt 462 modules, reused 475
+  native objects and exceeded the stored thresholds at 893 CPU seconds
+  and 2.42 GiB peak RSS. The build overlapped other checks.
+* Across 376 standalone inputs, the previous compiler with one worker
+  and Stage 2 with one and four workers returned the same exit codes,
+  diagnostics and bytes in both emission modes. Of those, 49 emitted
+  IR and 77 emitted a packed interface. Most comparisons exercised
+  diagnostics. Another 128 generated data graphs with reordered
+  declarations, cycles and negative fields matched in IR mode, with
+  38 successes and 90 refusals.
+* The new interleaved recursion fixture places a one-way negative
+  reference between two cycles. Merging their components would reject
+  it. The focused seed corpus passed. The importer and the parsing and
+  scaling benchmark harnesses passed all 21 Python tests.
+* The interface self-check and changed-source probe passed. The latter
+  peaked at 2.85 GiB RSS. The new fixture and all four other positive
+  mutual-data tests passed on the seed and Stage 3. Stage 3 also passed
+  automatic niche selection, the CSR and automatic unpack case, and
+  both `niche_multi_check_specialize` tests.
+* `mutual_data_rejections_remain` failed on both the seed and Stage 3.
+  Its second case expects a positivity refusal for recursion through
+  `List`. Both accept it. With the base interfaces loaded, we checked
+  all four fixtures individually against `f7bdeda17` at one worker
+  and the rebuilt compiler at one and four workers. All three runs
+  accepted the second and refused the others with identical diagnostics.
+  The fourth case reports positivity. Neither of the
+  expected refinement diagnostics appeared. The assertions are unchanged.
