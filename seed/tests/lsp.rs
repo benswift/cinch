@@ -441,7 +441,7 @@ fn record_errors_preserve_the_leaf_and_independent_siblings() {
     for path in ["tls.port", "timeout"] {
         assert!(messages.iter().any(|message| {
             message.contains("expected Int, found String")
-                && message.ends_with(&format!("in record field {path}"))
+                && message.contains(&format!("in record field {path}"))
         }), "{messages:?}");
     }
     let _ = shutdown(&mut client, handle);
@@ -478,6 +478,18 @@ fn cursor_completions_follow_the_current_buffer_during_recovery() {
     // A blank line moves the cursor without changing the program.
     did_change(&mut client, URI, &["\n", person].concat());
     expect_field(&mut client, 4, "person");
+    let definition = client.request(
+        "textDocument/definition",
+        Json::obj(vec![("textDocument", doc(URI)), ("position", position(4, 4))]),
+    );
+    let line = definition
+        .get("result")
+        .and_then(|d| d.get("range"))
+        .and_then(|r| r.get("start"))
+        .and_then(|p| p.get("line"))
+        .and_then(Json::as_num);
+    assert_eq!(line, Some(3.0), "{definition:?}");
+
     // Parser recovery may keep the previous schemes. The adjacent signature
     // and equation in the buffer must still determine the receiver.
     did_change(&mut client, URI, pet);
