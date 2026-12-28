@@ -1113,3 +1113,157 @@ Individual parse times ranged from 3.34 to 4.65 s on one worker and
 1.31 to 1.70 s on four. Wall time for the parser process fell from
 4.09 to 1.86 s (2.20×). These measurements exclude checking and code
 generation. They do not establish linear scaling of the compiler.
+
+## Shortening serial work in parsing and structural checks
+
+### Source preparation
+
+The first unquoted exclamation mark in the frozen 462-file bundle is
+a negation in a target condition, more than 16 MB into the input. It
+used to restart both Unicode normalization and island masking at byte
+zero. Preflight now shares the opener test with the masker. It skips
+ordinary negations and identifier suffixes, and returns the first byte
+where the two scans might disagree.
+
+Both passes can resume at that boundary on unchanged input. A real
+Unicode substitution preserves the original prefix and restarts masking
+at zero, since an alias can change an earlier delimiter. An invalid
+UTF-8 sequence still cancels normalization. A differential probe compared
+both buffers before and after the change on 551 inputs, including the
+compiler, syntax fixtures, delimiter alignments and malformed byte
+sequences. Both probes reported zero leaked blocks and all buffers matched.
+
+### Structural dependencies
+
+The existing nested Boxed workload has 64 functions. Each calls its
+predecessor. A four-worker CPU profile attributed 4,495 of 4,501
+samples to the initiating thread. Reconstructing each root revisited
+already registered dependencies, converted them to JSON and checked
+their entire closures again. The release walk alone accounted for
+1,246 samples.
+
+Registration still visits children before the parent. A dependency
+with an existing name can supply a missing child. After that traversal,
+a hit in the structural binding table makes the parent's insertion
+redundant. For an equal binding the old operation returned the same
+context, and on a conflict the caller kept that same context. The
+shortcut is local to this caller. It neither caches a validity judgment
+by name nor changes conflict checking in other callers. New bodies
+still require scheme and dependency checks, and the independent final
+validation still reconstructs bodies from Core.
+
+### Reproducing the measurements
+
+Run these commands from the repository root with a built Stage 3.
+The compiler benchmark sets both the runtime budget and the explicit
+compiler job count. It compares emitted bytes and checks for leaks in
+separate instrumented runs. Wall and process CPU medians use fresh,
+uninstrumented processes. The speedup column compares wall times
+against one worker for the same executable.
+
+```sh
+c=build/bootstrap/stage3/cinch
+python3 tooling/bench_compiler_scaling.py "$c" --workers 1 2 4 --case ir \
+    --samples 7 --types 640 --widths 640
+python3 tooling/bench_compiler_scaling.py "$c" --workers 1 2 4 --case nested --samples 5
+python3 tooling/bench_compiler_scaling.py "$before" "$c" --workers 4 --case nested --samples 3
+```
+
+Use the saved pre-registration Stage 3 executable from `9a7ad6cad`
+as `$before`. The builds used the same pinned runtime and library on
+Linux x86-64 with a four-CPU quota. The following full-process wall times
+include checking, IR emission and release, and exclude linking and LLVM
+optimization. The first two cases use seven samples per worker count,
+the nested cases five. Each row produced byte-identical LLVM IR across
+the three worker counts.
+
+| Standalone input | 1 worker (ms) | 2 workers (ms) | 4 workers (ms) | 1→4 speedup |
+| --- | ---: | ---: | ---: | ---: |
+| 640 exported functions | 531.72 | 533.71 | 503.30 | 1.06× |
+| 640 data types and a typed call chain | 2,327.15 | 1,994.58 | 1,787.30 | 1.30× |
+| 64 nested functions, no families | 799.62 | 933.47 | 883.19 | 0.91× |
+| 64 nested functions, 32 families | 905.87 | 867.91 | 1,046.36 | 0.87× |
+
+The four-worker process used 576 ms of CPU for 503 ms of wall time on
+the exports and 2,664 ms for 1,787 ms on the typed chain. That averages
+only 1.14 and 1.49 busy CPUs. Both nested cases remained effectively
+serial. Removing work from the registry helps every worker count but
+leaves ample scope for parallelism elsewhere.
+
+Three alternating pairs per input at four workers directly compared the
+pre-registration build and the new build. Both produced identical LLVM
+IR and zero leaked blocks on the instrumented run.
+
+| Nested chain | Wall time (s) | Speedup at fixed jobs | Blocks allocated | Cumulative bytes |
+| --- | ---: | ---: | ---: | ---: |
+| No families | 14.497 → 0.893 | 16.2× | 422,456,410 → 20,850,142 | 9.75 GB → 0.50 GB |
+| 32 families | 14.069 → 0.891 | 15.8× | 423,114,483 → 21,508,215 | 9.77 GB → 0.52 GB |
+
+Peak live storage stayed near 33 MB. The large reductions are in
+allocation traffic and repeated validation. They are specific to these
+dependency chains.
+
+### Parser scaling on the same host
+
+Eight alternating pairs per worker count compared `2249c3793` with
+the new parser on the same 16,443,666 bytes and pinned provider.
+The compiler bundle contains 461 modules plus Main. Each pair returned
+the same module order and source coordinates. Times below are parser
+medians in milliseconds, with the old measurement first.
+
+| Input | 1 worker | 2 workers | 4 workers | New 1→4 speedup | Faster pairs at 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 12,000 functions | 178 → 185 | 112 → 117 | 89 → 86 | 2.16× | 5/8 |
+| 128 modules | 210 → 216 | 125 → 124 | 95 → 103 | 2.10× | 3/8 |
+| Compiler bundle | 4,767 → 3,954 | 2,313 → 2,236 | 1,773 → 1,666 | 2.37× | 4/8 |
+
+At four workers, median preparation before the first map fell from
+151 to 68 ms. Nine separate alternating pairs measuring initiating
+thread CPU to that point gave 159 and 73 ms. The new map took 1,516 ms,
+the work after it 58 ms and release another 272 ms. Whole parser process
+time fell from 4.24 s on one worker to 2.01 s on four (2.11×).
+
+The preparation saving is clearer than the change in overall speed.
+Four-worker parsing ranged from 1.16 to 2.22 s before and 1.19 to
+2.23 s after. The one-worker median improved by more than the saved
+scan time, and the measured ratio on this input fell from 2.69× to
+2.37×. The smaller controls contain no special syntax. The samples
+do not establish an improvement on either control or linear scaling.
+
+### Worker distribution
+
+A separate diagnostic build timed the eight group callbacks on four
+participants. It linked the same instrumented parser objects against
+the pinned runtime and a release build of the checkout runtime. In ten
+repeat runs the pinned runtime assigned three groups to one participant
+and one to another four times. The checkout runtime ran two groups per
+participant all ten times. Median map time was 1,286 ms with the pin
+and 966 ms with the checkout. Group counts alone cannot explain this
+difference. The runtimes also differ in allocation and release behavior.
+
+A third scratch build prefetched the next parent header on the way back
+up the release walk. Median teardown declined from 261 to 244 ms but
+the parser median went from 1,104 to 1,110 ms. No prefetch or provider
+pin changes were made.
+
+### Verification and limits
+
+Both N-1 self-hosted rebuilds reached a byte-identical Stage 2/3 fixed
+point. The final Stage 3 compiled 461 modules in 267 s and reused 474
+native objects. Layout, smoke, interface and changed-source checks passed.
+Stage 3 used 896 CPU seconds and 2.39 GiB peak RSS. The changed-source
+probe peaked at 2.86 GiB. CPU and memory exceeded the repository's stored
+thresholds. This Linux run used four jobs without PGO.
+
+All 18 Stage 3 tests in `bootstrap_parse`, `syntax_sigil_identifiers`,
+`syntax_islands`, `syntax_island_mask` and `structural_dependencies`
+passed. The export fixture now supplies the filename `Main.cinch`
+to match the qualified name it asserts. The old and new compilers
+both used the supplied filename as the module name. The seed passed
+the four island mask tests and the shared-dependency test.
+
+Five of seven `proof_guarded_lets` tests failed identically on the
+original and final Stage 3 binaries. Four existing Rust-only
+`structural_checked_source` tests stopped in seed termination checking,
+before their structural certificate assertions. The seed checker and
+those fixtures are unchanged.
