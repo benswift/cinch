@@ -26,8 +26,8 @@ import cinch/anf/summary (AnfBundle)
 import cinch/ownership (ImportedBorrows)
 import cinch/soa/index (ExtraPool, SymId, extra-get)
 import cinch/soa/storable (
-  ArenaIndex, PackedCol, Storable, idx-to-u64, pcol-empty, pcol-get-or, pcol-length,
-  pcol-push, pcol-set, pcol-with-capacity
+  ArenaIndex, ColBuilder, PackedCol, Storable, cbuild-push-only, cbuild-to-packed,
+  cbuild-with-capacity, idx-to-u64, pcol-empty, pcol-get-or, pcol-length, pcol-set
 )
 import cinch/soa/sym-pool (
   SymPool, sflag-auto-borrow, sflag-auto-borrow-call, sflag-bool-ctor, sflag-closure-env,
@@ -893,16 +893,18 @@ borrow-analyze-clauses slab syms sym-to-def elig arities masks imported self-sym
         in borrow-analyze-clauses slab syms sym-to-def elig arities masks imported self-sym self-arity cur-mask (wrapping-add-u32 cur 1) lim o1
   else owned
 
-init-borrow-cols: U32 -> U32 -> AnfSlab -> SymPool -> TypePool -> HashMap String (Nat, Nat) -> HashMap String Nat -> PackedCol DefId U8 -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U8 -> List U32 -> (PackedCol DefId U8, PackedCol DefId U16, PackedCol DefId U64, PackedCol DefId U8, List U32)
+-- Each initializer owns its columns through the last append. Hand off
+-- packed columns once, before the worklists begin reading other rows.
+init-borrow-cols: U32 -> U32 -> AnfSlab -> SymPool -> TypePool -> HashMap String (Nat, Nat) -> HashMap String Nat -> (ColBuilder DefId U8) %1 -> (ColBuilder DefId U16) %1 -> (ColBuilder DefId U64) %1 -> (ColBuilder DefId U8) %1 -> List U32 -> (PackedCol DefId U8, PackedCol DefId U16, PackedCol DefId U64, PackedCol DefId U8, List U32)
 init-borrow-cols cur lim slab syms tpool tail-groups group-counts elig arities masks in-q queue =
   if lt-u32 cur lim then
     case anf-slab-def slab (DefId cur) of
       None ->
         let
-          (e1, _) = pcol-push elig 0
-          (a1, _) = pcol-push arities 0
-          (m1, _) = pcol-push masks 0
-          (q1, _) = pcol-push in-q 0
+          e1 = cbuild-push-only elig 0
+          a1 = cbuild-push-only arities 0
+          m1 = cbuild-push-only masks 0
+          q1 = cbuild-push-only in-q 0
         in init-borrow-cols (wrapping-add-u32 cur 1) lim slab syms tpool tail-groups group-counts e1 a1 m1 q1 queue
       Some drow ->
         let
@@ -915,25 +917,25 @@ init-borrow-cols cur lim slab syms tpool tail-groups group-counts elig arities m
               && le-u16 ar 64
               && bool/not (in-multi-tail-group-anf nm tail-groups group-counts)
           init-m = if ok then mask-clear-bits (full-arity-mask ar) (anf-reuse-scrutinee-mask slab tpool drow) else 0
-          (e1, _) = pcol-push elig (if ok then 1 else 0)
-          (a1, _) = pcol-push arities (if ok then ar else 0)
-          (m1, _) = pcol-push masks init-m
-          (q1, _) = pcol-push in-q (if ok && ne-u64 init-m 0 then 1 else 0)
+          e1 = cbuild-push-only elig (if ok then 1 else 0)
+          a1 = cbuild-push-only arities (if ok then ar else 0)
+          m1 = cbuild-push-only masks init-m
+          q1 = cbuild-push-only in-q (if ok && ne-u64 init-m 0 then 1 else 0)
           queue1 = if ok && ne-u64 init-m 0 then Cons cur queue else queue
         in init-borrow-cols (wrapping-add-u32 cur 1) lim slab syms tpool tail-groups group-counts e1 a1 m1 q1 queue1
-  else (elig, arities, masks, in-q, reverse queue)
+  else (cbuild-to-packed elig, cbuild-to-packed arities, cbuild-to-packed masks, cbuild-to-packed in-q, reverse queue)
 
-zero-def-masks: U32 -> U32 -> PackedCol DefId U64 -> PackedCol DefId U64
+zero-def-masks: U32 -> U32 -> (ColBuilder DefId U64) %1 -> PackedCol DefId U64
 zero-def-masks cur lim col =
   if lt-u32 cur lim then
-    let (col1, _) = pcol-push col 0
+    let col1 = cbuild-push-only col 0
     in zero-def-masks (wrapping-add-u32 cur 1) lim col1
-  else col
+  else cbuild-to-packed col
 
 all-zero-masks: AnfSlab -> PackedCol DefId U64
 all-zero-masks slab =
   let n = anf-slab-def-count slab
-  in zero-def-masks 0 n (pcol-with-capacity (if eq-u32 n 0 then 4 else u32-to-u64 n))
+  in zero-def-masks 0 n (cbuild-with-capacity (if eq-u32 n 0 then 4 else u32-to-u64 n))
 
 borrow-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> CallerIndex -> PackedCol DefId U8 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> PackedCol DefId U64
 borrow-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers elig arities masks imported =
@@ -1158,7 +1160,7 @@ fborrow-clauses slab syms sym-to-def arities fmasks cur-mask cur lim unsafe =
         in fborrow-clauses slab syms sym-to-def arities fmasks cur-mask (wrapping-add-u32 cur 1) lim u1
   else unsafe
 
-init-fborrow-cols: U32 -> U32 -> AnfSlab -> SymPool -> PackedCol DefId U64 -> HashMap String Bool -> PackedCol DefId U64 -> PackedCol DefId U8 -> List U32 -> (PackedCol DefId U64, PackedCol DefId U8, List U32)
+init-fborrow-cols: U32 -> U32 -> AnfSlab -> SymPool -> PackedCol DefId U64 -> HashMap String Bool -> (ColBuilder DefId U64) %1 -> (ColBuilder DefId U8) %1 -> List U32 -> (PackedCol DefId U64, PackedCol DefId U8, List U32)
 init-fborrow-cols cur lim slab syms borrow-masks frame-unsafe fmasks in-q queue =
   if lt-u32 cur lim then
     let
@@ -1169,11 +1171,11 @@ init-fborrow-cols cur lim slab syms borrow-masks frame-unsafe fmasks in-q queue 
           _ -> False
         None -> True
       fm = if blocked then 0 else bm
-      (fm1, _) = pcol-push fmasks fm
-      (q1, _) = pcol-push in-q (if ne-u64 fm 0 then 1 else 0)
+      fm1 = cbuild-push-only fmasks fm
+      q1 = cbuild-push-only in-q (if ne-u64 fm 0 then 1 else 0)
       queue1 = if ne-u64 fm 0 then Cons cur queue else queue
     in init-fborrow-cols (wrapping-add-u32 cur 1) lim slab syms borrow-masks frame-unsafe fm1 q1 queue1
-  else (fmasks, in-q, reverse queue)
+  else (cbuild-to-packed fmasks, cbuild-to-packed in-q, reverse queue)
 
 fborrow-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> CallerIndex -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U64
 fborrow-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers arities fmasks =
@@ -1410,15 +1412,15 @@ escape-clauses-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks im
         in escape-clauses-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported (wrapping-add-u32 cur 1) lim e1
   else esc
 
-init-consumed-cols: U32 -> U32 -> AnfSlab -> SymPool -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U8 -> List U32 -> (PackedCol DefId U16, PackedCol DefId U64, PackedCol DefId U8, List U32)
+init-consumed-cols: U32 -> U32 -> AnfSlab -> SymPool -> (ColBuilder DefId U16) %1 -> (ColBuilder DefId U64) %1 -> (ColBuilder DefId U8) %1 -> List U32 -> (PackedCol DefId U16, PackedCol DefId U64, PackedCol DefId U8, List U32)
 init-consumed-cols cur lim slab syms c-arities c-masks in-q queue =
   if lt-u32 cur lim then
     case anf-slab-def slab (DefId cur) of
       None ->
         let
-          (a1, _) = pcol-push c-arities 0
-          (m1, _) = pcol-push c-masks 0
-          (q1, _) = pcol-push in-q 0
+          a1 = cbuild-push-only c-arities 0
+          m1 = cbuild-push-only c-masks 0
+          q1 = cbuild-push-only in-q 0
         in init-consumed-cols (wrapping-add-u32 cur 1) lim slab syms a1 m1 q1 queue
       Some drow ->
         let
@@ -1430,12 +1432,12 @@ init-consumed-cols cur lim slab syms c-arities c-masks in-q queue =
               && gt-u16 ar 0
               && le-u16 ar 64
           init-m = if ok then full-arity-mask ar else 0
-          (a1, _) = pcol-push c-arities (if ok then ar else 0)
-          (m1, _) = pcol-push c-masks init-m
-          (q1, _) = pcol-push in-q (if ne-u64 init-m 0 then 1 else 0)
+          a1 = cbuild-push-only c-arities (if ok then ar else 0)
+          m1 = cbuild-push-only c-masks init-m
+          q1 = cbuild-push-only in-q (if ne-u64 init-m 0 then 1 else 0)
           queue1 = if ne-u64 init-m 0 then Cons cur queue else queue
         in init-consumed-cols (wrapping-add-u32 cur 1) lim slab syms a1 m1 q1 queue1
-  else (c-arities, c-masks, in-q, reverse queue)
+  else (cbuild-to-packed c-arities, cbuild-to-packed c-masks, cbuild-to-packed in-q, reverse queue)
 
 consumed-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> CallerIndex -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> PackedCol DefId U64
 consumed-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers fb-arities fb-masks c-arities c-masks imported =
@@ -1691,17 +1693,17 @@ anf-compute-all-ownership bundle allow-cross-def tail-groups imported frame-unsa
       -- 1. Perceus `#b` borrow modes (seeded with reuse-scrutinee exclusions)
       group-counts = count-tail-groups-anf 0 ndefs slab syms tail-groups empty
       (b-elig, b-arities, b-init, b-inq, b-q) =
-        init-borrow-cols 0 ndefs slab syms tpool tail-groups group-counts (pcol-with-capacity cap) (pcol-with-capacity cap) (pcol-with-capacity cap) (pcol-with-capacity cap) Nil
+        init-borrow-cols 0 ndefs slab syms tpool tail-groups group-counts (cbuild-with-capacity cap) (cbuild-with-capacity cap) (cbuild-with-capacity cap) (cbuild-with-capacity cap) Nil
       b-settled = borrow-worklist-anf 0 max-steps b-q b-inq slab syms sym-to-def rev-callers b-elig b-arities b-init imported
       borrows-map = materialize-mask-map 0 ndefs slab syms b-arities b-settled empty
       -- 2. Frame-safe `#b` borrows (`RC_FRAME`)
       (fb-init, fb-inq, fb-q) =
-        init-fborrow-cols 0 ndefs slab syms b-settled frame-unsafe (pcol-with-capacity cap) (pcol-with-capacity cap) Nil
+        init-fborrow-cols 0 ndefs slab syms b-settled frame-unsafe (cbuild-with-capacity cap) (cbuild-with-capacity cap) Nil
       fb-settled = fborrow-worklist-anf 0 max-steps fb-q fb-inq slab syms sym-to-def rev-callers b-arities fb-init
       fborrows-map = materialize-mask-map 0 ndefs slab syms b-arities fb-settled empty
       -- 3. Non-escaping `consumed` parameters
       (c-arities, c-init, c-inq, c-q) =
-        init-consumed-cols 0 ndefs slab syms (pcol-with-capacity cap) (pcol-with-capacity cap) (pcol-with-capacity cap) Nil
+        init-consumed-cols 0 ndefs slab syms (cbuild-with-capacity cap) (cbuild-with-capacity cap) (cbuild-with-capacity cap) Nil
       c-settled = consumed-worklist-anf 0 max-steps c-q c-inq slab syms sym-to-def rev-callers b-arities fb-settled c-arities c-init imported
       consumed-map = materialize-mask-map 0 ndefs slab syms c-arities c-settled empty
       -- 4. Interprocedural unique return (`returns-unique`)
