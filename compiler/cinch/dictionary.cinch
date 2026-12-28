@@ -1468,7 +1468,7 @@ check-strata instances negative st = case negative of
 check-instance-coherence: list/List (String, Scheme) -> Store -> Store
 -- Registration prepends bindings. The index consumes newest first.
 check-instance-coherence instances st =
-  let regular = filter (\(name, sc) -> not (resolve-name-p name)) instances
+  let regular = foldl (\rows entry -> case entry of (name, sc) -> if resolve-name-p name then rows else entry : rows) [] instances
       negative = filter (\(name, sc) -> has-fallback name) instances
       checked = check-coherence-rows (index-coherence-rows regular 0 empty empty []) st
   in check-strata instances negative checked

@@ -86,6 +86,13 @@ method-checks bodies nonce =
   let machine-call = comparison-call word-type owner name 2 machine-evidence id in
   let machine-local = comparison-call word-type owner name 2 (CEGiven s (UApp (UCon owner (KFun KType KType)) word-type) "opaque-machine-order") id in
   let machine-wrong-slot = comparison-call word-type owner name 0 machine-evidence id in
+  let machine-unknown = comparison-call word-type owner name 2
+        (CEInstance s (UApp (UCon owner (KFun KType KType)) word-type) "unknown-order" list/Nil (CEArgumentsEnd s)) id in
+  let byte = UCon "U8" KType in
+  let byte-evidence = CEInstance s (UApp (UCon owner (KFun KType KType)) byte) (interface-global "data/machine.Ord_U8") list/Nil (CEArgumentsEnd s) in
+  let byte-call = comparison-call byte owner name 2 byte-evidence id in
+  let byte-wrong-slot = comparison-call byte owner name 0 byte-evidence id in
+  let byte-wrong-carrier = comparison-call byte owner name 2 machine-evidence id in
   let add-owner = interface-global "algebra/arithmetic.Add" in
   let machine-add = CMethod s (UFun word-type (UFun word-type word-type)) (interface-global "algebra/arithmetic.Add.+") add-owner 0 [word-type]
         [CEInstance s (UApp (UCon add-owner (KFun KType KType)) word-type) "machine-add" list/Nil (CEArgumentsEnd s)] in
@@ -97,6 +104,9 @@ method-checks bodies nonce =
     && bool/not (has-fact bodies gamma wrong-name) && bool/not (has-fact bodies gamma wrong-slot) && bool/not (has-fact bodies gamma wrong-owner)
     && bool/not (has-fact bodies [(id, floating)] float-call) && has-fact bodies [(id, word-type)] machine-call
     && bool/not (has-fact bodies [(id, word-type)] machine-local) && bool/not (has-fact bodies [(id, word-type)] machine-wrong-slot)
+    && bool/not (has-fact bodies [(id, word-type)] machine-unknown)
+    && has-fact bodies [(id, byte)] byte-call && bool/not (has-fact bodies [(id, byte)] byte-wrong-slot)
+    && bool/not (has-fact bodies [(id, byte)] byte-wrong-carrier)
     && bool/not (has-fact bodies [(id, nat)] machine-call) && no-machine-arithmetic
     && bool/not (has-fact bodies gamma effect-call) && bool/not (has-fact bodies list/Nil good) && bool/not (has-fact bodies [(id, integer)] good)
 arithmetic-checks: list/List BodyBinding -> Nat -> Bool
@@ -133,10 +143,10 @@ coherence-diagnostic-order start =
   let order = UApp (UCon "Ord" (KFun KType KType)) nat in
   let entries = [("first", mono (eq nat)), ("repeated", mono order), ("second", mono (eq nat)),
     ("repeated", mono (eq integer)), ("third", mono (eq nat)), ("repeated", mono (eq nat))] in
-  let prefix = "ambiguous instance: overlapping implicit contracts for " in
-  let duplicate = prefix <> "repeated and repeated" in
+  let prefix = "ambiguous instance: " in
+  let duplicate = prefix <> "repeated and repeated have unifiable targets (repeated and repeated)" in
   case map (\r -> (r: Diagnostic).message) (store-errors (check-instance-coherence entries start)) of
-    [first, second, third, fourth] -> string/compare first (prefix <> "first and second") == 0
+    [first, second, third, fourth] -> string/compare first (prefix <> "first and second have unifiable targets (first and second)") == 0
       && string/compare second duplicate == 0 && string/compare third duplicate == 0 && string/compare fourth duplicate == 0
     other -> False
 coherence-carrier-buckets: Store -> Bool
