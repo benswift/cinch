@@ -149,7 +149,6 @@ pe-build-extra-regions qbase rbase regs = case regs of
 pe-max-quant-id: list/List Quant -> Nat
 pe-max-quant-id qs = foldl (\acc q -> pe-max-nat acc (((q: Quant).id) + 1)) 0 qs
 
-#[diverges]
 pe-map-ev-types: (UType -> UType) -> CoreEvidence -> CoreEvidence
 pe-map-ev-types f ev = case ev of
   CEInstance sp ty name actuals sub -> CEInstance sp (f ty) name (map f actuals) (pe-map-ev-types f sub)

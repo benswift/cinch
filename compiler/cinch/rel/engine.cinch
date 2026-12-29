@@ -444,7 +444,6 @@ scan-has-top-assign cs depth in-str = case cs of
         _ -> scan-has-top-assign rest depth False
     else scan-has-top-assign rest depth False
 
-#[diverges]
 subst-default-placeholder: Expr -> Expr -> Expr
 subst-default-placeholder def-e expr = case expr of
   EVar _ "__cinch_attr_def__" -> def-e
@@ -866,7 +865,6 @@ nonzero-h h = if eq-u64 h 0 then 1 else h
 fnv64-step-byte: U64 -> U8 -> U64
 fnv64-step-byte h b = wrapping-mul-u64 (bit-xor-u64 h (u8-to-u64 b)) fnv64-prime
 
-#[diverges]
 hash-bytes-loop: Bytes -> Nat -> U64 -> U64
 hash-bytes-loop bs idx h =
   if idx < bytes/len bs then
@@ -877,7 +875,6 @@ hash-bytes-loop bs idx h =
 hash-str-fnv: String -> U64
 hash-str-fnv s = hash-bytes-loop (string/to-bytes s) 0 fnv64-offset
 
-#[diverges]
 hash-u64-le: U64 -> Nat -> U64 -> U64
 hash-u64-le w rem h =
   if rem == 0 then nonzero-h h
@@ -997,7 +994,6 @@ collect-mod-recs mname ds schemas = case ds of
   _ : rest -> collect-mod-recs mname rest schemas
 
 -- Reify a converged `MetaVal` into a closed constant Cinch `Expr` (`None` if compile-time-only AST).
-#[diverges]
 reify-meta-val: Span -> Option TypeExpr -> MetaVal -> Option Expr
 reify-meta-val sp hint-ty v = case v of
   MVUnit -> Some (EUnit sp)
@@ -1055,7 +1051,6 @@ reify-meta-val sp hint-ty v = case v of
       None -> None
   _ -> None
 
-#[diverges]
 reify-meta-list: Span -> Option TypeExpr -> List MetaVal -> Option (List Expr)
 reify-meta-list sp el-ty xs = case xs of
   [] -> Some []
@@ -1063,7 +1058,6 @@ reify-meta-list sp el-ty xs = case xs of
     (Some e1, Some er) -> Some (e1 : er)
     _ -> None
 
-#[diverges]
 reify-meta-tuple: Span -> List (Option TypeExpr) -> List MetaVal -> Option (List Expr)
 reify-meta-tuple sp tys xs = case xs of
   [] -> Some []
@@ -1073,7 +1067,6 @@ reify-meta-tuple sp tys xs = case xs of
       (Some e1, Some er) -> Some (e1 : er)
       _ -> None
 
-#[diverges]
 reify-record-fields: Span -> List (String, MetaVal) -> Option Expr
 reify-record-fields sp fs = case fs of
   [] -> Some (EArgsEnd sp)

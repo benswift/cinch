@@ -1170,7 +1170,6 @@ context-of-interruptions policy = case policy of
   ResumingContext context _ -> Some context
   CountingPlace _ _ inner -> context-of-interruptions inner
   other -> None
-#[diverges]
 flatten-use-call: CoreTerm -> list/List CoreTerm -> (CoreTerm, list/List CoreTerm)
 flatten-use-call term args = case term of
   CApply _ _ f x -> flatten-use-call f (x : args)
@@ -1185,7 +1184,6 @@ flatten-use-call term args = case term of
   CForget _ _ f -> flatten-use-call f args
   CCast _ _ f -> flatten-use-call f args
   other -> (term, args)
-#[diverges]
 scheme-one-shot-arg-flags: UType -> list/List Bool
 scheme-one-shot-arg-flags ty = case ty of
   UProofFun _ _ rest -> scheme-one-shot-arg-flags rest
@@ -1246,7 +1244,6 @@ is-external-concurrent-global g = case g of
   GlobalBody inner _ -> is-external-concurrent-global inner
   GlobalGuardedBody inner _ -> is-external-concurrent-global inner
   other -> False
-#[diverges]
 verified-one-shot-arg-flags: String -> list/List String -> Nat -> UType -> list/List Bool
 verified-one-shot-arg-flags callee forwarders pos ty = case ty of
   UProofFun _ _ rest -> verified-one-shot-arg-flags callee forwarders pos rest

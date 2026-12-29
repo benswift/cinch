@@ -1282,7 +1282,6 @@ data CaptureUsage = {
   ids: list/List Nat,
   ids2: list/List Nat,
 }
-#[diverges]
 capture-usage: UType -> list/List CorePattern -> CaptureUsage -> CaptureUsage
 capture-usage declared patterns prior = case patterns of
   [] -> prior

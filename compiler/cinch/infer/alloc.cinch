@@ -722,7 +722,6 @@ elaborate-prim-body-uses classes kinds bodies st = case bodies of
     case elaborate-prim-uses classes kinds uses st of
       (checked-one, s1) -> case elaborate-prim-body-uses classes kinds rest s1 of
         (more, s2) -> (checked-one : more, s2)
-#[diverges]
 storage-observation-body: Nat -> UType -> Option UType
 storage-observation-body remaining ty = if remaining == 0 then Some ty else
   (case ty of

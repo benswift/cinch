@@ -632,12 +632,10 @@ effect-label-head ty = case ty of
   UCon name _ -> Some name
   UApp f _ -> effect-label-head f
   other -> None
-#[diverges]
 uquals-mention-param: UQuals -> Bool
 uquals-mention-param qs = case qs of
   UQEnd -> False
   UQCons _ ty rest -> label-mentions-param ty || uquals-mention-param rest
-#[diverges]
 label-mentions-param: UType -> Bool
 label-mentions-param ty = case ty of
   URigid _ _ _ _ -> True

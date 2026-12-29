@@ -637,7 +637,6 @@ pe-discardable-in-domain ctors vals doms depth term =
 pe-all-discardable-in-domain: HashMap String Nat -> HashMap Nat CoreTerm -> HashMap Nat PeDomain -> Nat -> list/List CoreTerm -> Bool
 pe-all-discardable-in-domain ctors vals doms depth terms = all (pe-discardable-in-domain ctors vals doms depth) terms
 
-#[diverges]
 pe-lemire-inv-loop: U64 -> U64 -> Nat -> U64
 pe-lemire-inv-loop d inv steps =
   if steps == 0 then inv
@@ -1359,7 +1358,6 @@ pe-ev-is-static ev = case ev of
   CEProperty _ c -> pe-type-rep-closed c
   other -> False
 
-#[diverges]
 pe-mentions-dict-value: String -> CoreTerm -> Bool
 pe-mentions-dict-value wanted term = case term of
   CUse _ _ (GlobalSymbol name) role _ -> role == "dictionary" && name == wanted

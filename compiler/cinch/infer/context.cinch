@@ -449,7 +449,6 @@ byte-digit b =
   if b >= 48 && b <= 57 then Some (to-int b - 48)
   else if b >= 65 && b <= 70 then Some (to-int b - 55)
   else if b >= 97 && b <= 102 then Some (to-int b - 87) else None
-#[diverges]
 number-digits-bytes: Int -> Bytes -> Nat -> Int -> Bool -> Bool -> Option Int
 number-digits-bytes radix bs idx value seen separator =
   if idx < len bs then
@@ -977,7 +976,6 @@ parse-decimal-int s =
     else parse-decimal-bytes bs 0 0
   else None
 
-#[diverges]
 parse-decimal-bytes: Bytes -> Nat -> Int -> Option Int
 parse-decimal-bytes bs idx acc =
   if idx < len bs then

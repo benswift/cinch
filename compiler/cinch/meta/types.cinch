@@ -428,7 +428,6 @@ meta-val-cmp a b = case (a, b) of
     (MVDeclAst _ x, MVDeclAst _ y) -> cmp-str x y
     _ -> EQ
 
-#[diverges]
 meta-val-render: MetaVal -> String
 meta-val-render v = case v of
   MVUnit -> "()"
@@ -512,7 +511,6 @@ any-decl-meta ds = case ds of
 clauses-have-eval-quote: List (List Pat, Expr) -> Bool
 clauses-have-eval-quote cs = any (\(_, body) -> expr-has-eval-quote body) cs
 
-#[diverges]
 expr-has-eval-quote: Expr -> Bool
 expr-has-eval-quote e = case e of
   ETemplateScope _ "__cinch_query__" _ -> True

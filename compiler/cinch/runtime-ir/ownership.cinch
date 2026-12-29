@@ -627,7 +627,6 @@ builtin-arguments: String -> list/List String -> list/List (String, String)
 builtin-arguments name values = builtin-arguments-by-class (builtin-classes name) values
 bytes-borrowable-builtin: String -> Bool
 bytes-borrowable-builtin name = fast-bytes-builtin name || name == "cinch.runtime.bytesLen" || name == "cinch.runtime.bytesGet"
-#[diverges]
 false-flags: Nat -> list/List Bool
 false-flags n = if n == 0 then [] else False : (false-flags (n - 1))
 builtin-borrow-mask: String -> Nat -> Option (list/List Bool)
@@ -756,7 +755,6 @@ foreign-marshal-one w parameter value =
   else let (next, result) = fresh w "%foreign" in (insn6 next "  " result " = trunc i64 " value " to " ty, result)
 foreign-null-message: String
 foreign-null-message = "a foreign boundary contract was violated: null pointer where the binding requires non-null"
-#[diverges]
 isa-mask-covers: Nat -> Nat -> Bool
 isa-mask-covers avail req =
   if req == 0 then True
@@ -794,7 +792,6 @@ immediate-operand index args = case args of
   [] -> False
   first : rest -> if index == 0 then (case first of CInt sp ty text -> True; other -> False)
     else immediate-operand (index - 1) rest
-#[diverges]
 repeat-zeros: Nat -> list/List String
 repeat-zeros n = if n == 0 then [] else "0" : (repeat-zeros (n - 1))
 pad-word-args: Nat -> list/List String -> list/List String

@@ -142,7 +142,6 @@ data Match = {
   nodes: list/List (list/List Nat),
 }
 
-#[diverges]
 bind-fields: Check -> list/List Nat -> Nat -> list/List Bool -> CorePattern -> Match -> Match
 bind-fields ctx path index mask fields facts = case (fields, mask) of
   (CPField _ pat rest, recursive : more) ->
@@ -150,7 +149,6 @@ bind-fields ctx path index mask fields facts = case (fields, mask) of
     in bind-fields ctx path (index + 1) more rest next
   other -> facts
 
-#[diverges]
 bind-input: Check -> list/List Nat -> CorePattern -> Match -> Match
 bind-input ctx path pat facts = case pat of
   CPVar _ _ id _ -> Match ((id, path) : facts.bindings) facts.nodes

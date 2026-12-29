@@ -1485,7 +1485,6 @@ can-emit-rodata w =
   (case w.globals.source-trace of None -> True; Some _ -> False)
   && not (program-wasm32 (writer-program w))
 
-#[diverges]
 unwrap-rodata-term: CoreTerm -> CoreTerm
 unwrap-rodata-term term = case term of
   CProved _ _ _ body -> unwrap-rodata-term body
@@ -1568,7 +1567,6 @@ extract-core-list-loop term acc =
 extract-core-list-items: CoreTerm -> Option (list/List CoreTerm)
 extract-core-list-items term = extract-core-list-loop term []
 
-#[diverges]
 parse-u8-digits: Bytes -> Nat -> Nat -> Option Nat
 parse-u8-digits bs idx acc =
   if idx < bytes/len bs then

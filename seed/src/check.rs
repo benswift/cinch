@@ -8020,7 +8020,7 @@ struct EvCallClosures {
 }
 
 /// Candidate `#[diverges]` definition recorded during `check_fn_body` for
-/// post-SCC / post-propagation `redundant-diverges` warning analysis.
+/// post-SCC / post-propagation `redundant-diverges` analysis.
 #[derive(Clone, Debug)]
 struct RedundantDivergesCandidate {
     key: String,
@@ -8028,7 +8028,6 @@ struct RedundantDivergesCandidate {
     module: String,
     name: String,
     span: ast::Span,
-    deny_warnings: bool,
     self_ok: bool,
     arity: usize,
     calls: Option<Vec<LogicalCallSite>>,
@@ -8376,6 +8375,8 @@ struct Checker {
     /// Each logical definition's logical references, for the mutual
     /// recursion check (a looping function must not inhabit a `Prop`).
     logical_refs: HashMap<(String, String), Vec<(String, String)>>,
+    /// Verified result fields and list elements, indexed by helper identity.
+    structural_results: HashMap<GlobalId, (usize, ResultFacts)>,
     /// Per-definition arity and outgoing logical call-site origins for
     /// mutual-SCC size-change termination (SCT) verification.
     logical_call_sites: HashMap<(String, String), (usize, Vec<LogicalCallSite>)>,
@@ -9225,7 +9226,7 @@ struct Checker {
     runtime_refs: HashMap<(String, String), Vec<(String, String)>>,
     runtime_call_sites: HashMap<(String, String), (usize, Vec<LogicalCallSite>)>,
     runtime_refs_dirty: bool,
-    /// `#[diverges]` definitions probed non-fatally for `redundant-diverges`.
+    /// `#[diverges]` definitions checked for redundant annotations.
     redundant_diverges_candidates: Vec<RedundantDivergesCandidate>,
     /// M1.2c: entry module names for host `main` root authority gating.
     entry_modules: HashSet<String>,
@@ -9754,6 +9755,7 @@ impl Checker {
             pending_refs: Vec::new(),
             definition_refs: HashMap::new(),
             logical_refs: HashMap::new(),
+            structural_results: HashMap::new(),
             logical_call_sites: HashMap::new(),
             logical_refs_dirty: false,
             erasure_bodies: HashMap::new(),
@@ -29210,6 +29212,7 @@ include!("check_dictionary.rs");
 #[path = "check_dictionary_answers.rs"]
 mod check_dictionary_answers;
 include!("check_handler_loop.rs");
+include!("check_result_facts.rs");
 include!("check_decls.rs");
 #[path = "check_slots.rs"]
 mod slots;

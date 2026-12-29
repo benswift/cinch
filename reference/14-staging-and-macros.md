@@ -300,6 +300,8 @@ main = 0
 
 Naive fixed-point iteration re-joins already discovered tuples on every round. For recursive `query` SCCs, the compiler separates non-recursive base branches from recursive delta branches and applies multi-premise Bancilhon delta expansion: a rule body containing $k$ recursive premises $R_1, \dots, R_k$ expands into $k$ union terms where premise $i$ reads $\Delta R_i$ while the remaining premises read the accumulated relation. For a 2-premise nonlinear transitive closure `p1 <- tc; p2 <- tc`, each round evaluates $(\Delta\text{tc} \bowtie \text{tc}) \cup (\text{tc} \bowtie \Delta\text{tc})$.
 
+A runtime solver publishes an answer only after it establishes closure. An empty relation, `None` and an empty trace can all be valid answers. If the iteration limit is reached while another round is required, the native program reports `E-QUERY-CONVERGENCE` and exits with status 73. The current rows, aggregate and trace are incomplete and cannot be inspected as a query result.
+
 ## Magic-Set demand evaluation
 
 Top-down parameterized queries (`query f: k -> Query v`) do not materialize unreachable components of a graph. Parameterized unary and mutually recursive `query` SCCs maintain `(Demand_f, Ans_f)` memo tables seeded from the caller's argument key. Recursive calls share a demand entry only when the defining module, member, and structural argument values agree. Subcalls record newly demanded keys into `Demand_f` and read current answers from `Ans_f` until neither set grows, running in $O(\text{reachable})$ work over cyclic graphs.
@@ -986,6 +988,7 @@ The engine interns symbols deterministically, hashes index keys with portable 64
 
 | Code | Condition |
 | --- | --- |
+| `E-QUERY-CONVERGENCE` | A runtime solve or trace exhausted its iteration budget. A finite chain can exceed this budget too. |
 | `E-QUERY-STRATIFY` | Negative or aggregate barrier (`none?`, `one`, `table/member`, `not (any? ...)`, `count`, `group-by`, `sort-by`, `query/to-list`, `query/to-set`) inside a recursive `query` SCC. |
 | `E-META-STRATIFY` | Negative or aggregate edge inside a compile-time `Table Open` / `meta insert` / `meta rule` dependency cycle. |
 | `E-META-FUEL` | A compile-time expression exhausted its evaluation budget. Inspect the reported operation and source location for deep or unbounded recursion. The compiler discards the incomplete solve. |

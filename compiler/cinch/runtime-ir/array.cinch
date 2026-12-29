@@ -695,7 +695,6 @@ class-llvm code =
     if size > 16 || val-class-align code > 16 then "ptr"
     else if size > 8 then "{ i64, i64 }" else "i64"
   else if code == 3 then "i128" else "i64"
-#[diverges]
 repeat-word-types: Nat -> list/List String
 repeat-word-types n = if n == 0 then [] else "i64" : (repeat-word-types (n - 1))
 value-types: list/List (Nat, UType) -> list/List UType
@@ -786,7 +785,6 @@ factory-bindings requirements index = case requirements of [] -> []; first : res
 store-one: Writer -> String -> Nat -> String -> Writer
 store-one w pointer index value = let (ready, slot) = fresh w "%ptr" in
   insn4 (insn6 ready "  " slot " = getelementptr i64, ptr " pointer ", i64 " (nat-to-string index)) "  store i64 " value ", ptr " slot
-#[diverges]
 zeros: Nat -> list/List String
 zeros count = if count == 0 then [] else "0" : (zeros (count - 1))
 static-method: Writer -> CoreDefinition -> list/List Nat -> Option (list/List Nat, Nat)
@@ -929,7 +927,6 @@ saved-dups classes index filled merged w = case classes of
 -- the filled count, the matching argv word otherwise. The argv address is
 -- a non-inbounds byte GEP: a slot that selects a saved word still computes
 -- the pointer it does not load.
-#[diverges]
 merged-arguments: Writer -> list/List Nat -> Nat -> String -> String -> (Writer, list/List String)
 merged-arguments w classes index filled saved-bytes = case classes of
   [] -> (w, [])

@@ -302,7 +302,6 @@ decl-uses acc d = case d of
 
 -- ---------------------------------------------------------------- methods
 
-#[diverges]
 type-head: TypeExpr -> String
 type-head ty = case ty of
   TName s n -> n

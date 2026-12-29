@@ -661,7 +661,6 @@ find-fn-sig-decls fname ds = case find (\d -> case d of DSig sp name ty -> name 
 find-fn-sig: String -> String -> list/List Module -> Option (Span, TypeExpr)
 find-fn-sig mname fname ms = maybe None (\m -> find-fn-sig-decls fname (module-decls m)) (find (\m -> m.name == mname) ms)
 
-#[diverges]
 make-param-names: Nat -> Nat -> list/List String
 make-param-names idx total =
   if idx >= total then []

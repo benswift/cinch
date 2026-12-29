@@ -103,7 +103,6 @@ row-is-concurrent rows row = case row of
   URowJoin _ tail -> (case row-tail-id tail of Some id -> task-id-present id rows; None -> False)
   other -> case row-tail-id row of Some id -> task-id-present id rows; None -> False
 
-#[diverges]
 mentions-concurrent-row: list/List Nat -> UType -> Bool
 mentions-concurrent-row rows ty = case ty of
   UUsageArrow _ inner -> mentions-concurrent-row rows inner
@@ -140,7 +139,6 @@ is-function-or-thunk-type ty = case ty of
   UVia inner _ -> is-function-or-thunk-type inner
   other -> False
 
-#[diverges]
 type-mentions-closure: UType -> Bool
 type-mentions-closure ty = case ty of
   UFun _ _ -> True
@@ -156,13 +154,11 @@ type-mentions-closure ty = case ty of
   USigma _ _ dom cod -> type-mentions-closure dom || type-mentions-closure cod
   other -> False
 
-#[diverges]
 type-contains-mut-quals: UQuals -> Bool
 type-contains-mut-quals qs = case qs of
   UQCons _ ty rest -> type-contains-mut ty || type-contains-mut-quals rest
   UQEnd -> False
 
-#[diverges]
 type-contains-mut: UType -> Bool
 type-contains-mut ty = case ty of
   UApp (UApp (UCon "Mut" _) _) _ -> True
@@ -574,13 +570,11 @@ region-escapes-scope scopes dest-scope region = case region-id-of region of
     matches-dest || task-id-present r scopes
   None -> False
 
-#[diverges]
 type-borrows-local-region-quals: list/List Nat -> Option Nat -> UQuals -> Bool
 type-borrows-local-region-quals scopes dest-scope qs = case qs of
   UQCons _ ty rest -> type-borrows-local-region scopes dest-scope ty || type-borrows-local-region-quals scopes dest-scope rest
   UQEnd -> False
 
-#[diverges]
 type-borrows-local-region: list/List Nat -> Option Nat -> UType -> Bool
 type-borrows-local-region scopes dest-scope ty = case ty of
   UApp (UApp (UCon name _) region) inner | (name == "Ref" || name == "Mut") ->

@@ -34,7 +34,6 @@ reduce-tree matches step arithmetic leaf fuel request rhs =
 -- Normalize arguments first, threading answers through sibling branches.
 -- A cycle or exhausted path retains the unreduced request. Partial answers
 -- cannot become normal forms in another branch.
-#[diverges]
 walk: Rules -> Nat -> UType -> Answers -> (UType, Answers)
 walk rules fuel ty table = if table.blocked then (ty, table) else case ty of
   UCon _ _ -> follow rules fuel ty table
@@ -60,13 +59,11 @@ walk rules fuel ty table = if table.blocked then (ty, table) else case ty of
     (x, y, next) -> (UArg x y, next)
   other -> ((rules.leaf) fuel ty, table)
 
-#[diverges]
 children: Rules -> Nat -> UType -> UType -> Answers -> (UType, UType, Answers)
 children rules fuel a b table = case walk rules fuel a table of
   (x, next) -> case walk rules fuel b next of
     (y, done) -> (x, y, done)
 
-#[diverges]
 follow: Rules -> Nat -> UType -> Answers -> (UType, Answers)
 follow rules fuel ty table =
   let key = type-text ty in

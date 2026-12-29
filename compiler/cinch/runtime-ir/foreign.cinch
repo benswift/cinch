@@ -270,7 +270,6 @@ handler-values: HandlerLowering -> Span -> list/List CoreTerm -> (list/List Core
 handler-values context sp values next cursor = case values of
   [] -> next [] cursor
   first : rest -> handler-cps context sp first (\value fresh -> handler-values context sp rest (\tail after -> next (value : tail) after) fresh) cursor
-#[diverges]
 handler-apply: Span -> CoreTerm -> list/List CoreTerm -> Option CoreTerm
 handler-apply sp fun values = case values of
   [] -> Some fun
@@ -509,7 +508,6 @@ ev-lift-arg-spine fid args = case args of
       None -> None
   other -> None
 
-#[diverges]
 ev-build-op-spine: Span -> CoreTerm -> list/List CoreTerm -> CoreTerm
 ev-build-op-spine sp fun args = case args of
   [] -> fun

@@ -410,7 +410,6 @@ class-signature-types declarations = filter-map (\d -> case d of
 
 -- | Group only source-owned declaration signatures by their canonical defining module.
 -- Imported interface schemes never rewrite a source datatype's parameter kinds.
-#[diverges]
 phantom-signature-groups: list/List Decl -> HashMap String (list/List TypeExpr) -> HashMap String (list/List TypeExpr)
 phantom-signature-groups declarations groups = case declarations of
   [] -> groups
@@ -862,7 +861,6 @@ import-data-families-json rows kinds = case rows of
       in import-data-families-json rest (context-set-data-families (upsert-data-family df (context-data-families kinds)) kinds)
     other -> import-data-families-json rest kinds
   other -> kinds
-#[diverges]
 dummy-quants: Nat -> Nat -> list/List Quant
 dummy-quants idx rem = if rem == 0 then [] else (Quant idx ("p" <> nat-to-string idx) KType False) : (dummy-quants (idx + 1) (rem - 1))
 import-promoted-ctors-json: Json -> TypeContext -> TypeContext

@@ -53,7 +53,6 @@ usage-at-least-as-strict declared intrinsic = case (declared, intrinsic) of
 
 -- A prefix can occur even when the program has no multiplicity-bearing
 -- nominal declarations. The nominal fast path cannot bypass these uses.
-#[diverges]
 contains-closure: UType -> Bool
 contains-closure ty = case ty of
   UApp f x -> qualified-closure ty || contains-closure f || contains-closure x

@@ -299,7 +299,6 @@ generic-json-fields item acc = case item of
   JObj k v rest -> generic-json-fields rest ((k, generic-json-val v) : acc)
   _ -> reverse acc
 
-#[diverges]
 generic-json-val: Json -> MetaVal
 generic-json-val j = case j of
   JNull -> MVOption None
@@ -310,7 +309,6 @@ generic-json-val j = case j of
   JArrEnd -> MVList []
   _ -> MVUnit
 
-#[diverges]
 generic-json-list: Json -> List MetaVal
 generic-json-list j = case j of
   JArr x rest -> generic-json-val x : generic-json-list rest

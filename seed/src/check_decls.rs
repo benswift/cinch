@@ -14867,7 +14867,7 @@ impl Checker {
         if debug {
             eprintln!("cinch.redundant-diverges candidates={}", candidates.len());
         }
-        let mut warned_keys: HashSet<String> = HashSet::new();
+        let mut redundant_keys: HashSet<String> = HashSet::new();
         for (sid, members) in sccs.iter().enumerate() {
             let scc_cands: Vec<&RedundantDivergesCandidate> = members
                 .iter()
@@ -14936,64 +14936,18 @@ impl Checker {
                 if debug {
                     eprintln!("cinch.redundant-diverges redundant {}", cand.key);
                 }
-                warned_keys.insert(cand.key.clone());
+                redundant_keys.insert(cand.key.clone());
             }
         }
-        for cand in &candidates {
-            if !warned_keys.contains(&cand.key) {
-                continue;
-            }
-            let mut lint_targets = vec![
-                cand.module.clone(),
-                crate::meta_tables::qualified_meta_symbol(&cand.module, &cand.name),
-                cand.name.clone(),
-            ];
-            if cand.unit_key.0 != cand.module {
-                lint_targets.push(cand.unit_key.0.clone());
-                lint_targets.push(crate::meta_tables::qualified_meta_symbol(
-                    &cand.unit_key.0,
-                    &cand.unit_key.1,
-                ));
-            }
-            let is_allowed = self
-                .meta_state
-                .allow_lints
-                .contains(&("redundant-diverges".into(), None))
-                || lint_targets.iter().any(|lt| {
-                    self.meta_state
-                        .allow_lints
-                        .contains(&("redundant-diverges".into(), Some(lt.clone())))
-                });
-            if is_allowed {
-                continue;
-            }
-            let is_denied = self
-                .meta_state
-                .deny_lints
-                .contains(&("redundant-diverges".into(), None))
-                || lint_targets.iter().any(|lt| {
-                    self.meta_state
-                        .deny_lints
-                        .contains(&("redundant-diverges".into(), Some(lt.clone())))
-                });
-            let msg = format!(
-                "`#[diverges]` on `{}` in `{}` is redundant: `{}` is proved terminating without `#[diverges]`",
-                cand.name, cand.module, cand.name
-            );
-            if is_denied || cand.deny_warnings {
-                return Err(Error::at(
-                    cand.span,
-                    format!(
-                        "{msg} (denied by `#[deny-warnings]`/`warn # error`: a warning in scope is a compile error)"
-                    ),
-                ));
-            }
-            self.diags.push(Diagnostic {
-                code: "redundant-diverges",
-                message: msg,
-                span: cand.span,
-                informational: false,
-            });
+        let mut redundant = candidates.iter().filter(|c| redundant_keys.contains(&c.key));
+        if let Some(first) = redundant.next() {
+            let message = std::iter::once(first).chain(redundant)
+                .map(|cand| format!(
+                    "E-REDUNDANT-DIVERGES: `#[diverges]` on `{}` in `{}` is redundant: remove the annotation because termination is proved",
+                    cand.name, cand.module,
+                ))
+                .collect::<Vec<_>>().join("\n");
+            return Err(Error::at(first.span, message));
         }
         Ok(())
     }
@@ -21900,7 +21854,6 @@ impl Checker {
                                 module: module.clone(),
                                 name: name.to_string(),
                                 span: div_span,
-                                deny_warnings: self.deny_live(),
                                 self_ok,
                                 arity: term_params.len(),
                                 calls: probe_calls,
@@ -23791,7 +23744,7 @@ impl Checker {
         type Origins = HashMap<LocalId, Vec<(usize, SizeRel)>>;
         type Aliases = HashMap<LocalId, LocalId>;
         type PositiveVars = HashSet<LocalId>;
-        type CtorPattern = (usize, Vec<LocalId>, Vec<(usize, SizeRel)>);
+        type CtorPattern = (Option<LocalId>, usize, Vec<LocalId>, Vec<(usize, SizeRel)>);
         type InlineCtorInfo = (Option<usize>, Vec<(Option<LocalId>, Vec<(usize, SizeRel)>)>);
         #[derive(Clone, Default)]
         struct CtorCtx {
@@ -24231,11 +24184,11 @@ impl Checker {
                             Vec::new()
                         }
                         ECore::Ctor(gid, _) => {
-                            ctor_reconstruction_origins(checker, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
+                            ctor_reconstruction_origins(checker, None, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         ECore::Global(gid, _) if gid.symbol() == "data/list.:" => {
                             let cons_gid = GlobalId::new("data/core.Cons");
-                            ctor_reconstruction_origins(checker, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
+                            ctor_reconstruction_origins(checker, None, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         _ => Vec::new(),
                     }
@@ -24262,18 +24215,20 @@ impl Checker {
                 ECore::Var(v) => resolve_alias(*v, aliases) == resolve_alias(field, aliases),
                 ECore::App(_, _) => {
                     let (cur, flat) = flatten_app(arg);
-                    let field_origins = origins.get(&field).map(|v| v.as_slice()).unwrap_or(&[]);
+                    // A nested reconstruction must be of this exact field.
+                    // Siblings can carry identical size relations.
+                    let root = Some(resolve_alias(field, aliases));
                     let reconstructed = match cur {
                         ECore::Ctor(gid, _) => {
-                            ctor_reconstruction_origins(checker, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
+                            ctor_reconstruction_origins(checker, root, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         ECore::Global(gid, _) if gid.symbol() == "data/list.:" => {
                             let cons_gid = GlobalId::new("data/core.Cons");
-                            ctor_reconstruction_origins(checker, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
+                            ctor_reconstruction_origins(checker, root, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         _ => return false,
                     };
-                    !field_origins.is_empty() && reconstructed == field_origins
+                    !reconstructed.is_empty()
                 }
                 _ => false,
             }
@@ -24282,6 +24237,7 @@ impl Checker {
         #[crate::grows_stack]
         fn ctor_reconstruction_origins(
             checker: &Checker,
+            expected_root: Option<LocalId>,
             gid: &GlobalId,
             args: &[&ECore],
             origins: &Origins,
@@ -24303,8 +24259,9 @@ impl Checker {
                 return Vec::new();
             }
             let mut best = Vec::new();
-            for (pat_tag, pat_fields, pat_origins) in &ctors.destructured {
-                if pat_tag == tag
+            for (root, pat_tag, pat_fields, pat_origins) in &ctors.destructured {
+                if (expected_root.is_none() || expected_root == *root)
+                    && pat_tag == tag
                     && pat_fields.len() == args.len()
                     && args
                         .iter()
@@ -24317,6 +24274,45 @@ impl Checker {
                 }
             }
             best
+        }
+
+        fn instantiate_field(
+            field: FieldOrigin,
+            args: &[&ECore],
+            origins: &Origins,
+        ) -> Vec<(usize, SizeRel)> {
+            let Some((i, strict)) = field else { return Vec::new() };
+            let Some(actual) = args.get(i).and_then(|arg| result_var(arg)).and_then(|id| origins.get(&id))
+                else { return Vec::new() };
+            if strict { strictify_origins(actual) } else { actual.clone() }
+        }
+
+        fn fresh_elements(checker: &Checker, term: &ECore, origins: &Origins) -> Vec<(usize, SizeRel)> {
+            if let Some((ResultFacts::Elements(element), args)) = checker.result_application(term) {
+                return instantiate_field(*element, &args, origins);
+            }
+            let mut cursor = term;
+            let mut common: Option<Vec<(usize, SizeRel)>> = None;
+            loop {
+                let (head, args) = result_head(cursor);
+                match (head, args.as_slice()) {
+                    (method, [raw]) if checker.list_identity(method) => cursor = raw,
+                    (ECore::Ctor(gid, _), [.., x, xs]) if gid.symbol() == "data/core.Cons" => {
+                        let Some(os) = result_var(x).and_then(|id| origins.get(&id)) else { return Vec::new() };
+                        match &mut common {
+                            None => common = Some(os.clone()),
+                            Some(prev) => prev.retain_mut(|(i, rel)| {
+                                let Some((_, other)) = os.iter().find(|(col, _)| col == i) else { return false };
+                                if *other != SizeRel::Lt { *rel = SizeRel::Le; }
+                                true
+                            }),
+                        }
+                        cursor = xs;
+                    }
+                    (ECore::Ctor(gid, _), _) if gid.symbol() == "data/core.Nil" => return common.unwrap_or_default(),
+                    _ => return Vec::new(),
+                }
+            }
         }
 
         #[crate::grows_stack]
@@ -24349,6 +24345,10 @@ impl Checker {
                         .cloned()
                 }
                 ECore::App(_, _) => {
+                    if let Some((ResultFacts::Fields(tag, fields), args)) = checker.result_application(cur) {
+                        let components = fields.iter().map(|field| (None, instantiate_field(*field, &args, origins)));
+                        return Some((Some(*tag), components.collect()));
+                    }
                     let (head, flat) = flatten_app(cur);
                     let ECore::Ctor(gid, _) = head else {
                         return None;
@@ -24764,8 +24764,12 @@ impl Checker {
                         };
                         if let (Some(func_arg), Some(xs_arg)) = (func_arg, xs_arg) {
                             let xs_origins = term_origins(checker, xs_arg, origins, aliases, ctors, positive_vars, 0);
-                            if !xs_origins.is_empty() {
-                                let elem_origins = strictify_origins(&xs_origins);
+                            let elem_origins = if xs_origins.is_empty() {
+                                fresh_elements(checker, xs_arg, origins)
+                            } else {
+                                strictify_origins(&xs_origins)
+                            };
+                            if !elem_origins.is_empty() {
                                 if let Some((lam_origins, lam_body)) = bind_lam_element(func_arg, elem_pos, &elem_origins, origins) {
                                     for a in extra_args {
                                         walk(checker, a, id, origins, aliases, ctors, positive_vars, params, group, offset, None, in_cancel_scope, self_graphs, peer_calls, bad);
@@ -25121,7 +25125,7 @@ impl Checker {
                                     for field in fields {
                                         nested_origins.insert(*field, strict_origins.clone());
                                     }
-                                    nested_ctors.destructured.push((*tag, fields.to_vec(), scrut_origins.clone()));
+                                    nested_ctors.destructured.push((scrut_root, *tag, fields.to_vec(), scrut_origins.clone()));
                                 } else if let Some((known_tag, comps)) = &scrut_inline {
                                     if known_tag.is_none_or(|kt| kt == *tag) && fields.len() == comps.len() {
                                         for (field, (opt_root, comp_o)) in fields.iter().zip(comps) {
@@ -25461,7 +25465,16 @@ impl Checker {
             || self.self_instance.is_some()
             || self.current_logical.is_some()
             || self.interface_total_bodies.contains_key(id.as_str());
+        self.structural_results.remove(&id);
         if !is_diverges && prim.is_none() && ctor.is_none() && meta.pure && !meta.prim_body {
+            if hoisted.is_empty() && !param_ids.is_empty() {
+                let locals = param_ids.iter().enumerate().map(|(i, v)| (*v, (i, false))).collect();
+                if let Some(summary @ (ResultFacts::Fields(..) | ResultFacts::Elements(Some(_)))) =
+                    self.result_facts(&body, &locals)
+                {
+                    self.structural_results.insert(id.clone(), (param_ids.len(), summary));
+                }
+            }
             self.note_released_byte_free(&id, param_ids.len(), &body);
         }
         if !is_diverges && prim.is_none() && ctor.is_none() && meta.pure && !meta.prim_body && retain_erasure {
@@ -44209,7 +44222,7 @@ pub(crate) fn check_program_with_interface_hashes(
         module_preludes,
     )?;
     for d in &diags {
-        if d.code == "proof-todo" || d.code == "redundant-diverges" || d.code == "redundant-pattern" || (d.informational && d.code == "meta-wrap") {
+        if d.code == "proof-todo" || d.code == "redundant-pattern" || (d.informational && d.code == "meta-wrap") {
             eprintln!("warning: {}", d.message);
         }
     }
@@ -44246,7 +44259,7 @@ pub(crate) fn check_program_with_interface_hashes_owned(
     finalize_global_allocator(&mut program, &safety_records, &mut report.safety)?;
     contract_facts(&safety_records, &mut program);
     for d in &diags {
-        if d.code == "proof-todo" || d.code == "redundant-diverges" || d.code == "redundant-pattern" || (d.informational && d.code == "meta-wrap") {
+        if d.code == "proof-todo" || d.code == "redundant-pattern" || (d.informational && d.code == "meta-wrap") {
             eprintln!("warning: {}", d.message);
         }
     }
@@ -44270,7 +44283,7 @@ pub(crate) fn check_program_with_interface_hashes_source(
             scx, wit, profile, None, None, module_preludes, true)?;
     let checked = finish_prepared_source(prepared, &interfaces.interfaces, &mut report)?;
     for diagnostic in diagnostics {
-        if diagnostic.code == "proof-todo" || diagnostic.code == "redundant-diverges" || diagnostic.code == "redundant-pattern" {
+        if diagnostic.code == "proof-todo" || diagnostic.code == "redundant-pattern" {
             eprintln!("warning: {}", diagnostic.message);
         }
     }
