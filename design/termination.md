@@ -53,6 +53,29 @@ For real code, use `--module compiler/cinch/parse.cinch --runs 7` with a single 
 
 The largest median increases were about 11% for parsing code and runtime expression lowering. All six pairs had overlapping sample ranges. Profile those two inputs with separate timers for call collection, result inference and SCT closure before attributing the difference to any one pass.
 
+### Follow-up on the two slower modules
+
+Sampling the checker on `parse` and `runtime-ir/expr` pointed to structural multiplicity checks. Each use of a value can ask whether its type permits dropping or duplicating it. In the runtime expression module alone, 2,228 root queries for `Writer` accounted for about 6.7 million visits to type nodes. Repeating that traversal was expensive even though an individual walk already tracks visited nodes.
+
+[The multiplicity index](../compiler/cinch/typing/mult.cinch) computes the result once for each eligible signature domain in a closed typing context. For a nominal type it uses the resolved constructor name. For a unary application of kind `Type -> Type` to a named type it uses both resolved names. `Box Ticket`, `Box Int` and `Label Ticket` therefore have distinct entries even when the last type ignores its parameter. The [positive](../seed/tests/cinch/type_multiplicities/closed_domains.cinch) and [negative](../seed/tests/cinch/type_multiplicities/closed_domains_refused.cinch) fixtures check that only the first requires a linear arrow.
+
+Each entry starts with an empty visited set, the ordinary root budget and no local parameter restrictions. An inner walk can have a different budget or visited set. A uniqueness proof has a different rule for unknown results. These queries bypass the index, as do locally restricted parameters and unindexed forms. The existing certificate for modules with no nominal restrictions still skips the structural walk entirely.
+
+The table compares Stage 3 immediately before this change (`8fef7052a`) and after it (`37a30125c`). Each pair used the same module, interface snapshot, CPU affinity and build profile, alternating compiler order. Other work ran concurrently on separate CPUs. Times are medians for the post-parse checking phase. Compare within each row because system load differed from the earlier measurements.
+
+| Compiler module | Runs per compiler | Before, ms | After, ms |
+|---|---:|---:|---:|
+| `parse` | 7 | 3,014 | 2,301 |
+| `runtime-ir/expr` | 7 | 16,869 | 3,458 |
+| `core/sct` | 5 | 702 | 669 |
+| `anf/lower` | 5 | 1,460 | 828 |
+| `temporal-mc` | 5 | 3,096 | 2,089 |
+| `meta/eval` | 5 | 5,000 | 2,615 |
+
+The sample ranges for the two targeted modules were disjoint. A separate instrumented comparison counted roughly 85% fewer type visits in `parse` and 94% fewer in `runtime-ir/expr`. The uninstrumented full Stage 3 rebuild still exceeded the repository CPU and memory baselines at 716.5 CPU seconds and 2.45 GiB peak RSS. Those thresholds are unchanged.
+
+For 512 generated directly recursive functions, the initial seven-run median rose from 598 to 625 ms. An isolated 21-pair repeat gave 472 to 492 ms. The updated compiler was faster in 10 of those 21 pairs and the mean fell from 597 to 582 ms. A smaller structural walk (about 11,800 visits down to 2,600) did not yield a reliable time saving on this workload. With 512 extracted helpers the seven-run median went from 901 to 872 ms. These measurements do not establish a general speedup for size-change termination.
+
 ## 1. What the existing checker already proves
 
 At a call from `f` to `g`, a size-change graph records which arguments of `g` are smaller than or equal to arguments of `f` in a well-founded order. Compose graphs along paths. Every idempotent graph from a function to itself in the composition closure must have a strict edge from some position to itself. This allows an equal-size step in a cycle when other steps force descent. The criterion decides the abstract graph problem. Its applicability to a program depends on **complete call coverage and valid edges**. [Lee, Jones and Ben-Amram, *The Size-Change Principle for Program Termination* (POPL 2001)](https://researchprofiles.ku.dk/en/publications/the-size-change-principle-for-program-termination/) · [Ben-Amram and Lee, *Ranking Functions for Size-Change Termination II*, Theorem 2.11](https://lmcs.episciences.org/1000/pdf#page=6)
