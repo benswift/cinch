@@ -3515,3 +3515,40 @@ fn check_termination_examples(examples: &[(&str, bool)]) {
         }
     }
 }
+
+#[test]
+fn aggregate_postconditions() {
+    check_termination_examples(&[
+        ("aggregate_sort", true),
+        ("aggregate_sconcat", true),
+        ("aggregate_matrix", true),
+        ("aggregate_transpose", true),
+    ]);
+}
+
+#[test]
+fn aggregate_refusals() {
+    check_termination_examples(&[
+        ("aggregate_one", false),
+        ("aggregate_prefix", false),
+        ("aggregate_suffix", false),
+        ("aggregate_divisor", false),
+        ("aggregate_preserve", false),
+        ("aggregate_hidden", false),
+        ("aggregate_empty", false),
+        ("aggregate_row", false),
+        ("aggregate_unchanged", false),
+        ("aggregate_reinsert", false),
+        ("aggregate_duplicate", false),
+    ]);
+}
+
+#[test]
+fn aggregate_child_provenance() {
+    check_termination_examples(&[
+        ("aggregate_children_work", true),
+        ("aggregate_children_parent", false),
+        ("aggregate_children_reinsert", false),
+        ("aggregate_children_mismatch", false),
+    ]);
+}

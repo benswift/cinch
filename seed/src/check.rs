@@ -8376,6 +8376,7 @@ struct Checker {
     /// recursion check (a looping function must not inhabit a `Prop`).
     logical_refs: HashMap<(String, String), Vec<(String, String)>>,
     /// Verified result fields and list elements, indexed by helper identity.
+    list_contracts: HashMap<GlobalId, (usize, ListContract)>,
     structural_results: HashMap<GlobalId, (usize, ResultFacts)>,
     /// Per-definition arity and outgoing logical call-site origins for
     /// mutual-SCC size-change termination (SCT) verification.
@@ -9755,6 +9756,7 @@ impl Checker {
             pending_refs: Vec::new(),
             definition_refs: HashMap::new(),
             logical_refs: HashMap::new(),
+            list_contracts: HashMap::new(),
             structural_results: HashMap::new(),
             logical_call_sites: HashMap::new(),
             logical_refs_dirty: false,
@@ -29228,6 +29230,7 @@ include!("check_dictionary.rs");
 mod check_dictionary_answers;
 include!("check_handler_loop.rs");
 include!("check_result_facts.rs");
+include!("check_list_metrics.rs");
 include!("check_decls.rs");
 #[path = "check_slots.rs"]
 mod slots;

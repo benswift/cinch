@@ -52,7 +52,7 @@ export arith-var, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs
 export parse-decreases-measures, eval-measure-at, measure-var-names, measures-var-names
 export type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts,
   scheme-binder-facts, scheme-binder-facts-positional, scheme-param-domains, scheme-param-positions
-export term-cond, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, case-rest-facts,
+export head-name, find-helper, term-cond, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, case-rest-facts,
   guard-measures-in-term
 export cond-branch-facts, has-diverge-effect
 

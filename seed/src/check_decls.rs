@@ -21804,6 +21804,12 @@ impl Checker {
                     self.reaches_uncancellable_diverges.insert(id.to_string());
                 }
             }
+            self.list_contracts.remove(id);
+            if !logical && !is_diverges {
+                if let Some(contract) = self.list_summary(id, &param_ids, &doms_safety, &body) {
+                    self.list_contracts.insert(id.clone(), (param_ids.len(), contract));
+                }
+            }
             self.verify_definition_safety(
                 &id.symbol(),
                 &module,
@@ -21880,7 +21886,8 @@ impl Checker {
                                     Err(_) => {
                                         let facts = collect_termination_facts(&module, name, eqs, &|quals, head, site| self.termination_vocab(&module, quals, head, Some(site)));
                                         let display = format!("{module}.{name}");
-                                        let fallback_ok = structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
+                                        let fallback_ok = self.list_descent(id, &term_params, &doms_safety, term_body)
+                                            || structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
                                             || sct_termination_proof_for(eqs, &doms_safety, &facts, &display).is_ok()
                                             || Self::guard_measure_candidates(eqs).iter().any(|m| {
                                                 self.verify_decreases_attribute(
@@ -21969,7 +21976,8 @@ impl Checker {
                             Err(err) => {
                                 let facts = collect_termination_facts(&module, name, eqs, &|quals, head, site| self.termination_vocab(&module, quals, head, Some(site)));
                                 let display = format!("{module}.{name}");
-                                let fallback_ok = structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
+                                let fallback_ok = self.list_descent(id, &term_params, &doms_safety, term_body)
+                                    || structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
                                     || sct_termination_proof_for(eqs, &doms_safety, &facts, &display).is_ok()
                                     || Self::guard_measure_candidates(eqs).iter().any(|m| {
                                         self.verify_decreases_attribute(
@@ -23816,7 +23824,7 @@ impl Checker {
         // A self argument built with Cons fixes this formal's type to List.
         // Match the popped binder and the remaining tail by identity. Every
         // new element must be an actual field of that particular binder.
-        fn pending_descent(arg: &ECore, param: LocalId, ctors: &CtorCtx) -> bool {
+        fn pending_descent(checker: &Checker, arg: &ECore, param: LocalId, ctors: &CtorCtx) -> bool {
             ctors.destructured.iter().any(|(root, _, fields, _)| {
                 let [popped, tail] = fields.as_slice() else { return false };
                 if *root != Some(param) { return false }
@@ -23828,6 +23836,14 @@ impl Checker {
                             let Some(child) = result_var(x) else { return false };
                             if !ctors.destructured.iter().any(|(node, _, children, _)|
                                 *node == Some(*popped) && children.contains(&child)) { return false }
+                            cursor = xs;
+                        }
+                        (ECore::Global(id, _), [items, xs]) if id.as_str() == "data/list.append" => {
+                            let Some((ResultFacts::Elements(Some((col, true))), actuals)) =
+                                checker.result_application(items) else { return false };
+                            if actuals.get(*col).and_then(|arg| result_var(arg)) != Some(*popped) {
+                                return false;
+                            }
                             cursor = xs;
                         }
                         (ECore::Var(v), []) => return v == tail,
@@ -24948,7 +24964,7 @@ impl Checker {
                                 let mut graph = SizeGraph::new(0, 0, offset + params.len(), offset + params.len());
                                 for (dst_col, argument) in value_args[..params.len()].iter().enumerate() {
                                     if matches!(result_term(argument), ECore::App(..))
-                                        && pending_descent(argument, params[dst_col], ctors)
+                                        && pending_descent(checker, argument, params[dst_col], ctors)
                                     {
                                         graph.add_edge(offset + dst_col, offset + dst_col, SizeRel::Lt);
                                     }

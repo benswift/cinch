@@ -14,7 +14,7 @@ import cinch/core/syntax (
   CLocal, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPTuple, CPVar, CPolyElim,
   CPolyIntro, CPrimitive, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding,
   CRecursiveBindingsEnd, CRecursiveFunctions, CUse, CWith, CoreData, CoreGiven, CorePattern,
-  CoreTerm, core-type, term-children
+  CoreTerm, core-type, fold-explicit-terms, term-children
 )
 import cinch/document (JArr, JNull, JObj, JStr, Json)
 import cinch/export-type (defining-name)
@@ -28,6 +28,7 @@ import cinch/infer/termination/arith (
   scheme-param-facts, scheme-param-positions, short-global-name, term-arith, type-bounds-for-var,
   unboxed-int-wrapper-entries, unwrap-app, unwrap-wrappers, with-helpers, with-hyp
 )
+import cinch/infer/termination/list-metrics (list-descent)
 import cinch/logical (
   check-local-sct, check-runtime-sct-scc-reason, check-runtime-with-results
 )
@@ -367,23 +368,19 @@ record-use definitions imported name ty summary = case summary of
         Some _ -> CallSummary edges (if total-core-has name outside then outside else name : outside) direct local
         None -> CallSummary edges outside direct local)
 
--- Pop one node and push its immediate children. The sum of the sizes
--- of the pending trees strictly decreases, including for wide branches.
-#[diverges]
+-- Implicit index terms contain no recursive function bindings.
 collect-refs: HashMap String CoreDefinition -> HashMap String () -> list/List CoreTerm -> CallSummary -> CallSummary
-collect-refs definitions imported pending summary = case pending of
-  [] -> summary
-  term : rest ->
-    let (next, found) = case term of
-          CUse _ ty (GlobalSymbol name) role _ ->
-            (rest, if role == "constructor" then summary else record-use definitions imported name ty summary)
-          CQualifiedUse _ ty (GlobalSymbol name) role _ _ ->
-            (rest, if role == "constructor" then summary else record-use definitions imported name ty summary)
-          CMethod _ ty name _ _ _ _ -> (rest, record-use definitions imported name ty summary)
-          CRecursiveFunctions _ _ _ _ ->
-            (term-children term <> rest, CallSummary (summary.reversed-edges) (summary.imported-edges) (summary.direct-effect) True)
-          other -> (term-children other <> rest, summary)
-    in collect-refs definitions imported next found
+collect-refs definitions imported pending summary =
+  let visit = \acc term -> case term of
+        CUse _ ty (GlobalSymbol name) role _ ->
+          if role == "constructor" then acc else record-use definitions imported name ty acc
+        CQualifiedUse _ ty (GlobalSymbol name) role _ _ ->
+          if role == "constructor" then acc else record-use definitions imported name ty acc
+        CMethod _ ty name _ _ _ _ -> record-use definitions imported name ty acc
+        CRecursiveFunctions _ _ _ _ ->
+          CallSummary acc.reversed-edges acc.imported-edges acc.direct-effect True
+        _ -> acc
+  in fold-explicit-terms visit summary pending
 
 -- Collect recursive/SCC call sites and local CRecursiveFunctions groups
 -- A path is walked in one of two states. It is `live` once its facts have
@@ -963,7 +960,7 @@ verify-scc-terminates results st ds base-env fwd scc-defs = case scc-defs of
         case check-runtime-with-results results st [single] of
           None -> None
           Some reason ->
-            if synth-group-ok base-env [single] then None
+            if synth-group-ok base-env [single] || list-descent base-env single then None
             else Some ("`" <> short-global-name (single.name) <> "` is not proved terminating"
               <> (if reason == "" then "" else ": " <> reason)
               <> "; supply structural/size-change descent, `#[decreases(...)]`, or mark `#[diverges]`")
