@@ -26,7 +26,7 @@ import cinch/core/syntax (
   CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl,
   CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding,
   CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire,
-  CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEvidence, CoreGiven,
+  CScope, CSpawn, CBytes, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEvidence, CoreGiven,
   CorePattern, CoreTerm, core-type, evidence-type, scheme-closed
 )
 import cinch/export-type (export-global)
@@ -405,7 +405,7 @@ evidence-valid fams proms globals givens evidence = case evidence of
   CEBoxed sp carrier -> boxed-marker-carrier carrier
   CENonempty sp carrier -> nonempty-marker-carrier carrier
   CEShare sp carrier -> share-marker-carrier carrier
-  CEProperty sp ty -> (case ty of UApp (UCon name _) _ -> name == "Direct" || name == "Concurrent" || name == "ParSafe" || name == "Runtime"; other -> False)
+  CEProperty sp ty -> (case ty of UApp (UCon name _) _ -> name == "Direct" || name == "Concurrent" || name == "ParSafe" || name == "Runtime"; UApp (UApp (UCon name _) _) _ -> name == "Apart" || name == "ReprInto"; other -> False)
   CEGiven sp ty name -> case lookup-given name givens of Some expected -> equal-type-in fams proms ty expected; None -> False
   CEInstance sp ty name actuals arguments -> case lookup-base-global name globals of
     Some (GlobalValue symbol role sc) -> instance-role role && (case instantiate-contract sc actuals of
@@ -591,6 +591,7 @@ term-references fams proms globals locals givens term = case term of
   CAlternative sp pattern body rest -> (case pattern-locals fams proms globals locals pattern of Some bound -> term-references fams proms globals bound givens body; None -> False) && term-references fams proms globals locals givens rest
   CInt sp ty value -> True
   CString sp ty value -> True
+  CBytes sp ty value -> True
   CChar sp ty value -> True
   CSymbol sp ty value -> True
   CUnit sp ty -> True

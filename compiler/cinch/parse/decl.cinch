@@ -552,6 +552,7 @@ test-only-subject d = case d of
   DData sp name params ctors -> Some name
   DRecord sp name params fields -> Some name
   DCodata sp name params obs -> Some name
+  DOpaque sp name params repr -> Some name
   DRefine sp name params b p -> Some name
   other -> None
 
@@ -658,14 +659,17 @@ function-hint-decl fuel hints tests cfs muts toks src fix acc =
                         ([], [], []) -> all (\item -> case item of (_, fam, _) -> fam == "allow" || fam == "deny") hints
                         other -> False in
                   if lint-only then decls-loop-f (fuel - 1) toks src fix (history/push-all (attach-bad-target-hints hints []) acc)
-                  else decls-loop-f (fuel - 1) toks src fix (history/push (DInlineHint (sp-of t) "" (Err "expected a function declaration after a function hint")) acc)))))
+                  else decls-loop-f (fuel - 1) toks src fix (history/push (DInlineHint (sp-of t) "" (Err "expected a function or type declaration after attribute")) acc)))))
         other -> (case parse-decl-recover-f (fuel - 1) toks src fix of
           POk d tail ->
             let with-hints = (case hints of
               [] -> []
               _ -> case inline-subject d of
                 Some name -> hints-for-decl d name hints (history/prior-hints name acc)
-                None -> attach-bad-target-hints hints []) in
+                None -> case test-only-subject d of
+                  Some tname | all (\item -> case item of (_, fam, _) -> fam == "allow" || fam == "deny" || fam == "role") hints ->
+                    hints-for-decl d tname hints (history/prior-hints tname acc)
+                  _ -> attach-bad-target-hints hints []) in
             let with-tests = attach-test-attrs d tests with-hints
                 with-cfs = attach-compile-fail-attrs d cfs with-tests
                 with-muts = attach-mutate-attrs d muts with-cfs
@@ -1297,7 +1301,12 @@ law-syntax fuel toks src fix =
       else if is-word-t (lt-token t) "using" then law-using (fuel - 1) rest src fix
       else if is-punct-t (lt-token t) "(" && parens-followed-by-darrow toks then law-using (fuel - 1) toks src fix
       else case lt-token t of
-        TCon name -> if name == "Eq" then law-equation rest src fix else law-arrow (fuel - 1) toks src fix
+        TCon name ->
+          if name == "Eq" then
+            (case law-equation rest src fix of
+              POk eq tail | at-boundary tail -> POk eq tail
+              _ -> law-arrow (fuel - 1) toks src fix)
+          else law-arrow (fuel - 1) toks src fix
         other -> law-arrow (fuel - 1) toks src fix
     [] -> PBad
 
