@@ -26,6 +26,20 @@ The [stratifier](../compiler/cinch/rel/stratify.cinch) uses synchronous batches 
 
 To compare checking performance, run `python3 tooling/bench_termination.py BASE.cpk BEFORE AFTER --case direct` with equivalent build profiles. The phase timer includes all checking after parse. Use `--case helper` with compilers that accept extracted descent.
 
+### Initial measurements
+
+The Rust seed and the self-hosted compiler now agree on the [structural regressions](../seed/tests/cinch/termination_regressions/structural_results.cinch). Both reject the mixed return, a visitor that receives its parent, a shadowed combinator, a call hidden in a local group, a reconstruction from the wrong sibling and an invalid explicit decrease under 180 nested applications.
+
+The following medians are from a single Linux CPU in the development workspace. Both binaries used the same interface package. The comparison binary already included the query exhaustion fix. Direct runs alternated compiler order over nine samples per size. The helper case used five samples and generates a separate helper for each recursive function. The earlier checker rejected that case.
+
+| Recursive functions | Direct before | Direct after | Extracted helper after |
+|---:|---:|---:|---:|
+| 32 | 136 ms | 124 ms | 149 ms |
+| 128 | 236 ms | 229 ms | 296 ms |
+| 512 | 704 ms | 675 ms | 1,095 ms |
+
+Use `taskset -c CPU` on Linux to give both compilers the same single CPU. Measurements include post-parse checking for the module. The direct distributions overlap and shared-CPU timings varied substantially. These results establish a scale for the new cases. A claim about checker speedup would need isolated phase measurements, representative modules and adversarial mutual recursion. The cold 459-module Stage 3 rebuild also exceeded the repository CPU and RSS baselines. Its 1,315 CPU seconds and 2.46 GiB peak RSS include other compiler work. Keep those warnings visible until comparable builds explain the cost.
+
 ## 1. What the existing checker already proves
 
 At a call from `f` to `g`, a size-change graph records which arguments of `g` are smaller than or equal to arguments of `f` in a well-founded order. Compose graphs along paths. Every idempotent graph from a function to itself in the composition closure must have a strict edge from some position to itself. This allows an equal-size step in a cycle when other steps force descent. The criterion decides the abstract graph problem. Its applicability to a program depends on **complete call coverage and valid edges**. [Lee, Jones and Ben-Amram, *The Size-Change Principle for Program Termination* (POPL 2001)](https://researchprofiles.ku.dk/en/publications/the-size-change-principle-for-program-termination/) · [Ben-Amram and Lee, *Ranking Functions for Size-Change Termination II*, Theorem 2.11](https://lmcs.episciences.org/1000/pdf#page=6)
