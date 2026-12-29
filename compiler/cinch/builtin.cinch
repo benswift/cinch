@@ -264,6 +264,7 @@ platform-intrinsic symbol = case symbol of
   "cinch.runtime.randomBytes" -> Some ("Nat -> Bytes", "cinch_random_bytes", [2], 0)
   "cinch.runtime.fsMkdir" -> Some ("Bytes -> Bool -> I64", "cinch_fs_mkdir", [1, 0], 0)
   "cinch.runtime.fsRemove" -> Some ("Bytes -> Bool -> I64", "cinch_fs_remove", [1, 0], 0)
+  "cinch.runtime.queryExhausted" -> Some ("forall a. Unit -> List a", "cinch_query_exhausted", [3], 0)
   "cinch.runtime.fsTempDir" -> Some ("Unit -> Bytes", "cinch_fs_temp_dir", [3], 0)
   "cinch.runtime.envGet" -> Some ("Bytes -> Result I64 Bytes", "cinch_env_get", [1], 4)
   "cinch.runtime.envSet" -> Some ("Bytes -> Bytes -> Result I64 Unit", "cinch_env_set", [1, 1], 5)

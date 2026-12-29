@@ -527,3 +527,15 @@ fn metamorphic_index_preserves_field_associations_and_row_order() {
     // Changing the key of the first row makes the last row the first hit.
     assert_ne!(original, probe("key", "9", "ticket", "17", "row", 31));
 }
+
+#[test]
+fn runtime_exhaustion_cannot_publish_an_unstable_minimum() {
+    // At 65536 rounds the stored minimum is 2. Returning it would exit 2.
+    let src = source("cinch_datalog", "runtime_convergence");
+    common::source_frontend::expect_source_object_exit(
+        &src,
+        &[],
+        73,
+        "cinch: exhausted: query iterations (E-QUERY-CONVERGENCE)",
+    ).unwrap();
+}

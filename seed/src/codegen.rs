@@ -11760,6 +11760,18 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     let r = rt_call(b, k.extern_name(), &[format!("i64 {n}")]);
                     ret(b, &r);
                 }
+                QueryExhausted => {
+                    let msg = "cinch: exhausted: query iterations (E-QUERY-CONVERGENCE)";
+                    let name = b.dec_name("query.limit");
+                    b.global("declare i32 @dprintf(i32, ptr, ...)".into());
+                    b.global(format!(
+                        "@{} = private constant [{} x i8] c\"{msg}\\0A\\00\"",
+                        quote(&name), msg.len() + 2,
+                    ));
+                    b.line(&format!("call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @{})", quote(&name)));
+                    b.line("call void @exit(i32 73)");
+                    b.line("unreachable");
+                }
                 FsMkdir | FsRemove | SignalSend => {
                     let r = rt_call(
                         b,

@@ -97,6 +97,9 @@ fn prim_scheme(op: PrimOp) -> Scheme {
             scheme.ty = managed_prim_scheme_ty(op);
         }
         PrimOp::Alloc { op, .. } => scheme.params = op.params(),
+        PrimOp::Platform(crate::core::PlatformOp::QueryExhausted) => {
+            scheme.params = vec!["a".into()];
+        }
         PrimOp::Platform(crate::core::PlatformOp::ArenaEscapeRun) => {
             scheme.params = vec!["e".into(), "a".into(), "r".into()];
         }

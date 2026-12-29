@@ -851,14 +851,34 @@ diff-new candidates total acc = case candidates of
     if list-mem x total || list-mem x acc then diff-new rest total acc
     else diff-new rest total (Cons x acc)
 
+-- A limit stops evaluation before the next round. Only the no-change
+-- branch can publish rows. Keep this distinction through trace replay too.
+data Completion a
+  | Converged: a -> Completion a
+  | Exhausted: Completion a
+
+-- Resource exhaustion cannot return. Restrict its result to a collection
+-- so the intrinsic cannot be used to manufacture an arbitrary proof.
+foreign import ccall "cinch.runtime.queryExhausted" query-exhausted: forall a. Unit -> List a
+
+require-rows: forall a. Completion (List a) -> List a
+require-rows answer = case answer of
+  Converged rows -> rows
+  Exhausted -> query-exhausted ()
+
+require-pair: forall a b. Completion (List a, List b) -> (List a, List b)
+require-pair answer = case answer of
+  Converged pair -> pair
+  Exhausted -> (query-exhausted (), Nil)
+
 #[decreases(fuel)]
-nullary-plain-loop: forall a. (ea: Eq a) => Nat -> (Query a -> Query a) -> List a -> List a
+nullary-plain-loop: forall a. (ea: Eq a) => Nat -> (Query a -> Query a) -> List a -> Completion (List a)
 nullary-plain-loop fuel step-fn total =
-  if fuel == 0 then total
+  if fuel == 0 then Exhausted
   else
     let produced = query-rows (step-fn (mk-query total)) in
     let next-delta = diff-new produced total Nil in
-    if list/is-empty next-delta then total
+    if list/is-empty next-delta then Converged total
     else nullary-plain-loop (fuel - 1) step-fn (list/append total next-delta)
 
 step-has-fact: forall a. (ea: Eq a) => a -> List (ProofStep a) -> Bool
@@ -910,50 +930,52 @@ collect-new-steps default-rule depth next-id existing cand-rows cand-tags rev-ad
 
 #[decreases(fuel)]
 plain-trace-loop: forall a. (ea: Eq a) =>
-  Nat -> String -> (Query a -> Query a) -> List (ProofStep a) -> Nat -> Nat -> List (ProofStep a)
+  Nat -> String -> (Query a -> Query a) -> List (ProofStep a) -> Nat -> Nat -> Completion (List (ProofStep a))
 plain-trace-loop fuel label step-fn steps next-id depth =
-  if fuel == 0 then steps
+  if fuel == 0 then Exhausted
   else
     let out-q = step-fn (mk-premise-rel steps) in
     let def-rule = if depth == 0 then label <> ":base" else label <> ":step" in
     case collect-new-steps def-rule depth next-id steps (query-rows out-q) (query-prov out-q) Nil of
       (added, next-id2) ->
-        if list/is-empty added then steps
+        if list/is-empty added then Converged steps
         else plain-trace-loop (fuel - 1) label step-fn (list/append steps added) next-id2 (depth + 1)
 
 solve-nullary-fixpoint-named: forall a. (ea: Eq a) => String -> Nat -> (Query a -> Query a) -> Query a
 solve-nullary-fixpoint-named label max-iters step-fn =
-  let rs = nullary-plain-loop max-iters step-fn Nil in
+  let rs = require-rows (nullary-plain-loop max-iters step-fn Nil) in
   mk-query-raw
     rs
     (\() -> default-prov-tags (list/length-nat rs))
-    (\() -> plain-trace-loop max-iters label step-fn Nil 0 0)
+    (\() -> require-rows (plain-trace-loop max-iters label step-fn Nil 0 0))
 
 solve-nullary-fixpoint: forall a. (ea: Eq a) => Nat -> (Query a -> Query a) -> Query a
 solve-nullary-fixpoint max-iters step-fn =
   solve-nullary-fixpoint-named "query" max-iters step-fn
 
 #[decreases(fuel)]
-nullary-seminaive-loop: forall a. (ea: Eq a) => Nat -> (Query a -> Query a -> Query a) -> List a -> List a -> List a
+nullary-seminaive-loop: forall a. (ea: Eq a) => Nat -> (Query a -> Query a -> Query a) -> List a -> List a -> Completion (List a)
 nullary-seminaive-loop fuel step-fn total delta =
-  if fuel == 0 || list/is-empty delta then total
+  if list/is-empty delta then Converged total
+  else if fuel == 0 then Exhausted
   else
     let produced = query-rows (step-fn (mk-query total) (mk-query delta)) in
     let next-delta = diff-new produced total Nil in
-    if list/is-empty next-delta then total
+    if list/is-empty next-delta then Converged total
     else nullary-seminaive-loop (fuel - 1) step-fn (list/append total next-delta) next-delta
 
 #[decreases(fuel)]
 seminaive-trace-loop: forall a. (ea: Eq a) =>
   Nat -> String -> (Query a -> Query a -> Query a) ->
-  List (ProofStep a) -> List (ProofStep a) -> Nat -> Nat -> List (ProofStep a)
+  List (ProofStep a) -> List (ProofStep a) -> Nat -> Nat -> Completion (List (ProofStep a))
 seminaive-trace-loop fuel label step-fn total-steps delta-steps next-id depth =
-  if fuel == 0 || list/is-empty delta-steps then total-steps
+  if list/is-empty delta-steps then Converged total-steps
+  else if fuel == 0 then Exhausted
   else
     let out-q = step-fn (mk-premise-rel total-steps) (mk-premise-rel delta-steps) in
     case collect-new-steps (label <> ":step") depth next-id total-steps (query-rows out-q) (query-prov out-q) Nil of
       (added, next-id2) ->
-        if list/is-empty added then total-steps
+        if list/is-empty added then Converged total-steps
         else seminaive-trace-loop (fuel - 1) label step-fn (list/append total-steps added) added next-id2 (depth + 1)
 
 run-seminaive-traces: forall a. (ea: Eq a) =>
@@ -962,13 +984,13 @@ run-seminaive-traces label max-iters base-q step-fn =
   let base-tags = list/map (\t -> ProvTag { pt-rule = t.pt-rule, pt-pids = Nil }) (query-prov base-q) in
   case collect-new-steps (label <> ":base") 0 0 Nil (query-rows base-q) base-tags Nil of
     (base-steps, next-id) ->
-      seminaive-trace-loop max-iters label step-fn base-steps base-steps next-id 1
+      require-rows (seminaive-trace-loop max-iters label step-fn base-steps base-steps next-id 1)
 
 solve-nullary-seminaive-named: forall a. (ea: Eq a) =>
   String -> Nat -> Query a -> (Query a -> Query a -> Query a) -> Query a
 solve-nullary-seminaive-named label max-iters base-q step-fn =
   let init = dedup-rows (query-rows base-q) Nil in
-  let rs = nullary-seminaive-loop max-iters step-fn init init in
+  let rs = require-rows (nullary-seminaive-loop max-iters step-fn init init) in
   mk-query-raw
     rs
     (\() -> default-prov-tags (list/length-nat rs))
@@ -979,20 +1001,20 @@ solve-nullary-seminaive max-iters base-q step-fn =
   solve-nullary-seminaive-named "query" max-iters base-q step-fn
 
 #[decreases(fuel)]
-mutual-nullary-loop: forall a b. (ea: Eq a, eb: Eq b) => Nat -> (Query a -> Query b -> Query a) -> (Query a -> Query b -> Query b) -> List a -> List b -> (List a, List b)
+mutual-nullary-loop: forall a b. (ea: Eq a, eb: Eq b) => Nat -> (Query a -> Query b -> Query a) -> (Query a -> Query b -> Query b) -> List a -> List b -> Completion (List a, List b)
 mutual-nullary-loop fuel step-a step-b tot-a tot-b =
-  if fuel == 0 then (tot-a, tot-b)
+  if fuel == 0 then Exhausted
   else
     let cand-a = query-rows (step-a (mk-query tot-a) (mk-query tot-b)) in
     let cand-b = query-rows (step-b (mk-query tot-a) (mk-query tot-b)) in
     let da = diff-new cand-a tot-a Nil in
     let db = diff-new cand-b tot-b Nil in
-    if list/is-empty da && list/is-empty db then (tot-a, tot-b)
+    if list/is-empty da && list/is-empty db then Converged (tot-a, tot-b)
     else mutual-nullary-loop (fuel - 1) step-a step-b (list/append tot-a da) (list/append tot-b db)
 
 solve-mutual-nullary: forall a b. (ea: Eq a, eb: Eq b) => Nat -> (Query a -> Query b -> Query a) -> (Query a -> Query b -> Query b) -> (Query a, Query b)
 solve-mutual-nullary max-iters step-a step-b =
-  case mutual-nullary-loop max-iters step-a step-b Nil Nil of
+  case require-pair (mutual-nullary-loop max-iters step-a step-b Nil Nil) of
     (ra, rb) -> (mk-query ra, mk-query rb)
 
 lookup-ans: forall k v. (ek: Eq k) => k -> List (k, List v) -> List v
@@ -1044,12 +1066,12 @@ eval-demanded-keys body-step keys all-demands store changed = case keys of
         eval-demanded-keys body-step rest next-demands next-store did-chg
 
 #[decreases(fuel)]
-unary-demand-loop: forall k v. (ek: Eq k, ev: Eq v) => Nat -> ((k -> Query v) -> k -> Query v) -> List k -> List (k, List v) -> List (k, List v)
+unary-demand-loop: forall k v. (ek: Eq k, ev: Eq v) => Nat -> ((k -> Query v) -> k -> Query v) -> List k -> List (k, List v) -> Completion (List (k, List v))
 unary-demand-loop fuel body-step demands store =
-  if fuel == 0 then store
+  if fuel == 0 then Exhausted
   else
     case eval-demanded-keys body-step demands demands store False of
-      (False, _, final-store) -> final-store
+      (False, _, final-store) -> Converged final-store
       (True, next-demands, next-store) -> unary-demand-loop (fuel - 1) body-step next-demands next-store
 
 lookup-trace-ans: forall k v. (ek: Eq k) => k -> List (k, List (ProofStep v)) -> List (ProofStep v)
@@ -1127,19 +1149,20 @@ eval-demanded-traces label body-step keys all-demands store all-steps next-id ch
 unary-trace-loop: forall k v. (ek: Eq k, ev: Eq v) =>
   Nat -> String -> ((k -> Query v) -> k -> Query v) -> List k ->
   List (k, List (ProofStep v)) -> List (ProofStep v) -> Nat ->
-  (List (k, List (ProofStep v)), List (ProofStep v))
+  Completion (List (k, List (ProofStep v)), List (ProofStep v))
 unary-trace-loop fuel label body-step demands store all-steps next-id =
-  if fuel == 0 then (store, all-steps)
+  if fuel == 0 then Exhausted
   else
     case eval-demanded-traces label body-step demands demands store all-steps next-id False of
-      (False, _, final-store, final-all, _) -> (final-store, final-all)
+      (False, _, final-store, final-all, _) -> Converged (final-store, final-all)
       (True, next-demands, next-store, next-all, next-id2) ->
         unary-trace-loop (fuel - 1) label body-step next-demands next-store next-all next-id2
 
 #[decreases(fuel)]
 collect-ancestor-ids: forall a. Nat -> List Nat -> List (ProofStep a) -> List Nat -> List Nat
 collect-ancestor-ids fuel frontier all-steps visited =
-  if fuel == 0 then visited
+  if list/is-empty frontier then visited
+  else if fuel == 0 then query-exhausted ()
   else case frontier of
     Nil -> visited
     Cons fid rest ->
@@ -1165,7 +1188,7 @@ ancestor-fuel-for steps =
 run-unary-traces: forall k v. (ek: Eq k, ev: Eq v) =>
   String -> Nat -> k -> ((k -> Query v) -> k -> Query v) -> List (ProofStep v)
 run-unary-traces label max-iters seed-key body-step =
-  case unary-trace-loop max-iters label body-step (Cons seed-key Nil) Nil Nil 0 of
+  case require-pair (unary-trace-loop max-iters label body-step (Cons seed-key Nil) Nil Nil 0) of
     (tstore, all-steps) ->
       let seed-steps = lookup-trace-ans seed-key tstore in
       let seed-ids = list/map (\s -> s.id) seed-steps in
@@ -1176,7 +1199,7 @@ run-unary-traces label max-iters seed-key body-step =
 solve-unary-fixpoint-named: forall k v. (ek: Eq k, ev: Eq v) =>
   String -> Nat -> k -> ((k -> Query v) -> k -> Query v) -> Query v
 solve-unary-fixpoint-named label max-iters seed-key body-step =
-  let final-store = unary-demand-loop max-iters body-step (Cons seed-key Nil) Nil in
+  let final-store = require-rows (unary-demand-loop max-iters body-step (Cons seed-key Nil) Nil) in
   let rs = lookup-ans seed-key final-store in
   mk-query-raw
     rs
@@ -1257,14 +1280,14 @@ mutual-unary-loop: forall ka va kb vb. (eka: Eq ka, eva: Eq va, ekb: Eq kb, evb:
   ((ka -> Query va) -> (kb -> Query vb) -> ka -> Query va) ->
   ((ka -> Query va) -> (kb -> Query vb) -> kb -> Query vb) ->
   List ka -> List kb -> List (ka, List va) -> List (kb, List vb) ->
-  (List (ka, List va), List (kb, List vb))
+  Completion (List (ka, List va), List (kb, List vb))
 mutual-unary-loop fuel step-a step-b dem-a dem-b store-a store-b =
-  if fuel == 0 then (store-a, store-b)
+  if fuel == 0 then Exhausted
   else
     case eval-mutual-a step-a dem-a dem-a dem-b store-a store-b False of
       (chg1, da1, db1, sa1) ->
         case eval-mutual-b step-b db1 da1 db1 sa1 store-b chg1 of
-          (False, _, _, sb1) -> (sa1, sb1)
+          (False, _, _, sb1) -> Converged (sa1, sb1)
           (True, da2, db2, sb1) -> mutual-unary-loop (fuel - 1) step-a step-b da2 db2 sa1 sb1
 
 solve-mutual-unary-a: forall ka va kb vb. (eka: Eq ka, eva: Eq va, ekb: Eq kb, evb: Eq vb) =>
@@ -1273,7 +1296,7 @@ solve-mutual-unary-a: forall ka va kb vb. (eka: Eq ka, eva: Eq va, ekb: Eq kb, e
   ((ka -> Query va) -> (kb -> Query vb) -> kb -> Query vb) ->
   Query va
 solve-mutual-unary-a max-iters seed-a step-a step-b =
-  case mutual-unary-loop max-iters step-a step-b (Cons seed-a Nil) Nil Nil Nil of
+  case require-pair (mutual-unary-loop max-iters step-a step-b (Cons seed-a Nil) Nil Nil Nil) of
     (sa, _) -> mk-query (lookup-ans seed-a sa)
 
 solve-mutual-unary-b: forall ka va kb vb. (eka: Eq ka, eva: Eq va, ekb: Eq kb, evb: Eq vb) =>
@@ -1282,7 +1305,7 @@ solve-mutual-unary-b: forall ka va kb vb. (eka: Eq ka, eva: Eq va, ekb: Eq kb, e
   ((ka -> Query va) -> (kb -> Query vb) -> kb -> Query vb) ->
   Query vb
 solve-mutual-unary-b max-iters seed-b step-a step-b =
-  case mutual-unary-loop max-iters step-a step-b Nil (Cons seed-b Nil) Nil Nil of
+  case require-pair (mutual-unary-loop max-iters step-a step-b Nil (Cons seed-b Nil) Nil Nil) of
     (_, sb) -> mk-query (lookup-ans seed-b sb)
 
 -- ---------------------------------------------------------------------------
@@ -1330,24 +1353,24 @@ eval-lattice-keys merge-fn body-step keys demands cells changed = case keys of
             eval-lattice-keys merge-fn body-step rest next-demands next-cells did-chg
 
 #[decreases(fuel)]
-unary-lattice-loop: forall k l. (ek: Eq k, el: Eq l) => Nat -> (l -> l -> Nat -> l) -> ((k -> Option l) -> k -> Option l) -> List k -> List (k, l, Nat) -> List (k, l, Nat)
+unary-lattice-loop: forall k l. (ek: Eq k, el: Eq l) => Nat -> (l -> l -> Nat -> l) -> ((k -> Option l) -> k -> Option l) -> List k -> List (k, l, Nat) -> Completion (List (k, l, Nat))
 unary-lattice-loop fuel merge-fn body-step demands cells =
-  if fuel == 0 then cells
+  if fuel == 0 then Exhausted
   else
     case eval-lattice-keys merge-fn body-step demands demands cells False of
-      (False, _, final-cells) -> final-cells
+      (False, _, final-cells) -> Converged final-cells
       (True, next-demands, next-cells) -> unary-lattice-loop (fuel - 1) merge-fn body-step next-demands next-cells
 
 solve-unary-min: forall k a. (ek: Eq k, ea: Eq a, oa: Ord a) => Nat -> k -> ((k -> Option a) -> k -> Option a) -> Option a
 solve-unary-min max-iters seed-key body-step =
   let merge-min = \prev inc _ -> if inc < prev then inc else prev in
-  let final-cells = unary-lattice-loop max-iters merge-min body-step (Cons seed-key Nil) Nil in
+  let final-cells = require-rows (unary-lattice-loop max-iters merge-min body-step (Cons seed-key Nil) Nil) in
   lookup-cell seed-key final-cells
 
 solve-unary-max: forall k a. (ek: Eq k, ea: Eq a, oa: Ord a) => Nat -> k -> ((k -> Option a) -> k -> Option a) -> Option a
 solve-unary-max max-iters seed-key body-step =
   let merge-max = \prev inc _ -> if inc > prev then inc else prev in
-  let final-cells = unary-lattice-loop max-iters merge-max body-step (Cons seed-key Nil) Nil in
+  let final-cells = require-rows (unary-lattice-loop max-iters merge-max body-step (Cons seed-key Nil) Nil) in
   lookup-cell seed-key final-cells
 
 solve-unary-fold: forall k l. (ek: Eq k, el: Eq l, sg: Semigroup l, mon: Monoid l, sl: Semilattice l) => Nat -> k -> ((k -> l) -> k -> l) -> l
@@ -1359,7 +1382,7 @@ solve-unary-fold max-iters seed-key body-step =
         let tot-oracle = \x -> case opt-oracle x of Some v -> v; None -> bot in
         let val = body-step tot-oracle qk in
         if val == bot then None else Some val in
-  let final-cells = unary-lattice-loop max-iters merge-join wrapped-step (Cons seed-key Nil) Nil in
+  let final-cells = require-rows (unary-lattice-loop max-iters merge-join wrapped-step (Cons seed-key Nil) Nil) in
   case lookup-cell seed-key final-cells of
     Some v -> v
     None -> bot
@@ -1375,7 +1398,7 @@ solve-unary-fold-widen max-iters threshold widen-fn seed-key body-step =
         let tot-oracle = \x -> case opt-oracle x of Some v -> v; None -> bot in
         let val = body-step tot-oracle qk in
         if val == bot then None else Some val in
-  let final-cells = unary-lattice-loop max-iters merge-widen wrapped-step (Cons seed-key Nil) Nil in
+  let final-cells = require-rows (unary-lattice-loop max-iters merge-widen wrapped-step (Cons seed-key Nil) Nil) in
   case lookup-cell seed-key final-cells of
     Some v -> v
     None -> bot

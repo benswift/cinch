@@ -392,6 +392,10 @@ pub fn build_source_objects_with_runtime(
 
 /// A runtime fault exits immediately, before the normal shutdown leak report.
 pub fn expect_source_object_fault(source: &str, objects: &[&str], diagnostic: &str) -> Result<(), String> {
+    expect_source_object_exit(source, objects, 71, diagnostic)
+}
+
+pub fn expect_source_object_exit(source: &str, objects: &[&str], code: i32, diagnostic: &str) -> Result<(), String> {
     source_project("Main.cinch", source, |dir, entry| {
         let program = dir.join("program");
         match external_frontend::configured()? {
@@ -401,8 +405,8 @@ pub fn expect_source_object_fault(source: &str, objects: &[&str], diagnostic: &s
         let output = Command::new(&program).env("CINCH_RC_DEBUG", "1").env("CINCH_LEAK_CHECK", "1")
             .output().map_err(|error| error.to_string())?;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if output.status.code() != Some(71) || !stderr.lines().any(|line| line == diagnostic) {
-            return Err(format!("expected runtime fault 71 with {diagnostic:?}, got {}: {stderr}", output.status));
+        if output.status.code() != Some(code) || !stderr.lines().any(|line| line == diagnostic) {
+            return Err(format!("expected exit {code} with {diagnostic:?}, got {}: {stderr}", output.status));
         }
         Ok(())
     })

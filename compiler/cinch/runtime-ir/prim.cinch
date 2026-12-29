@@ -616,11 +616,25 @@ allocation-length w =
       decoded = line tagged "  %len = lshr i64 %arg0, 1"
     in (line decoded "  %size = select i1 %small, i64 %len, i64 9223372036854775807", "%size")
 
+-- | The query budget is a resource limit. Use the same non-returning exit
+-- convention as the runtime without requiring a new symbol from a pinned archive.
+query-exhausted: Writer -> Writer
+query-exhausted w =
+  let msg = "cinch: exhausted: query iterations (E-QUERY-CONVERGENCE)"
+      declared = global w "declare void @exit(i32) noreturn"
+      reported = if program-wasm (writer-program w) then declared else
+        let extern = global declared "declare i32 @dprintf(i32, ptr, ...)"
+            bytes = nat-to-string (string/length msg + 2)
+            text = global-parts extern ["@cinch.query.limit = private unnamed_addr constant [", bytes, " x i8] c\"", msg, "\\0A\\00\""]
+        in line text "  call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @cinch.query.limit)"
+  in line (line (line reported "  call void @exit(i32 73)") "  unreachable") "}"
+
 -- | Emit a checked intrinsic worker without importing executable text from interface metadata.
 builtin-worker: String -> Writer -> Writer
 builtin-worker name w =
   let classes = builtin-classes name in
   let started = line (line w (cat ["define ", worker-linkage w name, builtin-result-attr name, builtin-result-llvm name, " ", symbol name, "(", join (typed-arguments (builtin-arguments name (value-parameters (length-nat classes) 0))), ")", builtin-inline-attr name, worker-open w])) "entry:" in
+  if name == "cinch.runtime.queryExhausted" then query-exhausted started else
   let lowered = (if name == "b.newIO" then (started, "0")
     else if fast-bytes-builtin name then (case fast-bytes-intrinsic name of
       Some (scheme, operation) -> bytes-access-worker started operation

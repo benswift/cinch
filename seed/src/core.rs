@@ -1140,6 +1140,8 @@ pub enum PlatformOp {
     PackageText,
     /// Unbox a bounded packed-package offset without constructing an Option.
     PackageOffset,
+    /// Query solver failed to reach closure before its resource limit.
+    QueryExhausted,
     /// `signalSend :: I64 -> I64 -> I64`: POSIX `kill`; the raw result.
     SignalSend,
     /// `arenaNew :: I64 -> I64`: enter a bump arena whose first chunk is
@@ -1192,6 +1194,7 @@ impl PlatformOp {
             PlatformOp::MapPackageBytes => "mapPackageBytes",
             PlatformOp::PackageText => "packageText",
             PlatformOp::PackageOffset => "packageOffset",
+            PlatformOp::QueryExhausted => "queryExhausted",
             PlatformOp::SignalSend => "signalSend",
             PlatformOp::ArenaNew => "arenaNew",
             PlatformOp::ArenaLeave => "arenaLeave",
@@ -1236,6 +1239,7 @@ impl PlatformOp {
             }
             PlatformOp::PackageText => "cinch_package_text",
             PlatformOp::PackageOffset => "cinch_nat_to_i64",
+            PlatformOp::QueryExhausted => "cinch_query_exhausted",
             PlatformOp::SignalSend => "cinch_signal_send",
             PlatformOp::ArenaNew => "cinch_arena_new",
             PlatformOp::ArenaLeave => "cinch_arena_leave",
@@ -2649,6 +2653,7 @@ impl PrimOp {
                 "mapPackageBytes" => Platform(PlatformOp::MapPackageBytes),
                 "packageText" => Platform(PlatformOp::PackageText),
                 "packageOffset" => Platform(PlatformOp::PackageOffset),
+                "queryExhausted" => Platform(PlatformOp::QueryExhausted),
                 "signalSend" => Platform(PlatformOp::SignalSend),
                 "arenaNew" => Platform(PlatformOp::ArenaNew),
                 "arenaLeave" => Platform(PlatformOp::ArenaLeave),
@@ -3119,6 +3124,10 @@ impl PrimOp {
                 res(Ty::Adt(crate::known::STRING.into(), vec![])),
             ),
             Platform(PlatformOp::PackageOffset) => (vec![Ty::Nat], i64t),
+            Platform(PlatformOp::QueryExhausted) => (
+                vec![Ty::Unit],
+                Ty::Adt(crate::known::LIST.into(), vec![Ty::Param("a".into())]),
+            ),
             Platform(PlatformOp::SignalSend) => (vec![i64t.clone(), i64t.clone()], i64t),
             Platform(
                 PlatformOp::ArenaNew
