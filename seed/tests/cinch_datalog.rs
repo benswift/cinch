@@ -529,6 +529,12 @@ fn metamorphic_index_preserves_field_associations_and_row_order() {
 }
 
 #[test]
+fn runtime_convergence_in_the_last_round_still_returns_the_minimum() {
+    // Includes the last round, which establishes that the cell no longer changes.
+    assert_runs_zero("runtime_convergence_at_limit");
+}
+
+#[test]
 fn runtime_exhaustion_cannot_publish_an_unstable_minimum() {
     // At 65536 rounds the stored minimum is 2. Returning it would exit 2.
     let src = source("cinch_datalog", "runtime_convergence");

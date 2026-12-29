@@ -869,7 +869,8 @@ require-rows answer = case answer of
 require-pair: forall a b. Completion (List a, List b) -> (List a, List b)
 require-pair answer = case answer of
   Converged pair -> pair
-  Exhausted -> (query-exhausted (), Nil)
+  -- Both projections must fail even when the caller uses only one.
+  Exhausted -> (query-exhausted (), query-exhausted ())
 
 #[decreases(fuel)]
 nullary-plain-loop: forall a. (ea: Eq a) => Nat -> (Query a -> Query a) -> List a -> Completion (List a)

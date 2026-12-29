@@ -11,9 +11,6 @@ countdown n = q/min $
     pure (x - 1)
 
 main: Int
-main =
-  if countdown 3 /= Some 0 then 100
-  else if countdown 65534 /= Some 0 then 101
-  else case countdown 65537 of
-    Some n -> n
-    None -> 102
+main = case countdown 65537 of
+  Some n -> n
+  None -> 102
