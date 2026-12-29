@@ -1077,11 +1077,8 @@ workers-frontier-loop tuning definitions plan cache dirty-names frontier state =
             [only] -> [emit-one-demand definitions info plan only]
             many ->
               let count = length-nat many in
-              if count < 16 || tuning.workers == 1 then map (emit-one-demand definitions info plan) many
-              else
-                let width = tuning-chunk-size tuning count in
-                if width == 1 then parMap (emit-one-demand definitions info plan) many
-                else flatten-lists (parMap (\batch -> map (emit-one-demand definitions info plan) batch) (chunk-list width many)) in
+              if count < 2 || tuning.workers == 1 then map (emit-one-demand definitions info plan) many
+              else parMap (emit-one-demand definitions info plan) many in
       case merge-frontier-ordered hits fresh-units (state, []) of
         (next-state, next-frontier) ->
           workers-frontier-loop tuning definitions plan cache dirty-names next-frontier next-state
@@ -1344,7 +1341,7 @@ def-frame-borrow-unsafe w0 d =
 
 collect-frame-unsafe-defs: CompileTuning -> list/List CoreDefinition -> ProgramInfo -> HashMap String Bool
 collect-frame-unsafe-defs tuning defs info =
-  if tuning.workers == 1 || length-nat defs < 256 then
+  if tuning.workers == 1 || length-nat defs < 32 then
     let w0 = empty-writer-with-plan info NoInline in
     foldl (\acc d -> if def-frame-borrow-unsafe w0 d then hash-map/insert-str (d.name) True acc else acc) hash-map/empty defs
   else
@@ -1353,7 +1350,7 @@ collect-frame-unsafe-defs tuning defs info =
     let chunks = parMap (\batch ->
           let w0 = empty-writer-with-plan info NoInline in
           list/filter-map (\d -> if def-frame-borrow-unsafe w0 d then Some (d.name) else None) batch)
-          (chunk-list 48 defs)
+          (chunk-list 16 defs)
     in foldl (\acc names -> foldl (\indexed name -> hash-map/insert-str name True indexed) acc names) hash-map/empty chunks
 
 

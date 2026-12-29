@@ -146,7 +146,7 @@ fn untag_block(word: i64) -> i64 {
 
 /// Local stack capacity for [`cinch_mark_mt`]'s fast path before spilling
 /// deeper subtrees to O(1)-stack pointer reversal.
-const MARK_STACK: usize = 64;
+const MARK_STACK: usize = 256;
 
 // Keep return cursors for wide blocks even when a deep spine has
 // exhausted the ordinary mark stack.
@@ -631,14 +631,17 @@ pub unsafe extern "C" fn cinch_mark_mt(word: i64) {
     }
     let mut stack = [std::mem::MaybeUninit::<(*mut u8, usize)>::uninit(); MARK_STACK];
     let mut sp: usize = 0;
-    // The slots of `cur` still to visit, or `None` on a fresh visit.
-    let mut resume: Option<usize> = None;
+    // The next slot of `cur` to visit (0 on a fresh visit). Scanning
+    // low-to-high lets `Cons(head, tail)` visit `head` first and
+    // tail-descend on `tail` in O(1) stack depth without spilling.
+    let mut resume: usize = 0;
     loop {
         let scan = unsafe { Scan::of(cur, h) };
-        let mut next = resume.take().unwrap_or_else(|| scan.words());
+        let mut next = resume;
+        resume = 0;
         let mut child: Option<(*mut u8, u64, usize)> = None;
-        while let Some((at, _)) = scan.counted_below(next) {
-            next = at;
+        while let Some((at, _)) = scan.counted_from(next) {
+            next = at + 1;
             let w = unsafe { cur.cast::<i64>().add(at).read() };
             if is_block_word(w) {
                 let cw = untag_block(w);
@@ -647,13 +650,13 @@ pub unsafe extern "C" fn cinch_mark_mt(word: i64) {
                     if unsafe { is_leaf_block(c, ch) } {
                         continue;
                     }
-                    child = Some((c, ch, at));
+                    child = Some((c, ch, next));
                     break;
                 }
             }
         }
-        if let Some((c, ch, at)) = child {
-            if scan.counted_below(at).is_none() {
+        if let Some((c, ch, after)) = child {
+            if scan.counted_from(after).is_none() {
                 // `at` is the last counted slot of `cur`: tail-descend
                 // without consuming a stack entry.
                 cur = c;
@@ -661,7 +664,7 @@ pub unsafe extern "C" fn cinch_mark_mt(word: i64) {
                 continue;
             }
             if sp < MARK_STACK {
-                stack[sp].write((cur, at));
+                stack[sp].write((cur, after));
                 sp += 1;
                 cur = c;
                 h = ch;
@@ -669,9 +672,9 @@ pub unsafe extern "C" fn cinch_mark_mt(word: i64) {
             }
             // Depth exceeded `MARK_STACK`: mark the entire subtree rooted
             // at `c` using strictly O(1)-stack pointer reversal, then
-            // resume scanning `cur` below `at`.
+            // resume scanning `cur` from `after`.
             unsafe { mark_mt_pointer_reversal(c, ch) };
-            resume = Some(at);
+            resume = after;
             continue;
         }
         if sp == 0 {
@@ -679,10 +682,10 @@ pub unsafe extern "C" fn cinch_mark_mt(word: i64) {
         }
         sp -= 1;
         // SAFETY: `stack[0..sp]` was written before `sp` was incremented.
-        let (parent, at) = unsafe { stack[sp].assume_init() };
+        let (parent, after) = unsafe { stack[sp].assume_init() };
         cur = parent;
         h = unsafe { block::read_header(cur) };
-        resume = Some(at);
+        resume = after;
     }
 }
 
@@ -2013,5 +2016,28 @@ mod tests {
             );
             cinch_drop(pos_w);
         }
+    }
+
+    #[test]
+    fn mark_mt_deep_cons_list_marks_heads_and_tail() {
+        const LEN: usize = 600;
+        let mut heads = Vec::with_capacity(LEN);
+        let mut cells = Vec::with_capacity(LEN);
+        let mut tail = immortal_nil();
+        for _ in 0..LEN {
+            let inner = ctor(CONS_O, &[immortal_nil(), immortal_nil()]);
+            let cell = ctor(CONS_O, &[inner, tail]);
+            heads.push(inner);
+            cells.push(cell);
+            tail = cell;
+        }
+        let root = tail;
+        unsafe { cinch_mark_mt(root) };
+        for (&inner, &cell) in heads.iter().zip(cells.iter()) {
+            assert_eq!(rc_of(inner), -1, "cons head must be marked atomic");
+            assert_eq!(rc_of(cell), -1, "cons cell must be marked atomic");
+        }
+        let freed = freed_by(|| unsafe { cinch_drop_mt(root) });
+        assert_eq!(freed.len(), LEN * 2);
     }
 }

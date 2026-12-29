@@ -685,6 +685,42 @@ impl Scan {
             code => Some((slot, code)),
         })
     }
+
+    /// The lowest slot at or above `from` whose code is not `SCAN_RAW`,
+    /// with that code: the next slot a forward walk visits. Forward
+    /// traversal lets `Cons(head, tail)` visit `head` first and
+    /// tail-descend on `tail` in O(1) stack depth.
+    #[inline(always)]
+    pub fn counted_from(&self, from: usize) -> Option<(usize, u64)> {
+        if !self.inline {
+            if self.kind == KIND_ARRAY {
+                if self.entry == SCAN_RAW || self.entry > SCAN_TOBJ {
+                    return None;
+                }
+                let start = from.max(2);
+                return (start < self.words).then(|| (start, self.entry));
+            }
+            return self.decode_from(from);
+        }
+        if from >= 64 {
+            return None;
+        }
+        let m = self.mask & !slots_below(from);
+        if m == 0 {
+            return None;
+        }
+        Some((m.trailing_zeros() as usize, self.entry))
+    }
+
+    /// [`Scan::counted_from`] for a block whose codes are decoded slot
+    /// by slot.
+    #[inline(never)]
+    fn decode_from(&self, from: usize) -> Option<(usize, u64)> {
+        (from..self.words).find_map(|slot| match self.code(slot) {
+            SCAN_RAW => None,
+            code => Some((slot, code)),
+        })
+    }
 }
 
 /// The poison every payload word of a freed block holds in debug mode.

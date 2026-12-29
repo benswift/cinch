@@ -678,11 +678,10 @@ check-core-closed-tuned tuning globals definitions st =
         None -> st in
   let checked-globals = append-typing-forwarders ("#oneshot-checked" : oneshot-keys) globals in
   let total = length-nat definitions in
-  if total < 16 || tuning.workers == 1 then apply-core-errors (check-core-batch checked-globals definitions []) with-capture
+  if total < 4 || tuning.workers == 1 then apply-core-errors (check-core-batch checked-globals definitions []) with-capture
   else
-    let chunks = chunk-list (tuning-chunk-size tuning total) definitions
-        batches = parMap (\batch -> check-core-batch checked-globals batch []) chunks
-    in apply-core-errors (flatten-lists batches) with-capture
+    let results = parMap (checked-definition-error checked-globals) definitions
+    in apply-core-errors results with-capture
 check-field-globals: TypingContext -> list/List CoreDictionaryField -> Store -> Store
 check-field-globals globals fields st = foldl (\st field -> check-core-closed globals [field.field-definition] st) st fields
 check-instance-globals: TypingContext -> list/List CoreInstance -> Store -> Store

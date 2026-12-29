@@ -7,7 +7,7 @@ import cinch/builtin (array-type-name, cell-type-name)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (
   CoreConstructor, CoreData, CoreTerm, core-constructor-fields, core-data-constructors,
-  core-data-params, core-type
+  core-data-name, core-data-params, core-type
 )
 import cinch/type (
   clocked-later-parts, closure-arrow, closure-parts, qualified-closure, deferral-parts, later-parts, scheme-body, strip-via, substitute-bound,
@@ -117,18 +117,42 @@ mult-actual-pairs qs args = case (qs, args) of
 
 is-many-handle-head: String -> Bool
 is-many-handle-head name =
-  cell-type-name name
-    || name == "b.Io"
-    || name == "b.Scope"
-    || elem name [
-      "Int", "Nat", "Bool", "Unit", "Char", "Symbol",
-      "String", "data/string.String", "Bytes", "data/bytes.Bytes",
-      "I8", "I16", "I32", "I64", "I128", "Isize",
-      "U8", "U16", "U32", "U64", "U128", "Usize",
-      "F32", "F64",
-      "RawPtr", "Ptr", "Borrowed", "MaybeNull", "Out",
-      "AtomicCell", "SelectCell"
-    ]
+  if string-starts-with "m." name then False
+  else case name of
+    "b.Io" -> True
+    "b.Scope" -> True
+    "Int" -> True
+    "Nat" -> True
+    "Bool" -> True
+    "Unit" -> True
+    "Char" -> True
+    "Symbol" -> True
+    "String" -> True
+    "data/string.String" -> True
+    "Bytes" -> True
+    "data/bytes.Bytes" -> True
+    "I8" -> True
+    "I16" -> True
+    "I32" -> True
+    "I64" -> True
+    "I128" -> True
+    "Isize" -> True
+    "U8" -> True
+    "U16" -> True
+    "U32" -> True
+    "U64" -> True
+    "U128" -> True
+    "Usize" -> True
+    "F32" -> True
+    "F64" -> True
+    "RawPtr" -> True
+    "Ptr" -> True
+    "Borrowed" -> True
+    "MaybeNull" -> True
+    "Out" -> True
+    "AtomicCell" -> True
+    "SelectCell" -> True
+    _ -> cell-type-name name
 
 -- Purely syntactic scan for `b.Task` (`%1`) or unclocked `Later` (`%aff`)
 -- inside a type expression without crossing arrow/borrow/thunk boundaries.
@@ -198,12 +222,130 @@ usage-shape-mentions-builtin-restricted shape = case shape of
   UsageShape _ _ rows ->
     any (\pair -> case pair of (_, ftys) -> any type-mentions-builtin-restricted ftys) rows
 
+-- Soundly collect every `UCon` head that could make a nominal field
+-- restricted under `structural-type-mult-step` (`True` means unconditionally
+-- possibly-restricted: `b.Task`, `Owned`, unclocked `Later`, `qualified-closure`,
+-- `URigid`, higher-kinded `UBound`/`URigid` app, or a declared restricted head).
+#[diverges]
+field-restricted-deps: HashMap String UsageShape -> UType -> (Bool, list/List String) -> (Bool, list/List String)
+field-restricted-deps usage raw-ty acc = case acc of
+  (True, deps) -> (True, deps)
+  (False, deps) ->
+    let base = mult-base-type raw-ty
+    in case (clocked-later-parts base, thunk-parts base, later-parts base, borrow-type-parts base) of
+      (Some _, _, _, _) -> (False, deps)
+      (_, Some _, _, _) -> (False, deps)
+      (_, _, Some _, _) -> (True, deps)
+      (_, _, _, Some _) -> (False, deps)
+      (None, None, None, None) -> case base of
+        _ | qualified-closure base -> (True, deps)
+        UFun _ _ -> (False, deps)
+        UFunEff _ _ _ -> (False, deps)
+        UPi _ _ _ _ _ -> (False, deps)
+        UUsageArrow _ _ -> (False, deps)
+        UProofFun _ _ _ -> (False, deps)
+        UForall _ _ -> (False, deps)
+        UQual _ _ -> (False, deps)
+        URigid _ _ _ KType -> (True, deps)
+        UBound _ _ _ -> (False, deps)
+        UTuple fields -> field-restricted-deps usage fields acc
+        UArg first rest ->
+          field-restricted-deps usage rest (field-restricted-deps usage first acc)
+        UEnd -> (False, deps)
+        USigma _ _ dom body ->
+          field-restricted-deps usage body (field-restricted-deps usage dom acc)
+        _ -> case mult-type-spine base [] of
+          (UCon name _, args) ->
+            if name == "Owned" || name == "b.Task" then (True, deps)
+            else if name == "Managed" || name == "LocalManaged" || is-many-handle-head name then (False, deps)
+            else if array-type-name name || name == "FixedArray" then field-list-restricted-deps usage args acc
+            else case declared-nominal-mult usage name of
+              UsageMany -> field-list-restricted-deps usage args (False, name : deps)
+              _ -> (True, deps)
+          (UBound _ _ _, _) -> (True, deps)
+          (URigid _ _ _ _, _) -> (True, deps)
+          (_, args) -> field-list-restricted-deps usage args acc
+
+#[diverges]
+field-list-restricted-deps: HashMap String UsageShape -> list/List UType -> (Bool, list/List String) -> (Bool, list/List String)
+field-list-restricted-deps usage tys acc = case tys of
+  [] -> acc
+  t : rest -> case acc of
+    (True, _) -> acc
+    _ -> field-list-restricted-deps usage rest (field-restricted-deps usage t acc)
+
+data NominalDeps = {
+  nd-name: String,
+  nd-deps: list/List String,
+}
+
+collect-data-deps: HashMap String UsageShape -> list/List CoreData -> HashMap String () -> list/List NominalDeps -> (HashMap String (), list/List NominalDeps)
+collect-data-deps usage datas restricted remaining = case datas of
+  [] -> (restricted, remaining)
+  d : rest ->
+    let name = core-data-name d
+        init = (case declared-nominal-mult usage name of UsageMany -> False; _ -> True)
+        (hit, deps) =
+          if init then (True, [])
+          else foldl (\acc c -> field-list-restricted-deps usage (core-constructor-fields c) acc) (False, []) (core-data-constructors d)
+    in if hit then collect-data-deps usage rest (hash-map/insert name () restricted) remaining
+       else collect-data-deps usage rest restricted (NominalDeps name deps : remaining)
+
+collect-shape-deps: HashMap String UsageShape -> list/List UsageShape -> HashMap String () -> list/List NominalDeps -> (HashMap String (), list/List NominalDeps)
+collect-shape-deps usage shapes restricted remaining = case shapes of
+  [] -> (restricted, remaining)
+  shape : rest -> case shape of
+    UsageShape name _ rows ->
+      if string-starts-with "#mult:" name then collect-shape-deps usage rest restricted remaining
+      else
+        let init = (case declared-nominal-mult usage name of UsageMany -> False; _ -> True)
+            (hit, deps) =
+              if init then (True, [])
+              else foldl (\acc pair -> case pair of (_, ftys) -> field-list-restricted-deps usage ftys acc) (False, []) rows
+        in if hit then collect-shape-deps usage rest (hash-map/insert name () restricted) remaining
+           else collect-shape-deps usage rest restricted (NominalDeps name deps : remaining)
+
+deps-hit-restricted: HashMap String () -> list/List String -> Bool
+deps-hit-restricted restricted deps = any (\dep -> case hash-map/lookup dep restricted of Some _ -> True; None -> False) deps
+
+#[diverges]
+propagate-restricted-nominals: list/List NominalDeps -> HashMap String () -> HashMap String ()
+propagate-restricted-nominals items restricted =
+  let (next-r, next-rem, changed) =
+        foldl (\acc item -> case acc of
+          (r, rem, chg) ->
+            let nm = item.nd-name in
+            case hash-map/lookup nm r of
+              Some _ -> (r, rem, chg)
+              None ->
+                if deps-hit-restricted r item.nd-deps then (hash-map/insert nm () r, rem, True)
+                else (r, item : rem, chg)) (restricted, [], False) items
+  in if changed then propagate-restricted-nominals next-rem next-r else next-r
+
+insert-restricted-markers: list/List String -> HashMap String UsageShape -> HashMap String UsageShape
+insert-restricted-markers names indexed =
+  let sentinel = UsageShape "#r" [] [] in
+  foldl (\m nm -> hash-map/insert ("#r:" <> nm) sentinel m) (hash-map/insert "#r-cert" sentinel indexed) names
+
+usage-has-restrict-cert: HashMap String UsageShape -> Bool
+usage-has-restrict-cert usage = case hash-map/lookup "#r-cert" usage of
+  Some _ -> True
+  None -> False
+
+is-nominal-possibly-restricted: HashMap String UsageShape -> String -> Bool
+is-nominal-possibly-restricted usage name = case hash-map/lookup ("#r:" <> name) usage of
+  Some _ -> True
+  None -> False
+
 annotate-usage-restriction-certificate: list/List CoreData -> list/List UsageShape -> HashMap String UsageShape -> HashMap String UsageShape
 annotate-usage-restriction-certificate datas shapes indexed =
   if usage-has-declared-mults indexed
     || any core-data-mentions-builtin-restricted datas
     || any usage-shape-mentions-builtin-restricted shapes then
-    indexed
+    let (r0, rem0) = collect-data-deps indexed datas empty []
+        (r1, rem1) = collect-shape-deps indexed shapes r0 rem0
+        r-final = propagate-restricted-nominals rem1 r1
+    in insert-restricted-markers (map (\(nm, _) -> nm) (hash-map/to-list r-final)) indexed
   else
     hash-map/insert "#no-nominal-restrict" (UsageShape "#no-nominal-restrict" [] []) indexed
 
@@ -219,6 +361,7 @@ data Walk = {
   usage: HashMap String UsageShape,
   params: list/List (Nat, ArrowUsage),
   unknown: ArrowUsage,
+  certified: Bool,
 }
 
 -- `join-runtime-usage` is associative, commutative, and idempotent over
@@ -313,39 +456,57 @@ structural-type-mult-step walk visited fuel raw-ty =
             else if name == "b.Task" then (UsageOne, visited)
             else if array-type-name name || name == "FixedArray" then
               structural-list-mult-step walk visited fuel UsageMany args
+            else if walk.certified && bool/not (is-nominal-possibly-restricted usage name) then
+              case args of
+                [] -> (UsageMany, visited)
+                _ ->
+                  let (am, v1) = structural-list-mult-step walk visited fuel UsageMany args
+                  in case am of
+                    UsageMany -> (UsageMany, v1)
+                    _ -> structural-nominal-mult-step walk v1 fuel base name args
             else
-              let key = mult-visit-key base name args in
-              case hash-map/lookup key visited of
-                Some _ -> (UsageMany, visited)
-                None ->
-                  let v-here = hash-map/insert key () visited
-                      decl = declared-nominal-mult usage name
-                  in case decl of
-                    UsageOne -> (UsageOne, v-here)
-                    _ -> case hash-map/lookup name datas of
-                      Some d ->
-                        if length-nat args == length-nat (core-data-params d) then
-                          case core-data-constructors d of
-                            [] -> (case hash-map/lookup name usage of
-                              Some shape -> (case usage-fields-for shape args of
-                                Some fields -> structural-list-mult-step walk v-here (fuel - 1) decl fields
-                                None -> (decl, v-here))
-                              None -> (decl, v-here))
-                            ctors ->
-                              structural-ctors-mult-step walk v-here fuel (mult-actual-pairs (core-data-params d) args) decl ctors
-                        else (decl, v-here)
-                      None -> (case hash-map/lookup name usage of
-                        Some shape -> (case usage-fields-for shape args of
-                          Some fields -> structural-list-mult-step walk v-here (fuel - 1) decl fields
-                          None -> (decl, v-here))
-                        None -> (decl, v-here))
+              structural-nominal-mult-step walk visited fuel base name args
           (_, args) -> structural-list-mult-step walk visited fuel UsageMany args
+
+structural-shape-mult-step: Walk -> HashMap String () -> Nat -> String -> list/List UType -> ArrowUsage -> (ArrowUsage, HashMap String ())
+structural-shape-mult-step walk visited fuel name args decl =
+  if fuel == 0 then (walk.unknown, visited)
+  else case hash-map/lookup name (walk.usage) of
+    None -> (decl, visited)
+    Some shape -> case usage-fields-for shape args of
+      None -> (decl, visited)
+      Some fields -> structural-list-mult-step walk visited (fuel - 1) decl fields
+
+#[diverges]
+structural-nominal-mult-step: Walk -> HashMap String () -> Nat -> UType -> String -> list/List UType -> (ArrowUsage, HashMap String ())
+structural-nominal-mult-step walk visited fuel base name args =
+  if fuel == 0 then (walk.unknown, visited)
+  else
+    let datas = walk.datas
+        usage = walk.usage
+        key = mult-visit-key base name args
+    in case hash-map/lookup key visited of
+      Some _ -> (UsageMany, visited)
+      None ->
+        let v-here = hash-map/insert key () visited
+            decl = declared-nominal-mult usage name
+        in case decl of
+          UsageOne -> (UsageOne, v-here)
+          _ -> case hash-map/lookup name datas of
+            Some d ->
+              if length-nat args == length-nat (core-data-params d) then
+                case core-data-constructors d of
+                  [] -> structural-shape-mult-step walk v-here fuel name args decl
+                  ctors ->
+                    structural-ctors-mult-step walk v-here fuel (mult-actual-pairs (core-data-params d) args) decl ctors
+              else (decl, v-here)
+            None -> structural-shape-mult-step walk v-here fuel name args decl
 
 structural-type-mult: HashMap String CoreData -> HashMap String UsageShape -> list/List (Nat, ArrowUsage) -> Nat -> UType -> ArrowUsage
 structural-type-mult datas usage params fuel raw-ty =
   if (case params of [] -> usage-has-no-nominal-restrict usage; _ -> False) then syntactic-only-type-mult raw-ty
   else
-    let (m, _) = structural-type-mult-step (Walk datas usage params UsageOne) empty fuel raw-ty in m
+    let (m, _) = structural-type-mult-step (Walk datas usage params UsageOne (usage-has-restrict-cert usage)) empty fuel raw-ty in m
 
 structural-type-is-restricted: HashMap String CoreData -> HashMap String UsageShape -> list/List (Nat, ArrowUsage) -> UType -> Bool
 structural-type-is-restricted datas usage params ty =
@@ -364,12 +525,35 @@ structural-type-is-unique-resource datas usage ty =
     None -> case borrow-type-parts base of
       Some _ -> False
       None ->
-        let (m, _) = structural-type-mult-step (Walk datas usage [] UsageMany) empty 64 base
+        let (m, _) = structural-type-mult-step (Walk datas usage [] UsageMany (usage-has-restrict-cert usage)) empty 64 base
         in case m of UsageOne -> True; UsageAffine -> True; _ -> False
 
 is-uncounted-word-scalar: String -> Bool
 is-uncounted-word-scalar name =
-  elem name ["Bool", "Unit", "Char", "Symbol", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "F32", "F64", "RawPtr", "Ptr", "Borrowed", "MaybeNull", "Out"]
+  if string-starts-with "m." name then False
+  else case name of
+    "Bool" -> True
+    "Unit" -> True
+    "Char" -> True
+    "Symbol" -> True
+    "I8" -> True
+    "I16" -> True
+    "I32" -> True
+    "I64" -> True
+    "Isize" -> True
+    "U8" -> True
+    "U16" -> True
+    "U32" -> True
+    "U64" -> True
+    "Usize" -> True
+    "F32" -> True
+    "F64" -> True
+    "RawPtr" -> True
+    "Ptr" -> True
+    "Borrowed" -> True
+    "MaybeNull" -> True
+    "Out" -> True
+    _ -> False
 
 #[diverges]
 deep-unique-field-step: HashMap String CoreData -> HashMap String UsageShape -> HashMap String () -> Nat -> UType -> (Bool, HashMap String ())
