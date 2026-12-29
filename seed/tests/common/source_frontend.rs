@@ -399,6 +399,18 @@ pub fn expect_source_object_exit(source: &str, objects: &[&str], code: i32, diag
     source_project("Main.cinch", source, |dir, entry| {
         let program = dir.join("program");
         match external_frontend::configured()? {
+            // The staged frontend can compile imports as separate objects.
+            // Linking the entry IR alone would drop those dependencies.
+            Some(frontend) if objects.is_empty() => {
+                let mut request = external_frontend::Request::default();
+                request.discard_interfaces = true;
+                let status = external_frontend::drive_profile(
+                    &frontend, Mode::Build, dir, entry, Some(program.clone()), &request,
+                )?;
+                if status != 0 {
+                    return Err(format!("building fault fixture exited with {status}"));
+                }
+            }
             Some(frontend) => link_source_objects(&frontend, dir, entry, objects, &program)?,
             None => driver::build_source_objects(source, objects, &program).map_err(|error| error.to_string())?,
         }
