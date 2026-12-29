@@ -117,7 +117,96 @@ def check_countdown():
     print("Bare rule failed PreM as expected. Accumulating rule passed all 16 subsets for n=3")
 
 
+def worker_progress(graph, yields):
+    """Finite control after collapsing verified terminating segments.
+
+    A node has successors for an unset and a set cancellation flag for
+    one scope. Empty successors mean return. The flag is sticky. A poll
+    belongs to yields only if it gives the scheduler an opportunity.
+    """
+    def reachable(roots, cancelled):
+        seen, pending = set(), list(roots)
+        while pending:
+            node = pending.pop()
+            if node not in seen:
+                seen.add(node)
+                pending.extend(graph[node][cancelled])
+        return seen
+
+    def finite(nodes, cancelled):
+        # Least fixed point of "all successors finish". Edges leaving
+        # nodes reach a cut point when checking scheduler cooperation.
+        pending = set(nodes)
+        while pending:
+            done = {n for n in pending if pending.isdisjoint(graph[n][cancelled])}
+            if not done:
+                return False
+            pending -= done
+        return True
+
+    normal = reachable({0}, False)
+    # A request may arrive at any reachable instruction, including after
+    # a poll that read false. Check cleanup paths too.
+    stopping = reachable(normal, True)
+    stops = finite(stopping, True)
+    total = finite(normal, False) and stops
+    cooperative = finite(normal - yields, False) and finite(stopping - yields, True)
+    return total, cooperative, stops
+
+
+def check_workers():
+    # The graph for a hidden callback loop must include the callback.
+    # A poll before the call alone cannot justify cancellation.
+    loop = ((0,), (0,))
+    poll = ((0,), ())
+    tests = {
+        "finite": ([((), ())], set(), (True, True, True)),
+        "busy loop": ([loop], set(), (False, False, False)),
+        "ignored poll": ([loop], {0}, (False, True, False)),
+        "observed poll": ([poll], {0}, (False, True, True)),
+        "poll of unrelated scope": ([((0,), (0,))], {0}, (False, True, False)),
+        "bypass": ([((0, 1), (0, 1)), poll], {1}, (False, False, False)),
+        "callback spins": ([((1,), ()), ((1,), (1,))], {0}, (False, False, False)),
+        "cleanup spins": ([((0,), (1,)), ((1,), (1,))], {0}, (False, False, False)),
+        "mutual recursion": ([((1,), (1,)), poll], {1}, (False, True, True)),
+    }
+    for name, (graph, yields, expected) in tests.items():
+        assert worker_progress(graph, yields) == expected, name
+    print(f"Checked return, scheduler cooperation and cancellation for {len(tests)} workers")
+
+
+def check_worker_traces():
+    """Compare with explicit paths through the task and cancellation flag."""
+    subsets = [tuple(i for i in range(2) if mask & (1 << i)) for mask in range(4)]
+    count = 0
+    for a, b, c, d, yields in product(subsets, repeat=5):
+        graph = [(a, b), (c, d)]
+        cycles = []
+
+        def visit(path, state):
+            if state in path:
+                cycles.append(path[path.index(state):])
+                return
+            node, cancelled = state
+            prefix = path + [state]
+            if not cancelled:
+                visit(prefix, (node, True))
+            for successor in graph[node][cancelled]:
+                visit(prefix, (successor, cancelled))
+
+        visit([], (0, False))
+        # The flag is sticky, so it has the same value throughout a cycle.
+        expected = (not cycles,
+                    all(any(n in yields for n, _ in cycle) for cycle in cycles),
+                    not any(cycle[0][1] for cycle in cycles))
+        assert worker_progress(graph, set(yields)) == expected, (graph, yields)
+        count += 1
+    print(f"Worker analysis matched explicit traces on {count} two-node graphs")
+
+
 if __name__ == "__main__":
     check_refinements()
     check_ci()
     check_countdown()
+    check_workers()
+    check_worker_traces()

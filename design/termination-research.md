@@ -169,7 +169,7 @@ The [native rung](../compiler/programs/Run.SizeChange.cinch) runs the actual
 closure with 511 inputs plus one new composition, 512 unique inputs plus
 a duplicate, a 513th graph produced by composition and a cyclic failure.
 
-### Further proof obligations
+### Proof obligations at 99045c896
 
 | Case | Necessary evidence | Mutation the proof must refuse |
 |---|---|---|
@@ -185,9 +185,9 @@ unconditional weak comparison on a returned field alone cannot express
 them. The multiset comparison and the spine measure must remain separate
 unless there is a proof that every edge respects their common order.
 
-### Audit checkpoints
+### Audit at 99045c896
 
-Across the changed tree there are 18 fewer standalone top-level
+At that checkpoint there were 18 fewer standalone top-level
 `#[diverges]` lines relative to c39c7b751. The count in compiler/cinch
 falls from 2,071 to 2,057 and in packages/stdlib from 1,614 to 1,610.
 This measures annotations removed, including refactors for the previous
@@ -207,9 +207,9 @@ The self-hosted compiler uses resolved local identities. Rebinding the
 name to `Some i` must break the proof. Neither compiler may use this
 bound on a failed lookup or on another array.
 
-The unmodified `span` and `group-by` bodies now check together. Repeating
-the original extracted-body experiment still rejects the two transpose
-variants, `sort-by`, `sconcat` and `unfold`. The first four are proof gaps.
+The unmodified `span` and `group-by` bodies now check together. At this checkpoint
+the original extracted-body experiment still rejected the two transpose
+variants, `sort-by`, `sconcat` and `unfold`. The first four were proof gaps.
 An unrestricted `unfold` callback can always return the same seed.
 
 ### Ordered matches and higher-order calls
@@ -230,7 +230,7 @@ accumulator can be the entire original tree. The three additional
 pair a left-fold traversal with recursion on the accumulator and a
 guarded zero arm that admits a loop.
 
-### Reproduction notes
+### Reproduction notes for 99045c896
 
 Run the layout check and `python3 tooling/termination_model.py`, followed
 by `tooling/module-build.sh --fixpoint` with the lane's builder and base,
@@ -262,3 +262,362 @@ the subnormal boundary program and the implication lattice program
 produced identical IR. The broader dependent-literal program still
 failed to prove `NotNaN infinity64` on both compilers in the direct
 emission probe.
+
+## Acceptance checks after 99045c896
+
+These were the six unresolved items at the previous checkpoint. The
+following sections record the actual proofs and negative controls.
+
+- [x] `sort-by` with a checked splitter and midpoint wrapper
+- [x] `sconcat` with a spine bound independent of element size
+- [x] `transpose` with a success-dependent nested result projection
+- [x] `transpose-rows` with a nonempty-input precondition
+- [x] `collect-refs` with a checked child traversal
+- [x] `settle` with a finite growth proof and no truncated summaries
+
+### Checking list contracts against their definitions
+
+The [list metric pass](../compiler/cinch/infer/termination/list-metrics.cinch)
+tries one parameter and one rank for a complete self cycle. It runs only
+when the structural and arithmetic checks have failed. Every use of the
+recursive binding must supply the entire argument list. Calls buried in
+arguments still need their own proof. An opaque use of the recursive
+binding fails the trial.
+
+The two natural-valued measures are spine length and, for lists of lists,
+the sum of one plus the length of each row. This is the use of measures
+in [Refinement Types for Haskell](https://goto.ucsd.edu/~rjhala/papers/refinement_types_for_haskell.pdf).
+The abstract values are a finite set of comparisons against suffixes
+named by the matches in this body. A pattern records a lower bound on
+the input length and the identity of the corresponding row or tail.
+Bindings can carry a comparison through a tuple or a successful option
+projection. The pass reads existing eliminations. No caller needs to
+destructure an extra pair to obtain a proof.
+
+For a recursive helper, check the weak bound on all inputs by induction
+on returning evaluations. A recursive result on a particular suffix
+gets that suffix's bound. Check strictness again under the actual minimum
+length established by the caller, still using only the weak recursive
+hypothesis. This proves pairwise compression on lists of at least two
+elements even if the combining operation builds a much larger element.
+A zero or one element call cannot borrow that precondition. Strict
+descent is all the caller needs. The stronger exact ceiling formula is
+unnecessary for this proof.
+
+For row reconstruction, the output head must come from row i and the
+output tail must be bounded by the input suffix beginning at i+1.
+Taking the tail of row i gives strictness. Consuming the same row twice
+fails the suffix condition. For an optional pair, prove the property
+only for the second field on success. A recursive success on the
+remaining rows supplies the same conditional hypothesis. A failure
+supplies no usable result. This treats the cases for a rectangular
+matrix and a ragged list of lists separately.
+
+For the split, the invariant states that the two lengths are min(n,L)
+and L minus min(n,L). Zero count returns an empty prefix and the input.
+An empty input yields two empty lists. For positive count and nonempty
+input, the induction hypothesis applies at (n-1,L-1). Prepending one
+cell to the prefix and returning the second field unchanged establishes
+the equations. A wrapper using floor(L/2) for the *same* list gives
+two strict bounds when L is at least two. The proof checks resolved
+operations, binder identities and each return of the splitter. Neither
+a familiar helper name nor an unverified external summary suffices.
+
+### Structural traversal and finite growth
+
+An audit of `term-children` found a problem with the first proposed
+proof. For references it can manufacture index terms from implicit
+arguments. Claiming that every output is a proper subterm would give
+the imported helper an unjustified contract. The explicit syntax fold
+in [core/syntax](../compiler/cinch/core/syntax.cinch) keeps recursive
+binding spines as real children and visits them in the required order.
+The collector needs no implicit terms. The checker verifies the local
+child enumerator on every return and instantiates its element relation
+at the popped node. Append must preserve the identical pending tail.
+Callers import the checked fold, avoiding a new interface trust rule.
+
+In [stratification](../compiler/cinch/rel/stratify.cinch), let A be the
+number of active summaries and N the total number of IR nodes in the
+discovered bodies. Only read nodes introduce an origin. Substitution
+selects a capture or actual that already has an origin. The four
+directions give at most 4AN possible facts across the whole system.
+Neither paths nor source locations participate in equality. A batch
+has unique keys and reads one snapshot. It wakes another batch only
+after inserting a previously absent fact. Thus at most 4AN transitions
+can lead to another nonempty batch. Check stability even at zero
+remaining transitions. A violation produces `E-REL-CONVERGENCE` and
+the engine refuses to solve from partial dependencies. This is a
+derived bound for this finite computation. It introduces a counter in
+the compiler and no evidence in a user's compiled program.
+
+### Verification of the six obligations
+
+Each of the five library definitions now checks with its original
+body. The check used verbatim definitions with their helpers for
+`sort-by`, `sconcat` and `transpose`, and the entire `data/matrix`
+module. Restoring each marker caused `E-REDUNDANT-DIVERGES`, including
+on the additional `column-widths` definition. The isolated `data/list`
+module could not resolve the prelude's `Add Int` against the pinned
+interface by itself. The extracted definitions use the ordinary
+prelude. The unrestricted `unfold` control still failed termination
+checking.
+
+The two compiler definitions are checked in the self-hosted build.
+The native [fold test](../compiler/programs/Run.ExplicitFold.cinch)
+visited the erased argument, refinement witness and recursive group
+members in the expected order. The [dependency test](../compiler/programs/Run.HelperClosure.cinch)
+checked a cyclic helper with no reads, a cycle with negation and repeated
+reads of the same key. Both polarities reached the root exactly once.
+A separate mutation removed the unchanged-set return from `transfer`
+in a temporary copy of `cinch/rel/stratify`. Requeueing the empty
+self-cycle returned the expected `E-REL-CONVERGENCE` diagnostic.
+The native [size-change tests](../compiler/programs/Run.SizeChange.cinch)
+also returned zero.
+
+The three `aggregate_` tests exercise five accepted cases and fourteen
+refusals. They include mutations to the midpoint, split fields, minimum
+length, a nested call on the original input, an unchanged or duplicated
+row, a parent reinserted into its own child list and the wrong pending
+tail. The Rust seed passed all three tests. The library definitions have
+no added arguments, proof data or new matches.
+
+Relative to 99045c896 this removes seven top-level markers. Relative
+to c39c7b751 the compiler goes from 2,071 to 2,055 and the library from
+1,614 to 1,605. These counts include the refactored traversals.
+The checks are deliberately limited to the supported local definitions,
+operators and projections. Arbitrary relational postconditions, imported
+helper summaries and arbitrary higher-order wrappers remain separate work.
+
+### Reproducing the final checks
+
+Use a 64 MiB process stack on Linux. For the bootstrap, first build an
+intermediate compiler with the checked child-list rule before switching
+the reference traversal to the new fold. Commit 29d258162 isolates
+the prerequisite for rebuilding from the previous checkpoint. This allows the previous
+compiler to verify the fold. Pass that intermediate executable to
+`tooling/bootstrap.sh --seed-stage3 <path> -j 3 check`. Stage 2 and
+Stage 3 matched byte for byte. The smoke tests, interface check and the
+probe that changes compiler behavior by changing its source passed.
+Stage 3 checked 462 modules and reused 475 objects. It used 887.9 CPU
+seconds and peaked at 2.39 GiB. Both exceeded the stored baselines of
+412.4 CPU seconds and 1.08 GiB. This run overlapped the Rust tests.
+These are whole-build observations. The baseline was left unchanged.
+
+The independent `tooling/module-build.sh --fixpoint --no-shared-cache`
+run used Stage 3 as the builder, its base interfaces and the matching
+library object and runtime archive. Pass 2 compiled all 462 modules.
+Every module matched byte for byte, and all three smoke tests passed.
+The discovered roots matched those of the previous build.
+
+Run `tooling/check-compiler-layout.sh`, `python3 tooling/termination_model.py`
+and `tooling/run-stage-targets.sh --stage 3`. All 13 tests in
+`sct_termination` passed. For `termination_regressions` the Stage 3
+filters were `aggregate_`, `structural_`, `redundant_diverges` and
+`a_case_fallthrough`. These passed 3, 7, 1 and 1 tests respectively.
+Another 34 source tests passed using the same Stage 3 frontend wrapper.
+The seed regression binary passed 105 fixture tests and eight additional
+tests covering tasks, IR emission, local recursion and dispatch. The
+three aggregate tests passed independently on the seed too. The union
+is 159 distinct passing regression tests out of 172. This run omitted
+the thirteen groups named `round6_` through `round18_`.
+
+## Should divergence be an effect?
+
+**Design proposal, pending implementation.** Give function types an
+inferred termination effect that has no handler. Keep it independent of the
+choice to suspend a computation. Preserve the existing source signatures
+and the explicit opt-out for a recursive definition whose own progress
+cannot be established.
+
+Cinch previously retired the visible `Diverge` label. The reasons in
+[the surface design, §7.7](surface-syntax-v2-proposal.md#77-totality-diverges-cancellation-guarded-concurrency-and-blocking-ffi)
+still matter. Requiring every caller to write the label imposes a
+migration cost. Also, `[e] T` can denote a deferred computation, with
+rules for implicit forcing. Inferred divergence must never introduce a
+thunk, change the calling convention, require a handler or alter when a
+function runs. It should be visible in inspection tools and diagnostics.
+
+The precedent for higher-order inference is Leijen's
+[Koka, §§2.3 and 2.7](https://arxiv.org/pdf/1406.2061#page=4).
+A function such as map can share an effect variable with its callback.
+F*'s [Tot and Dv](https://fstar-lang.org/tutorial/book/part4/part4_div.html)
+give the relevant distinction for proofs. A partial computation can
+satisfy a postcondition whenever it returns. Such a postcondition gives
+no license to normalize the computation in the kernel.
+
+### The experiment
+
+With a looping binary function `spin` marked `#[diverges]`, a total
+binary function `plus` and `ignore f x = x`, put
+`#[deny(undeclared-diverges)]` on each test caller. Use the same
+resolved `data/list.foldl` in all the list cases.
+
+| Expression | Current self-hosted checker | Required under the proposal |
+|---|---|---|
+| `foldl plus 0 xs` | Accepts | Accept |
+| `foldl spin 0 xs` | Rejects | Reject unless the list is proved empty |
+| `foldl spin 0 Nil` | Rejects | Accept |
+| `ignore spin 0` | Rejects | Accept |
+| `ignore spin (spin 1 1)` | Rejects | Reject because evaluating the second argument loops |
+| `forward spin xs` where `forward f xs = foldl f 0 xs` | Rejects | Preserve the condition through the wrapper |
+| `foldl (\a x -> spin a x) 0 xs` | Rejects | Reject when a callback invocation is possible |
+
+The ordinary runtime caller without the lint passes today. The current
+[call graph](../compiler/cinch/infer/termination.cinch) follows a reference
+to `spin` in all these positions. Its exported flag
+`diverges=uncancellable` cannot describe a condition on an argument.
+Keep conservative reference collection for checking recursive cycles.
+Changing that graph to omit function values would miss higher-order
+recursion.
+
+### A propagation rule
+
+For a saturated fold over an already evaluated finite list, the intrinsic
+loop decreases the length. The remaining obligation is that each
+reachable invocation of the callback returns. In the simplest conservative
+abstraction the result may diverge when the list may be nonempty and the
+callback may diverge. Union this with the effects of evaluating the callee
+and all strict arguments. Plain effect polymorphism handles an unknown
+list. Accepting the known empty case additionally needs a guard from the
+constructor analysis. A returned closure carries its own condition until
+application. In a curried function each application can itself do work.
+
+1. Infer invocation conditions per value parameter from the checked body.
+   Track direct application, forwarding, partial application, returns and
+   discarded results. Propagate these conditions to a fixed point across
+   a recursive component. An unresolved escape requires conservative
+   treatment. Absence of a summary cannot establish totality.
+2. Instantiate at calls using resolved arguments. A recursive callback
+   that visits a child still needs the element provenance proof in the
+   size-change pass. Recursing on the accumulator can revisit the entire
+   input. Unconditional self-recursion can never discharge itself by
+   solving the circular equation `d = d` with `d` set to false.
+3. Export the checked conditions, version their representation and include
+   them in interface invalidation. Retain the conservative flag for old
+   consumers. Test import, re-export, aliases, genuinely unknown function
+   values and wrappers. The same test must pass through both compilers.
+4. Require the instantiated effect to be empty where termination is
+   mandatory. Ordinary callers can inherit the inferred effect silently.
+   A timeout may let a caller return a timeout result under a separately
+   checked cancellation contract. It cannot certify termination of the
+   interrupted computation.
+
+A useful control is `unfold`. A total callback can return
+`Some (x, seed)` forever. Proving the callback total leaves an independent
+obligation to show that the producer eventually stops.
+
+### How the conditions compose
+
+A useful second lesson from F* is to give sequencing a proof rule.
+In the [F* account of effect refinements](https://fstar-lang.org/tutorial/book/part4/part4_pure.html),
+a weakest precondition maps a desired result predicate to what must
+hold on entry. Start with two judgments for a computation `c` and
+result predicate `Q`.
+
+* `returns(c, Q)` requires every returned value to satisfy `Q`.
+* `finishes(c, Q)` additionally requires evaluation to finish.
+
+For strict sequencing `let x = c in k x`, use
+`finishes(c, λx. finishes(k x, Q))` for the total judgment. The
+corresponding partial rule uses `returns` in both places. The result
+qualifiers in the list checker are instances of the partial judgment.
+A call can reuse them after matching its result. A logical definition
+still needs the total judgment. This lets a merge sort prove progress
+of both recursive calls independently of whether a comparator returns.
+
+Use Koka's shared variable for a callback's latent effect. For a finite
+list of evaluated values the fold contributes the guarded condition
+`nonempty(xs) ∧ mayDiverge(step)` once its own descent is proved.
+For an unknown list this simplifies conservatively to the callback
+effect. For `Nil` it vanishes. The strict sequence that evaluates
+`step`, the initial accumulator and the list is checked separately.
+A wrapper exports the condition on its own formals. A returned closure
+retains the condition on the application that invokes it.
+
+For a poll in scope r, a shutdown proof substitutes true in the
+continuation when cancellation in r is already pending. With an ignored
+Boolean that continuation is identical on both outcomes. If it invokes
+the worker again on unchanged state the total judgment fails.
+A general effect row describes possible operations. It cannot by itself
+prove how their return values control the next recursive call.
+
+### What the green-thread scheduler needs
+
+A major reason for retiring the old label was structured cancellation.
+A single bit could make the entire foreground computation look divergent
+when its background task was designed to run until cancelled. An
+imprecise termination checker magnified that problem. We should exploit
+the stronger proofs before deciding how much information to expose in
+signatures.
+
+The runtime implementation of
+[`cinch_task_poll_cancel`](../seed/runtime/src/abi.rs) calls
+[`yield_now`](../seed/runtime/src/sched/fiber.rs) and returns the
+current task's cancellation flag. No exit is forced. Consider these
+workers in `with-background`, with the recursive definitions marked
+`#[diverges]`. The table assumes terminating work between polls.
+
+| Worker body | Always returns | Offers the scheduler control on every infinite run | Stops after a request |
+|---|---|---|---|
+| A finite fold with a total callback | Yes | Vacuously | Eventually |
+| `worker n` | No | No | No |
+| `do { _ <- pollCancel () ; worker n }` | No | Yes | No |
+| `if pollCancel () then 0 else worker n` | No | Yes | Yes |
+| `if pollCancel () then worker n else worker n` | No | Yes | No |
+
+The direct self-hosted type check accepted all four recursive variants.
+Use `worker: Runtime r => Nat -> [Cancel r] Int` and
+`main: [Async r, Cancel r, IO r] Int`, with
+`main = with-background (do { _ <- worker 0 ; () }) 0`.
+The seed's regression syntax uses `poll-cancel` and `main: [IO r] Int`.
+The seed refused the worker with no poll and accepted the discarded
+poll and the worker that exits on cancellation. These are check-only
+experiments. No infinite worker was run.
+The two frontends also differ on the retired label. The seed rejected
+`step: Nat -> [Diverge] Nat` with `step x = x`. The self-hosted
+frontend accepted the signature, charged the row to a caller and still
+rejected `step x = step x` without `#[diverges]`. Reusing the spelling
+alone would leave the two policies inconsistent.
+
+The [executable model](../tooling/termination_model.py) tests three
+properties on nine workers. An independent path enumeration agrees on
+all 1,024 two-node graph and yield-set combinations. Each node describes possible next
+steps both before and after a sticky cancellation request. Mark a yield
+only when the scheduler really gets control. Collapse a segment of work
+only after proving its termination and accounting for its exits. Keep
+unknown callbacks and blocking waits explicit. The distinction between
+termination of a segment and the resource bound for that segment also
+appears in [Resource Control for Synchronous Cooperative Threads](https://arxiv.org/abs/cs/0512057).
+Cinch does not have the synchronous round semantics of that paper.
+
+* **Return.** Every execution finishes. To reason about callbacks use
+  the conditional effect at each application. A well-founded recursion
+  proof discharges a cycle, leaving the obligations of its callees.
+* **Cooperation.** Cut the graph at scheduler opportunities and prove
+  termination between them, including the portion reached after a cut.
+  This permits an infinite sequence of finite steps. Even a total fold
+  over an arbitrarily large input can occupy one worker for an arbitrarily
+  long time. A latency guarantee needs a work bound or additional yields.
+* **Shutdown in scope r.** Start from every reachable state, including
+  the instruction after a poll returned false. Assume future polls of
+  this scope return true. Prove that all paths finish under that
+  assumption, including cleanup and child joins. A poll of another
+  scope supplies no such fact. A blocking call also needs a guarantee
+  of returning or waking on cancellation. The argument assumes fair
+  scheduling of runnable fibers and delivery of the request.
+
+For `with-background child foreground`, preserve the foreground's
+termination condition. Discharge the child's possible infinite lifetime
+only if it cooperates, receives the matching request when the foreground
+exits and finishes shutdown. The same proof must cover join and cleanup.
+A race still needs a reason for at least one branch to finish. A timeout
+needs a running timer and a way to regain control. None of these facts
+permits unfolding the child as a total function in a proof.
+
+The next compiler experiment should infer this information alongside
+the existing interface flag and compare diagnostics in both frontends.
+Start with strict calls and the two branches of a resolved poll. Exercise
+an ignored result, nested callbacks, masked cancellation, distinct scope
+identities, mutual recursion and cross-module calls before changing
+admission of structured tasks. Preserve the existing linear cleanup
+checks at each real cancellation point.
