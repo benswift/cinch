@@ -385,6 +385,14 @@ replacement: Slots -> Nat -> Nat -> CoreTerm -> Bool
 replacement slots popped tail term = case term of
   CLocal _ _ id _ _ -> id == tail
   CApply _ _ partial rest -> case spec-unwind-apply partial [] of
+    (CUse _ _ (GlobalSymbol symbol) _ _, [items]) | defining-name symbol == "data/list.append" ->
+      -- Instantiate against the popped binder alone. A proof about
+      -- a sibling from another worklist cannot satisfy this obligation.
+      (case spec-unwind-apply items [] of
+        (callee, args) -> case helper-result (slots.helpers) [(popped, [(popped, False)])] callee args of
+          Some (SpecElements origins) -> elem (popped, True) origins
+          _ -> False)
+      && replacement slots popped tail rest
     (head, [CLocal _ _ child _ _]) ->
       (case spec-ctor-head-symbol head of Some name -> name == global-data-core-cons; None -> False)
       && (case spec-lookup-origin child (slots.children) of [(id, True)] -> id == popped; other -> False)
