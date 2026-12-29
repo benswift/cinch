@@ -135,7 +135,7 @@ fn stage3_ir_eliminates_last_use_let_and_ctor_dups() {
     );
 
     // Multi-increment batching (`CoalesceRC`): `Triple t t t` batches 2 retains into 1 `dup.obj.n(..., i64 2)`.
-    let share_three = fn_block(&ir, "Main.share$2dthree$2dways\"");
+    let share_three = fn_block(&ir, "Main.share$2dthree$2dways");
     assert!(
         share_three.contains("@cinch.typed.rc.dup.obj.n(i64 %arg0, i64 2)"),
         "share-three-ways should batch two retains into one dup.obj.n(..., 2):\n{share_three}"

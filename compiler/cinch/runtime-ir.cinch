@@ -13,7 +13,7 @@ import cinch/elaboration (elaboration-core, elaboration-data, elaboration-effect
 import cinch/object (LssTarget, LssUnitSummary, ResultCprContract, ResultCsrContract, RuntimeObject, llvm-object-symbol)
 import cinch/ad (lower-ad-program, lower-ad-program-with-source)
 import cinch/partial-eval/worker-check (WorkerReplay)
-import cinch/partial-eval (worker-journal, LssStats, lss-compute-export-summaries, lss-stats-summary, partial-eval-program-with-scope-object-inline-hints-stats-and-source)
+import cinch/partial-eval (worker-journal, LssStats, lss-compute-export-summaries, lss-stats-summary, partial-eval-module, partial-eval-program-with-scope-object-inline-hints-stats-and-source)
 import cinch/lowering-scope (lowering-scope-allows-cross-def)
 import cinch/core/syntax (CApply, CLocal, CPVar, CUse, CoreConstructor, CoreData, CoreGiven, CorePattern, CoreTerm, UnpackedRecord, core-constructor-fields, core-data-constructors, core-data-layout, core-data-name, core-data-params, core-type)
 import cinch/core/ops (CoreClause, CoreDefinition, index-core-defs, opening-value-types)
@@ -670,19 +670,35 @@ library-partial-facts tuning profile inlining checked provider roots =
     (Writer next globals code errors layouts context blk ptrs ibounds, units, info, definitions) ->
       (units, library-object-facts (Writer next globals (sb-new ()) [] layouts context blk ptrs ibounds))
 
+sync-instance-definitions: list/List CoreDefinition -> list/List CoreInstance -> list/List CoreInstance
+sync-instance-definitions definitions instances =
+  let def-map = index-core-defs definitions hash-map/empty
+      sync-field = (\f -> case hash-map/lookup ((f: CoreDictionaryField).field-definition.name) def-map of
+        Some updated -> CoreDictionaryField { ..f, field-definition = updated }
+        None -> f)
+  in list/map (\inst -> CoreInstance { ..inst, fields = list/map sync-field ((inst: CoreInstance).fields) }) instances
+
 library-emission: Option SourceEmissionRequest -> CompileTuning -> TargetCaps -> Bool -> CheckedProgram -> Option RuntimeObject -> list/List (String, list/List Nat, String) -> (Writer, Json, ProgramInfo, list/List CoreDefinition)
 library-emission source-request tuning caps inlining checked provider roots =
   let typed = checked.elaboration
-      definitions = elaboration-core typed <> library-intrinsic-definitions (elaboration-bindings typed) <> instance-definitions (elaboration-instances typed)
+      scope = tuning-lowering-scope tuning
+      inline-hints = collect-inline-hints (checked.surface.modules) hash-map/empty
+      raw-definitions = elaboration-core typed <> library-intrinsic-definitions (elaboration-bindings typed) <> instance-definitions (elaboration-instances typed)
+      definitions = case source-request of
+        Some _ -> raw-definitions
+        None -> partial-eval-module scope inline-hints (elaboration-data typed) (elaboration-instances typed) raw-definitions
+      synced-instances = case source-request of
+        Some _ -> elaboration-instances typed
+        None -> sync-instance-definitions definitions (elaboration-instances typed)
       selected = library-selected-roots roots
       (bindings, anf-bundle) = index-bindings-and-anf checked definitions
-      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
-      plan = inline-plan inlining definitions info
+      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) synced-instances bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
+      plan = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info
       exports = checked-c-exports (elaboration-bindings typed)
       export-filter = contexts-export-filter (typed.contexts) hash-map/empty hash-map/empty
       lss-map = lss-compute-export-summaries (elaboration-data typed) roots provider definitions
   in case library-bridges export-filter lss-map definitions roots [] (foreign-export-bridges exports (settled-workers-with-plan-tuned-anf (Some anf-bundle) tuning plan definitions (selected <> foreign-export-roots exports) info)) of
-    (bridged, base-units) -> case library-dictionary-bridges (elaboration-instances typed) bridged base-units of
+    (bridged, base-units) -> case library-dictionary-bridges synced-instances bridged base-units of
       (dict-bridged, units) -> (workers definitions dict-bridged, units, info, definitions)
 emit-runtime-program: CheckedProgram -> Result (list/List Diagnostic) String
 emit-runtime-program checked = emit-runtime-program-with-object checked None

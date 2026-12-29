@@ -34,7 +34,7 @@ import algebra/semigroup
 
 export worker-journal, LssStats, lss-compute-export-summaries, lss-empty-stats, lss-stats-add, lss-stats-summary, partial-eval-program, partial-eval-program-with-instances, partial-eval-program-with-instances-and-datas
 export partial-eval-program-with-instances-and-source, partial-eval-program-with-instances-datas-and-source, partial-eval-program-with-instances-datas-stats-and-source, partial-eval-program-with-object-hints-stats-and-source, partial-eval-program-with-object-stats-and-source, partial-eval-program-with-roots, partial-eval-program-with-roots-and-source, partial-eval-program-with-scope
-export partial-eval-program-with-scope-object-hints-stats-and-source, partial-eval-program-with-scope-object-inline-hints-stats-and-source, partial-eval-program-with-source
+export partial-eval-module, partial-eval-program-with-scope-object-hints-stats-and-source, partial-eval-program-with-scope-object-inline-hints-stats-and-source, partial-eval-program-with-source
 
 pe-devirt-closures: list/List CoreData -> HashMap String Bool -> list/List CoreDefinition -> (list/List CoreDefinition, Bool)
 pe-devirt-closures datas opaque-set defs =
@@ -411,3 +411,19 @@ partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inlin
   if not (lowering-scope-allows-cross-def scope) then ([], definitions, lss-empty-stats, source)
   else partial-eval-program-with-object-inline-hints-stats-and-source inline-hints spec-depths provider source datas instances opaque-roots definitions
 
+-- Lightweight intra-module partial evaluation for modular compilation
+-- (`library-emission`): runs online reduction first so trivial wrappers,
+-- simple dicts, and machine ops collapse without consuming `$dictN` slots,
+-- then specializes any remaining static-dict calls and re-reduces only if
+-- new clones were emitted.
+partial-eval-module: LoweringScope -> HashMap String String -> list/List CoreData -> list/List CoreInstance -> list/List CoreDefinition -> list/List CoreDefinition
+partial-eval-module scope inline-hints datas instances definitions =
+  if not (lowering-scope-allows-cross-def scope) then definitions
+  else
+    let tables0 = pe-build-tables-with-hints inline-hints instances datas definitions
+        online1 = pe-online-defs tables0 definitions
+        dict1 = pe-specialize-dicts 0 online1
+    in if length-nat dict1 == length-nat online1 then dict1
+       else
+         let tables1 = pe-build-tables-with-hints inline-hints instances datas dict1
+         in pe-online-defs tables1 dict1
