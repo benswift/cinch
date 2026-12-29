@@ -206,8 +206,17 @@ def tag_map_sites(objects, directory, *, parallel=False):
     (directory / "map-sites.h").write_text("".join(sites))
 
 
+def _is_bitcode(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"BC\xc0\xde"
+    except OSError:
+        return False
+
+
 def build_map_probe(compiler, directory, *, timeline=False, parallel=False):
     """Relink a modular bootstrap stage temporarily, keeping the stage untouched."""
+    import shutil
     stage = compiler.parent
     if compiler.name != "cinch" or not (stage / "link-objects.json").is_file():
         raise ValueError(f"--map-times requires a modular bootstrap stage: {compiler}")
@@ -215,14 +224,23 @@ def build_map_probe(compiler, directory, *, timeline=False, parallel=False):
     base = json.loads((stage / "base-objects.json").read_text())
     directory.mkdir()
     objects = [stage / obj for obj in link["objects"]]
+    uses_lto = any(_is_bitcode(o) for o in objects[:16])
     flags = []
     if timeline or parallel:
-        tag_map_sites(objects, directory, parallel=parallel)
+        if uses_lto:
+            (directory / "map-sites.h").write_text("")
+        else:
+            tag_map_sites(objects, directory, parallel=parallel)
         flags = ["-DCINCH_MAP_TIMELINE", "-I", directory]
+    lto_flags = []
+    if uses_lto:
+        lto_flags.append("-flto=thin")
+        if shutil.which("ld.lld"):
+            lto_flags.append("-fuse-ld=lld")
     probe = directory / "cinch"
     (directory / "base.cpk").symlink_to(stage / "base.cpk")
     subprocess.run([
-        os.environ.get("CINCH_CLANG", "clang"), "-O2", "-no-pie", "-Wl,--gc-sections",
+        os.environ.get("CINCH_CLANG", "clang"), "-O2", *lto_flags, "-no-pie", "-Wl,--gc-sections",
         *flags, *objects,
         Path(__file__).with_name("data") / "compiler-map-times.c",
         "-Wl,--wrap=cinch_par_map_array", "-Wl,--wrap=cinch_slots_ensure_unique",

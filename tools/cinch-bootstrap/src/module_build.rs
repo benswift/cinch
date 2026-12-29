@@ -2871,6 +2871,23 @@ impl Builder {
                         "-Wno-override-module".into(),
                     ];
                     let tgt = c.target_triple.as_deref().unwrap_or(&c.base.target);
+                    let lto_cache = c
+                        .shared_module_cache
+                        .as_ref()
+                        .and_then(|p| p.parent().map(|r| r.join("thinlto-cache")))
+                        .unwrap_or_else(|| c.out.join("thinlto-cache"));
+                    let lto_jobs = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1);
+                    let base_is_archive =
+                        c.base.object.extension().and_then(|e| e.to_str()) == Some("a");
+                    argv.extend(shard_ir::thinlto_link_flags_for(
+                        tgt,
+                        c.opt as i32,
+                        base_is_archive,
+                        Some(&lto_cache),
+                        lto_jobs,
+                    ));
                     if tgt.contains("-apple-") || tgt.contains("-darwin") {
                         argv.push("-Wl,-dead_strip".into());
                     } else if tgt.contains("-linux-") {
@@ -2967,7 +2984,12 @@ pub fn run_pass(
     sweep_orphaned_module_dirs(pass_out, graph);
 
     let compiler_id = io(sha256::file_hash(compiler))?;
-    let (driver, extra) = shard_ir::ir_driver(&opts.clang, None, &opts.clang_flags);
+    let (driver, mut extra) = shard_ir::ir_driver(&opts.clang, None, &opts.clang_flags);
+    for flag in shard_ir::thinlto_compile_flags(opts.opt as i32) {
+        if !extra.iter().any(|f| f == &flag || f.starts_with("-flto")) {
+            extra.push(flag);
+        }
+    }
     let mut object_command = vec![driver];
     object_command.extend(object_flags(opts.opt, &extra));
     let mut normalized = normalized_flags(&extra)?;

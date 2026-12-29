@@ -899,6 +899,10 @@ pub fn stable_assignment(module: &Module, count: usize) -> Result<Vec<usize>, St
     Ok(shards)
 }
 
+fn should_copy_into_shard(linkage: &str) -> bool {
+    matches!(linkage, "internal" | "private" | "linkonce_odr" | "linkonce")
+}
+
 pub fn promote_locals(module: &mut Module, tag: &str) -> usize {
     let mut renamed: HashMap<String, String> = HashMap::new();
     for unit in &module.functions {
@@ -1047,7 +1051,7 @@ fn shard_parts(module: &Module, count: usize, stable: bool) -> Result<Vec<Vec<St
                     }
                 }
                 Some(unit) => {
-                    if unit.linkage == "internal" || unit.linkage == "private" {
+                    if should_copy_into_shard(&unit.linkage) {
                         copies.insert(symbol, unit.text.clone());
                         for dep in references(&unit.text) {
                             if discovered.insert(dep.clone()) {
@@ -1231,7 +1235,7 @@ fn per_module_parts(module: &Module) -> Result<BTreeMap<String, Vec<String>>, St
                     }
                 }
                 Some(unit) => {
-                    if unit.linkage == "internal" || unit.linkage == "private" {
+                    if should_copy_into_shard(&unit.linkage) {
                         copies.insert(symbol, unit.text.clone());
                         for dep in references(&unit.text) {
                             if discovered.insert(dep.clone()) {
@@ -1346,7 +1350,7 @@ fn write_per_module_from_module(
                     }
                 }
                 Some(unit) => {
-                    if unit.linkage == "internal" || unit.linkage == "private" {
+                    if should_copy_into_shard(&unit.linkage) {
                         copies.insert(symbol, unit.text.as_str());
                         for dep in references(&unit.text) {
                             if discovered.insert(dep.clone()) {
@@ -1797,7 +1801,7 @@ pub fn write_per_module_streaming_hashed(
                     }
                 }
                 Some(unit) => {
-                    if unit.linkage == "internal" || unit.linkage == "private" {
+                    if should_copy_into_shard(&unit.linkage) {
                         copies.insert(symbol, unit);
                         let text = read_disk_unit(&mut ir_file, unit, &mut scratch)?;
                         for dep in references(&text) {
@@ -2316,6 +2320,205 @@ pub fn should_passthrough(
     Some(ir_inputs.into_iter().next().unwrap())
 }
 
+/// Locate a deterministic archiver, preferring `CINCH_AR` then `llvm-ar*` then `ar`.
+pub fn find_archiver() -> String {
+    if let Ok(explicit) = env::var("CINCH_AR") {
+        if !explicit.is_empty() {
+            return explicit;
+        }
+    }
+    for candidate in ["llvm-ar", "llvm-ar-20", "llvm-ar-19", "llvm-ar-18"] {
+        if sys::which(candidate).is_some() {
+            return candidate.to_owned();
+        }
+    }
+    "ar".to_owned()
+}
+
+/// Pack object files into a deterministic static archive (`rcsD` for `llvm-ar` / GNU `ar`).
+pub fn archive_objects(objects: &[PathBuf], output: &Path) -> Result<(), String> {
+    if objects.is_empty() {
+        return Err("archive_objects requires at least one object file".into());
+    }
+    let mut sorted: Vec<PathBuf> = objects.to_vec();
+    sorted.sort();
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+    }
+    match fs::remove_file(output) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("remove {}: {e}", output.display())),
+    }
+    let ar = find_archiver();
+    let is_llvm_ar = Path::new(&ar)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with("llvm-ar"));
+    let flags = if cfg!(target_os = "macos") && !is_llvm_ar {
+        "rcs"
+    } else {
+        "rcsD"
+    };
+    let mut cmd = Command::new(&ar);
+    cmd.arg(flags).arg(output);
+    for obj in &sorted {
+        cmd.arg(obj);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("run {ar} {flags} {}: {e}", output.display()))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{ar} failed ({}):\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Whether ThinLTO should be used for compilation at `opt` (`opt >= 2`, unless `CINCH_THINLTO=0`).
+pub fn thinlto_enabled(opt: i32) -> bool {
+    opt >= 2 && env::var("CINCH_THINLTO").ok().as_deref() != Some("0")
+}
+
+/// Compile flags enabling ThinLTO bitcode emission for release builds.
+pub fn thinlto_compile_flags(opt: i32) -> Vec<String> {
+    if thinlto_enabled(opt) {
+        vec!["-flto=thin".into()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Link flags enabling parallel ThinLTO (using `ld.lld` + ThinLTO cache when available).
+pub fn thinlto_link_flags(
+    target: &str,
+    opt: i32,
+    cache_dir: Option<&Path>,
+    jobs: usize,
+) -> Vec<String> {
+    thinlto_link_flags_for(target, opt, false, cache_dir, jobs)
+}
+
+/// Like [`thinlto_link_flags`], but also enables ThinLTO linking when `has_bitcode_archive` is true
+/// (e.g. `-O0` changed-source probes linking against a ThinLTO bitcode `library.a`).
+pub fn thinlto_link_flags_for(
+    target: &str,
+    opt: i32,
+    has_bitcode_archive: bool,
+    cache_dir: Option<&Path>,
+    jobs: usize,
+) -> Vec<String> {
+    if !thinlto_enabled(opt) && !has_bitcode_archive {
+        return Vec::new();
+    }
+    let mut flags = vec!["-flto=thin".into()];
+    let is_darwin = target.contains("-apple-") || target.contains("-darwin");
+    if is_darwin {
+        if let Some(d) = cache_dir {
+            if fs::create_dir_all(d).is_ok() {
+                flags.push(format!("-Wl,-cache_path_lto,{}", d.display()));
+            }
+        }
+    } else if sys::which("ld.lld").is_some() {
+        flags.push("-fuse-ld=lld".into());
+        // Closure `.app` wrappers embed a `ptrtoint` in LLVM prefix data (`.text`),
+        // producing TEXTREL entries that GNU `ld` allows by default but `ld.lld` rejects unless `-z notext` is passed.
+        flags.push("-Wl,-z,notext".into());
+        flags.push(format!("-Wl,--thinlto-jobs={}", jobs.max(1)));
+        if let Some(d) = cache_dir {
+            if fs::create_dir_all(d).is_ok() {
+                flags.push(format!("-Wl,--thinlto-cache-dir={}", d.display()));
+            }
+        }
+    }
+    flags
+}
+
+fn compile_ir_to_archive(
+    real: &str,
+    ir_path: &Path,
+    output: &Path,
+    argv: &[String],
+    append: &[String],
+    jobs: usize,
+) -> Result<i32, String> {
+    let mut opt_level = 0i32;
+    for word in argv {
+        if word.len() == 3 && word.starts_with("-O") {
+            match word.as_bytes()[2] {
+                b'0'..=b'3' => opt_level = (word.as_bytes()[2] - b'0') as i32,
+                b's' | b'z' => opt_level = 0,
+                _ => {}
+            }
+        }
+    }
+    let mut compile_flags: Vec<String> = argv
+        .iter()
+        .filter(|w| {
+            COMPILE_FLAG_PREFIXES.iter().any(|p| w.starts_with(p))
+                && !LINK_VALUE_FLAGS.iter().any(|p| w.starts_with(p))
+                && !(w.len() == 3 && w.starts_with("-O"))
+        })
+        .cloned()
+        .collect();
+    compile_flags.extend(append.iter().cloned());
+    for flag in thinlto_compile_flags(opt_level) {
+        if !compile_flags.iter().any(|f| f == &flag || f.starts_with("-flto")) {
+            compile_flags.push(flag);
+        }
+    }
+    let directory = shard_directory(ir_path)?;
+    let _ = fs::remove_dir_all(&directory);
+    fs::create_dir_all(&directory)
+        .map_err(|e| format!("create {}: {e}", directory.display()))?;
+    let result = (|| -> Result<i32, String> {
+        let pairs = write_per_module(ir_path, &directory, Some("cinchbase"))?;
+        if pairs.is_empty() {
+            return Err(format!("per-module split produced no modules for {}", ir_path.display()));
+        }
+        let mut shards = Vec::with_capacity(pairs.len());
+        let mut objects = Vec::with_capacity(pairs.len());
+        for (_, ll_path) in pairs {
+            let o_path = ll_path.with_extension("o");
+            shards.push(ll_path);
+            objects.push(o_path);
+        }
+        let env_map: BTreeMap<String, String> = env::vars().collect();
+        let mut cache = object_cache(real, &compile_flags)?;
+        let (failure, log) = compile_shards(
+            &shards,
+            &objects,
+            real,
+            opt_level,
+            jobs.max(1),
+            &directory,
+            Some(&env_map),
+            &compile_flags,
+            cache.as_mut(),
+        )?;
+        if failure != 0 {
+            eprint!("{log}");
+            return Ok(failure);
+        }
+        let trimmed = log.trim_end();
+        if !trimmed.is_empty() {
+            if let Some(last_line) = trimmed.rsplit('\n').next() {
+                eprintln!("{last_line}");
+            }
+        }
+        archive_objects(&objects, output)?;
+        Ok(0)
+    })();
+    let _ = fs::remove_dir_all(&directory);
+    result
+}
+
 pub fn clang_main(argv: &[String]) -> i32 {
     let (real, inputs, output) = clang_command(argv);
     let Some(real) = real else {
@@ -2338,6 +2541,27 @@ pub fn clang_main(argv: &[String]) -> i32 {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(4 << 20);
+
+    // Per-module parallel archive mode: `cinch-shard-ir -O2 -c library.ll -o library.a`
+    let compile_only = argv.iter().any(|w| w == "-c");
+    let ir_inputs: Vec<PathBuf> = inputs
+        .iter()
+        .filter(|w| w.ends_with(".ll"))
+        .map(PathBuf::from)
+        .collect();
+    let archive_mode = output.as_deref().is_some_and(|o| o.ends_with(".a"))
+        && (compile_only || env::var("CINCH_SHARD_ARCHIVE").ok().as_deref() == Some("1"))
+        && ir_inputs.len() == 1;
+    if archive_mode {
+        let out_path = PathBuf::from(output.as_deref().unwrap());
+        return match compile_ir_to_archive(&real, &ir_inputs[0], &out_path, argv, &append, jobs) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("shard_ir: {e}");
+                1
+            }
+        };
+    }
 
     let Some(ir_path) = should_passthrough(argv, &inputs, output.as_deref(), count, threshold) else {
         return Command::new(&real)
@@ -2613,5 +2837,85 @@ define i64 @pub_b() {\n\
         let shard1 = parts[1].concat();
         assert!(shard0.contains("define internal void @cinch.typed.rc.dup(i64 %w) alwaysinline"));
         assert!(shard1.contains("define internal void @cinch.typed.rc.dup(i64 %w) alwaysinline"));
+    }
+
+    #[test]
+    fn archive_objects_is_deterministic() {
+        let dir = env::temp_dir().join(format!("cinch-ar-det-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut objs = Vec::new();
+        for name in ["b.o", "a.o"] {
+            let ll = dir.join(name).with_extension("ll");
+            let o = dir.join(name);
+            let sym = if name == "a.o" { "fn_a" } else { "fn_b" };
+            fs::write(&ll, format!("define i64 @{sym}() {{\n  ret i64 1\n}}\n")).unwrap();
+            let status = Command::new("clang")
+                .args(["-O2", "-c", "-Wno-override-module"])
+                .arg(&ll)
+                .arg("-o")
+                .arg(&o)
+                .status()
+                .expect("clang available");
+            assert!(status.success());
+            objs.push(o);
+        }
+        let ar1 = dir.join("out1.a");
+        let ar2 = dir.join("out2.a");
+        archive_objects(&objs, &ar1).unwrap();
+        let mut reversed = objs.clone();
+        reversed.reverse();
+        archive_objects(&reversed, &ar2).unwrap();
+        assert_eq!(sha256::file_hash(&ar1).unwrap(), sha256::file_hash(&ar2).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thinlto_flags_respect_opt_level() {
+        if env::var("CINCH_THINLTO").ok().as_deref() == Some("0") {
+            assert!(thinlto_compile_flags(2).is_empty());
+            assert!(thinlto_link_flags("x86_64-unknown-linux-gnu", 2, None, 4).is_empty());
+        } else {
+            assert!(thinlto_compile_flags(0).is_empty());
+            assert!(thinlto_compile_flags(1).is_empty());
+            assert_eq!(thinlto_compile_flags(2), vec!["-flto=thin"]);
+            assert_eq!(thinlto_compile_flags(3), vec!["-flto=thin"]);
+            let link = thinlto_link_flags("x86_64-unknown-linux-gnu", 2, None, 4);
+            assert!(link.contains(&"-flto=thin".to_string()));
+            assert!(thinlto_link_flags("x86_64-unknown-linux-gnu", 1, None, 4).is_empty());
+        }
+    }
+
+    #[test]
+    fn per_module_copies_linkonce_odr_helpers() {
+        let ir = "\
+target triple = \"x86_64-unknown-linux-gnu\"\n\
+define linkonce_odr i64 @\"cinch.prim.wrappingSubU64\"(i64 %a, i64 %b) alwaysinline {\n\
+  %r = sub i64 %a, %b\n\
+  ret i64 %r\n\
+}\n\
+define i64 @\"text/show.nat-to-string\"(i64 %x) {\n\
+  %r = call i64 @\"cinch.prim.wrappingSubU64\"(i64 %x, i64 1)\n\
+  ret i64 %r\n\
+}\n";
+        let dir = env::temp_dir().join(format!("cinch-linkonce-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pairs = write_per_module_text(ir, &dir, Some("cinchbase")).unwrap();
+        let show_path = pairs
+            .iter()
+            .find(|(m, _)| m == "text/show")
+            .map(|(_, p)| p)
+            .expect("text/show module emitted");
+        let show_ll = fs::read_to_string(show_path).unwrap();
+        assert!(
+            show_ll.contains("define linkonce_odr i64 @\"cinch.prim.wrappingSubU64\""),
+            "expected linkonce_odr helper copied into text/show.ll, got:\n{show_ll}"
+        );
+        assert!(
+            !show_ll.contains("declare i64 @\"cinch.prim.wrappingSubU64\""),
+            "must copy definition instead of emitting bare declare:\n{show_ll}"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
