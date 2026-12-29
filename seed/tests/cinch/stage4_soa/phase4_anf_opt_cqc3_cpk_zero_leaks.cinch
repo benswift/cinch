@@ -1,7 +1,7 @@
 import cinch/anf/local-uses (EscapeClause, prepare-escape-inputs)
 import cinch/anf/opt (anf-compact-slab, anf-optimize-slab)
 import cinch/anf/slab (
-  AnfClauseRow, AnfDefRow, AnfNodeId, AnfSlab, ClauseId, DefId, anf-hflag-none,
+  AnfClauseRow, AnfDefRow, AnfNodeId, AnfSlab, ClauseId, DefId, ParamMask, anf-hflag-none,
   anf-hflag-plain-local, anf-slab-a, anf-slab-clause, anf-slab-def, anf-slab-node-count,
   anf-slab-sub-start, anf-slab-tag, anf-tag-ctor, anf-tag-if, anf-tag-let, anf-tag-lit,
   anf-tag-local, anf-tag-prim, pack-u16-pair
@@ -79,13 +79,13 @@ push-raw-anf acc tag flags arity aux tid a b ext sub = case acc of
 test-escape-inputs: AnfSlab -> AnfSlab -> Bool
 test-escape-inputs slab optimized =
   let
-    one = prepare-escape-inputs slab (fcol-from-packed (pcol-replicate 1 3))
+    one = prepare-escape-inputs slab (fcol-from-packed (pcol-replicate 1 (ParamMask 3)))
     serial-ok = case array/get one 0 of
       Some [EscapeClause (AnfNodeId root) _ singles] ->
         eq-u32 root 10 && bitset-test singles 0 && bitset-test singles 1
       _ -> False
-    masks = (pcol-replicate 16 0: PackedCol DefId U64)
-  in serial-ok && (case (anf-slab-def optimized (DefId 0), pcol-set masks (DefId 15) 3) of
+    masks = (pcol-replicate 16 (ParamMask 0): PackedCol DefId ParamMask)
+  in serial-ok && (case (anf-slab-def optimized (DefId 0), pcol-set masks (DefId 15) (ParamMask 3)) of
     (Some d, Some eligible) ->
       let many = AnfSlab { ..optimized, anf-defs = fcol-from-packed (pcol-replicate 16 d) }
           prepared = prepare-escape-inputs many (fcol-from-packed eligible)

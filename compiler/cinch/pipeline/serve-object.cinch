@@ -46,17 +46,29 @@ import data/ordering (EQ, GT, LT, Ordering)
 import data/path (from-string)
 import data/string (compare, length, to-bytes)
 import effect/fs (read)
+import effect/sequencing (OptionSequencing, ResultSequencing)
 import text/parse (Bundle, Failed, Parsed, render-bundle)
 import text/show (int-to-string)
 
 export serve-object-worker-tuned
+
+#[repr(unboxed)]
+data LayerKey
+  | LayerKey: String -> LayerKey
+
+layer-key-raw: LayerKey -> String
+layer-key-raw k = case k of LayerKey s -> s
+
+instance Eq_LayerKey: Eq LayerKey
+  (==) a b = layer-key-raw a == layer-key-raw b
+  (/=) a b = layer-key-raw a /= layer-key-raw b
 
 data LayerDelta
   | LoadedDelta: Json -> LayerDelta
   | AwaitDelta: String -> LayerDelta
 
 data CachedLayer = {
-  layer-key: String,
+  layer-key: LayerKey,
   layer-iface: LoadedInterface,
   layer-scope: PreparedScope,
   layer-delta: LayerDelta,
@@ -66,7 +78,7 @@ data CachedLayer = {
 data LayerRef = {
   ref-cpk: String,
   ref-delta: String,
-  ref-key: String,
+  ref-key: LayerKey,
   ref-pending: Bool,
 }
 
@@ -103,16 +115,17 @@ json-field key doc = case doc of
   JObj k v rest -> if k == key then v else json-field key rest
   _ -> JNull
 
-parse-layer-refs: Bool -> Json -> Option (list/List LayerRef)
+parse-layer-refs: (seq: OptionSequencing) => Bool -> Json -> Option (list/List LayerRef)
 parse-layer-refs allow arr = case arr of
   JArrEnd -> Some []
   JArr row rest ->
     case (json-field "cpk" row, json-field "delta" row, json-field "key" row) of
       (JStr cpk, JStr delta, JStr key) ->
         let pending = case json-field "pending" row of JBool True -> True; _ -> False in
-        if pending && bool/not allow then None else case parse-layer-refs (allow && bool/not pending) rest of
-          Some more -> Some (LayerRef cpk delta key pending : more)
-          None -> None
+        if pending && bool/not allow then None
+        else do
+          more <- parse-layer-refs (allow && bool/not pending) rest
+          Some (LayerRef cpk delta (LayerKey key) pending : more)
       _ -> None
   _ -> None
 
@@ -166,14 +179,14 @@ load-request-layers: list/List LayerRef ->
   [IO] Result String (list/List CachedLayer, WorkerCache)
 load-request-layers refs cache = case refs of
   [] -> Ok ([], cache)
-  ref : rest -> case (if ref.ref-pending then None else hash-map/lookup (ref.ref-key) (cache.layers)) of
+  ref : rest -> case (if ref.ref-pending then None else hash-map/lookup (layer-key-raw (ref.ref-key)) (cache.layers)) of
     Some cached -> case load-request-layers rest cache of
       Err msg -> Err msg
       Ok (more, cache1) -> Ok (cached : more, cache1)
     None -> case load-single-layer ref of
       Err msg -> Err msg
       Ok loaded ->
-        let cache1 = if ref.ref-pending then cache else WorkerCache (hash-map/insert (ref.ref-key) loaded (cache.layers)) (cache-interface-contracts (cache.contracts) (loaded.layer-projection)) in
+        let cache1 = if ref.ref-pending then cache else WorkerCache (hash-map/insert (layer-key-raw (loaded.layer-key)) loaded (cache.layers)) (cache-interface-contracts (cache.contracts) (loaded.layer-projection)) in
         case load-request-layers rest cache1 of
           Err msg -> Err msg
           Ok (more, cache2) -> Ok (loaded : more, cache2)
@@ -190,7 +203,7 @@ compare-interface-names left right =
 -- maps, so adjacent prefixes share their unchanged branches. A changed or
 -- reordered layer invalidates the entire suffix, even if a later key matches.
 data LayerPrefix
-  | LayerPrefix: String -> LayerIndexes -> LayerPrefix
+  | LayerPrefix: LayerKey -> LayerIndexes -> LayerPrefix
 
 add-scope: LayerIndexes -> CachedLayer -> LayerIndexes
 add-scope prior layer =
@@ -202,22 +215,19 @@ add-scope prior layer =
 
 -- Only complete prefixes enter the cache. A preview can occur anywhere
 -- in topological order, so defer its entire ABI suffix, in that order.
-request-indexes: LayerIndexes -> list/List CachedLayer -> list/List LayerPrefix -> Result String (LayerIndexes, list/List LayerPrefix)
+request-indexes: (seq: ResultSequencing String) => LayerIndexes -> list/List CachedLayer -> list/List LayerPrefix -> Result String (LayerIndexes, list/List LayerPrefix)
 request-indexes prior layers previous = case layers of
   [] -> Ok (prior, [])
   layer : rest -> case layer.layer-delta of
     AwaitDelta _ -> Ok (foldl add-scope (LayerIndexes { ..prior, pending-layers = layers }) layers, [])
-    LoadedDelta delta ->
-      let step = case previous of
-            LayerPrefix key saved : more | key == layer.layer-key -> Ok (saved, more)
-            _ -> case extend-runtime-object (prior.indexed-provider) (layer.layer-iface) delta of
-              Err message -> Err message
-              Ok provider -> Ok (add-scope (LayerIndexes { ..prior, indexed-provider = provider }) layer, [])
-      in case step of
-        Err message -> Err message
-        Ok (next, remaining) -> case request-indexes next rest remaining of
-          Err message -> Err message
-          Ok (final, suffix) -> Ok (final, LayerPrefix (layer.layer-key) next : suffix)
+    LoadedDelta delta -> do
+      (next, remaining) <- case previous of
+        LayerPrefix key saved : more | key == layer.layer-key -> Ok (saved, more)
+        _ -> do
+          provider <- extend-runtime-object (prior.indexed-provider) (layer.layer-iface) delta
+          Ok (add-scope (LayerIndexes { ..prior, indexed-provider = provider }) layer, [])
+      (final, suffix) <- request-indexes next rest remaining
+      Ok (final, LayerPrefix (layer.layer-key) next : suffix)
 
 await-delta: String -> [IO] Result String Json
 await-delta file = do

@@ -8,6 +8,7 @@
 -- with a single sequential `0 .. N` sweep over `AnfSlab`'s flat byte columns
 -- using O(1) preclassified `SymPool` flags and zero `#[diverges]`.
 
+import algebra/bits ((&), (|), (<<), (>>))
 import algebra/semigroup
 import cinch/anf/lower (lower-core-defs-to-anf)
 import cinch/anf/opt (anf-compact-slab, anf-optimize-slab)
@@ -37,10 +38,7 @@ import cinch/soa/type-pool (TypePool, trep-wide, type-pool-rep-hint)
 import data/hash-map (HashMap)
 import data/hash-map as hash-map
 import data/list (Cons, List, Nil, foldl, reverse)
-import data/machine (
-  bit-and-u16, bit-and-u8, bit-or-u16, bit-or-u64, eq-u32, eq-u8, le-u32, lt-u32, ne-u16, ne-u8,
-  u32-to-u64, wrapping-add-u32, wrapping-shl-u64
-)
+import data/machine (u32-to-u64, wrapping-add-u32)
 import data/option (None, Option, Some)
 import data/result (Err, Ok)
 import relation/eq (Eq)
@@ -81,7 +79,7 @@ data NodeScanAcc = {
 
 scan-def-nodes: U32 -> U32 -> AnfSlab -> SymPool -> TypePool -> U32 -> AnfNodeId -> Bool -> DenseBitSet -> Bool -> Bool -> DenseBitSet -> Bool -> NodeScanAcc -> NodeScanAcc
 scan-def-nodes cur-raw lim-raw slab syms tpool self-sym root-nid has-tests test-syms caller-is-test has-benches bench-syms caller-allows-bench acc =
-  if lt-u32 cur-raw lim-raw then
+  if cur-raw < lim-raw then
     let
       cur = AnfNodeId cur-raw
       tag = anf-slab-tag slab cur
@@ -89,47 +87,47 @@ scan-def-nodes cur-raw lim-raw slab syms tpool self-sym root-nid has-tests test-
       tid = anf-slab-type slab cur
       a = anf-slab-a slab cur
       f0 = acc.nsa-flags
-      f1 = if ne-u8 (bit-and-u8 hflags anf-hflag-is-spawn) 0 then bit-or-u16 f0 lfact-uses-concurrency else f0
-      f2 = if ne-u8 (bit-and-u8 hflags anf-hflag-is-ev) 0 then bit-or-u16 f1 lfact-uses-ev else f1
-      f3 = if ne-u8 (bit-and-u8 hflags anf-hflag-allocates) 0 then bit-or-u16 f2 lfact-allocates else f2
-      f4 = if eq-u8 (type-pool-rep-hint tpool tid) trep-wide then bit-or-u16 f3 lfact-has-wide else f3
+      f1 = if (hflags & anf-hflag-is-spawn) /= 0 then (f0 | lfact-uses-concurrency) else f0
+      f2 = if (hflags & anf-hflag-is-ev) /= 0 then (f1 | lfact-uses-ev) else f1
+      f3 = if (hflags & anf-hflag-allocates) /= 0 then (f2 | lfact-allocates) else f2
+      f4 = if type-pool-rep-hint tpool tid == trep-wide then (f3 | lfact-has-wide) else f3
       pmask1 =
-        if eq-u8 tag anf-tag-local && lt-u32 a 64 then
-          bit-or-u64 acc.nsa-param-mask (wrapping-shl-u64 1 a)
+        if tag == anf-tag-local && a < 64 then
+          (acc.nsa-param-mask | (((1: U64) << a)))
         else acc.nsa-param-mask
-      is-global-use = eq-u8 tag anf-tag-global && eq-u8 (bit-and-u8 hflags anf-gflag-method) 0
-      is-ref = is-global-use || eq-u8 tag anf-tag-ctor
-      is-prim = eq-u8 tag anf-tag-prim
+      is-global-use = tag == anf-tag-global && (hflags & anf-gflag-method) == 0
+      is-ref = is-global-use || tag == anf-tag-ctor
+      is-prim = tag == anf-tag-prim
       sflags = if is-ref || is-prim then sym-pool-flags-u32 syms a else 0
       f5 =
-        if ne-u16 (bit-and-u16 sflags sflag-concurrency) 0 then
-          bit-or-u16 f4 lfact-uses-concurrency
+        if (sflags & sflag-concurrency) /= 0 then
+          (f4 | lfact-uses-concurrency)
         else f4
       f6 =
-        if is-prim && ne-u16 (bit-and-u16 sflags sflag-view-proxy) 0 then
-          bit-or-u16 f5 lfact-uses-view-proxies
+        if is-prim && (sflags & sflag-view-proxy) /= 0 then
+          (f5 | lfact-uses-view-proxies)
         else f5
       f6p =
-        if is-prim && ne-u16 (bit-and-u16 sflags sflag-par) 0 then
-          bit-or-u16 f6 lfact-uses-par
+        if is-prim && (sflags & sflag-par) /= 0 then
+          (f6 | lfact-uses-par)
         else f6
       f6v =
-        if is-prim && ne-u16 (bit-and-u16 sflags sflag-val-op) 0 then
-          bit-or-u16 f6p lfact-has-val-ops
+        if is-prim && (sflags & sflag-val-op) /= 0 then
+          (f6p | lfact-has-val-ops)
         else f6p
-      is-root-app = eq-u32 (anf-node-id-raw cur) (anf-node-id-raw root-nid) && eq-u8 tag anf-tag-app
+      is-root-app = cur == root-nid && tag == anf-tag-app
       tail-self1 =
         if is-root-app then
           let fn-nid = AnfNodeId a
-          in if eq-u8 (anf-slab-tag slab fn-nid) anf-tag-global && eq-u32 (anf-slab-a slab fn-nid) self-sym then
+          in if anf-slab-tag slab fn-nid == anf-tag-global && anf-slab-a slab fn-nid == self-sym then
             wrapping-add-u32 acc.nsa-tail-self 1
           else acc.nsa-tail-self
         else acc.nsa-tail-self
-      f7 = if lt-u32 0 tail-self1 then bit-or-u16 f6v lfact-has-tail-self-call else f6v
+      f7 = if (0: U32) < tail-self1 then (f6v | lfact-has-tail-self-call) else f6v
       hit-test = is-ref && (if caller-is-test then False else has-sym-in-set has-tests test-syms a)
       hit-bench = is-ref && (if caller-allows-bench then False else has-sym-in-set has-benches bench-syms a)
-      f8 = if hit-test then bit-or-u16 f7 lfact-has-test-boundary-err else f7
-      f9 = if hit-bench then bit-or-u16 f8 lfact-has-bench-boundary-err else f8
+      f8 = if hit-test then (f7 | lfact-has-test-boundary-err) else f7
+      f9 = if hit-bench then (f8 | lfact-has-bench-boundary-err) else f8
       test-errs1 =
         if hit-test then
           let
@@ -169,7 +167,7 @@ data SummaryLoopAcc = {
 
 scan-all-defs: U32 -> U32 -> AnfSlab -> SymPool -> TypePool -> Bool -> DenseBitSet -> Bool -> DenseBitSet -> SummaryLoopAcc %1 -> SummaryLoopAcc
 scan-all-defs cur-raw lim-raw slab syms tpool has-tests test-syms has-benches bench-syms acc =
-  if lt-u32 cur-raw lim-raw then
+  if cur-raw < lim-raw then
     case acc of
       SummaryLoopAcc facts-col pflags tcnt bcnt terrs berrs ->
         case anf-slab-def slab (DefId cur-raw) of
@@ -190,7 +188,7 @@ scan-all-defs cur-raw lim-raw slab syms tpool has-tests test-syms has-benches be
               total-nodes = anf-slab-node-count slab
               start-raw = drow.adef-start-node
               end-excl =
-                if lt-u32 drow.adef-root-node total-nodes then wrapping-add-u32 drow.adef-root-node 1
+                if drow.adef-root-node < total-nodes then wrapping-add-u32 drow.adef-root-node 1
                 else total-nodes
               self-sym = drow.adef-name-sym
               caller-is-test = has-sym-in-set has-tests test-syms self-sym
@@ -203,7 +201,7 @@ scan-all-defs cur-raw lim-raw slab syms tpool has-tests test-syms has-benches be
                 nsa-bench-errs = berrs,
               }
               scanned =
-                if le-u32 start-raw end-excl then
+                if start-raw <= end-excl then
                   scan-def-nodes start-raw end-excl slab syms tpool self-sym (AnfNodeId drow.adef-root-node) has-tests test-syms caller-is-test has-benches bench-syms caller-allows-bench init-node-acc
                 else init-node-acc
               row = LocalDefFacts {
@@ -215,7 +213,7 @@ scan-all-defs cur-raw lim-raw slab syms tpool has-tests test-syms has-benches be
               (facts-col1, _) = cbuild-push facts-col row
               next = SummaryLoopAcc {
                 sla-facts = facts-col1,
-                sla-prog-flags = bit-or-u16 pflags scanned.nsa-flags,
+                sla-prog-flags = (pflags | scanned.nsa-flags),
                 sla-test-count = tcnt,
                 sla-bench-count = bcnt,
                 sla-test-errs = scanned.nsa-test-errs,
@@ -240,7 +238,7 @@ anf-summarize-slab syms tpool slab test-names bench-names =
     test-syms = if has-tests then index-name-syms syms test-names else bitset-empty
     bench-syms = if has-benches then index-name-syms syms bench-names else bitset-empty
     init-acc = SummaryLoopAcc {
-      sla-facts = cbuild-with-capacity (if eq-u32 n-defs 0 then 4 else u32-to-u64 n-defs),
+      sla-facts = cbuild-with-capacity (if n-defs == 0 then 4 else u32-to-u64 n-defs),
       sla-prog-flags = 0,
       sla-test-count = 0,
       sla-bench-count = 0,
@@ -319,16 +317,16 @@ isa-union-nat: Nat -> Nat -> Nat
 isa-union-nat a b =
   if a == 0 then b
   else if b == 0 || a == b then a
-  else u64-to-nat-clamped (bit-or-u64 (nat-to-u64-clamped a) (nat-to-u64-clamped b))
+  else u64-to-nat-clamped (((nat-to-u64-clamped a) | (nat-to-u64-clamped b)))
 
 scan-isa-nodes: U32 -> U32 -> AnfSlab -> SymPool -> HashMap String Nat -> Nat -> Nat
 scan-isa-nodes cur lim slab syms masks acc =
-  if lt-u32 cur lim then
+  if cur < lim then
     let
       nid = AnfNodeId cur
       tag = anf-slab-tag slab nid
       hflags = anf-slab-flags slab nid
-      is-use = (eq-u8 tag anf-tag-global && eq-u8 (bit-and-u8 hflags anf-gflag-method) 0) || eq-u8 tag anf-tag-ctor
+      is-use = (tag == anf-tag-global && (hflags & anf-gflag-method) == 0) || tag == anf-tag-ctor
       acc1 =
         if is-use then
           let nm = sym-pool-resolve-u32 syms (anf-slab-a slab nid)
@@ -341,14 +339,14 @@ scan-isa-nodes cur lim slab syms masks acc =
 
 propagate-isa-defs: U32 -> U32 -> AnfSlab -> SymPool -> HashMap String Nat -> HashMap String Nat -> Bool -> (HashMap String Nat, Bool)
 propagate-isa-defs cur lim slab syms prev acc changed =
-  if lt-u32 cur lim then
+  if cur < lim then
     case anf-slab-def slab (DefId cur) of
       None -> propagate-isa-defs (wrapping-add-u32 cur 1) lim slab syms prev acc changed
       Some drow ->
         let
           total-nodes = anf-slab-node-count slab
-          end-excl = if lt-u32 drow.adef-root-node total-nodes then wrapping-add-u32 drow.adef-root-node 1 else total-nodes
-          m = if le-u32 drow.adef-start-node end-excl then scan-isa-nodes drow.adef-start-node end-excl slab syms prev 0 else 0
+          end-excl = if drow.adef-root-node < total-nodes then wrapping-add-u32 drow.adef-root-node 1 else total-nodes
+          m = if drow.adef-start-node <= end-excl then scan-isa-nodes drow.adef-start-node end-excl slab syms prev 0 else 0
         in if m == 0 then
           propagate-isa-defs (wrapping-add-u32 cur 1) lim slab syms prev acc changed
         else
@@ -364,7 +362,7 @@ propagate-isa-defs cur lim slab syms prev acc changed =
 
 propagate-isa-rounds-anf: U32 -> U32 -> AnfSlab -> SymPool -> HashMap String Nat -> HashMap String Nat
 propagate-isa-rounds-anf cur lim slab syms masks =
-  if lt-u32 cur lim then
+  if cur < lim then
     let (next, changed) = propagate-isa-defs 0 (anf-slab-def-count slab) slab syms masks masks False
     in if changed then propagate-isa-rounds-anf (wrapping-add-u32 cur 1) lim slab syms next
     else next
@@ -375,7 +373,7 @@ anf-def-uses-ev-and-val-ops bundle def-idx =
   let
     facts = anf-summary-def-facts bundle.abun-summary (DefId def-idx)
     flgs = facts.lfact-flags
-  in (ne-u16 (bit-and-u16 flgs lfact-uses-ev) 0, ne-u16 (bit-and-u16 flgs lfact-has-val-ops) 0)
+  in ((flgs & lfact-uses-ev) /= 0, (flgs & lfact-has-val-ops) /= 0)
 
 anf-propagate-foreign-isa-bundle: AnfBundle -> HashMap String Nat -> HashMap String Nat
 anf-propagate-foreign-isa-bundle bundle seed-masks =

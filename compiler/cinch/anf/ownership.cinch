@@ -3,27 +3,31 @@
 -- Computes all five interprocedural ownership & Perceus RC fixed points
 -- (`reuse-scrutinee-params`, `compute-borrow-modes`, `compute-frame-borrows`,
 -- `compute-consumed-params`, `compute-returns-unique-seeded`) directly over
--- `AnfBundle` (`SymPool` + `TypePool` + `AnfSlab`) using 64-bit `U64` parameter
--- bitmasks indexed by unboxed `DefId` and `SymId` handles.
+-- `AnfBundle` (`SymPool` + `TypePool` + `AnfSlab`) using unboxed `ParamMask`,
+-- `LocalId`, `ParamIdx`, and `DefId` handles with lexical `Effect.Reader` envs.
 
+import algebra/bits ((&), (|), (<<), (>>))
 import cinch/anf/callers (
   CallerIndex, build-reverse-callers-col, build-sym-to-def-col, callers-of,
   is-plain-cuse-flags, lookup-sym-def
 )
 import cinch/anf/local-uses (
-  extra-u32, extra-range-contains-u32, mask-test-bit, anf-uses-local, anf-local-use-count,
-  lookup-pid, filter-pid-u32, filter-pids-in-extra, filter-pids-by-mask,
-  bitset-add-extra-range, clause-all-pids, clause-borrowed-bindings, EscapeClause, prepare-escape-inputs
+  EscapeClause, anf-local-use-count, anf-uses-local, bitset-add-extra-range, clause-all-pids,
+  clause-borrowed-bindings, extra-range-contains-u32, extra-u32, filter-pid, filter-pids-by-mask,
+  filter-pids-in-extra, lookup-pid, prepare-escape-inputs
 )
 import cinch/anf/slab (
-  AnfClauseRow, AnfDefRow, AnfNodeId, AnfSlab, ClauseId, DefId, adef-flag-borrow-elig,
-  adef-flag-pure-openings, anf-alt-is-ctor, anf-alt-is-pas, anf-alt-is-pvar, anf-gflag-foreign,
-  anf-gflag-method, anf-gflag-plain-use, anf-gflag-qualified, anf-hflag-plain-local, anf-slab-a,
-  anf-slab-arity, anf-slab-aux, anf-slab-b, anf-slab-clause, anf-slab-def, anf-slab-def-count,
-  anf-slab-extra, anf-slab-flags, anf-slab-tag, anf-slab-type, anf-tag-alt,
-  anf-tag-app, anf-tag-ctor, anf-tag-global, anf-tag-if, anf-tag-join, anf-tag-lambda, anf-tag-let,
-  anf-tag-lit, anf-tag-local, anf-tag-prim, anf-tag-region, anf-tag-switch, def-id-raw,
-  no-local-u32, unpack-def-arity, unpack-def-clause-len, unpack-def-flags
+  AnfDefRow, AnfNodeId, AnfSlab, ClauseId, DefId, LocalId, ParamBinding, ParamIdx, ParamMask,
+  adef-flag-borrow-elig, adef-flag-pure-openings, anf-alt-is-ctor, anf-alt-is-pas, anf-alt-is-pvar,
+  anf-gflag-foreign, anf-gflag-method, anf-gflag-plain-use, anf-gflag-qualified,
+  anf-hflag-plain-local, anf-slab-a, anf-slab-arity, anf-slab-aux, anf-slab-b, anf-slab-clause,
+  anf-slab-def, anf-slab-def-count, anf-slab-extra, anf-slab-flags, anf-slab-tag, anf-slab-type,
+  anf-tag-alt, anf-tag-app, anf-tag-ctor, anf-tag-global, anf-tag-if, anf-tag-join,
+  anf-tag-lambda, anf-tag-let, anf-tag-lit, anf-tag-local, anf-tag-prim, anf-tag-region,
+  anf-tag-switch, local-id-raw, no-local, no-local-u32, param-idx-next, param-idx-raw,
+  param-mask-clear-bits, param-mask-empty, param-mask-full, param-mask-intersect,
+  param-mask-is-empty, param-mask-set, param-mask-test, unpack-def-arity, unpack-def-clause-len,
+  unpack-def-flags
 )
 import cinch/anf/summary (AnfBundle)
 import cinch/ownership (ImportedBorrows)
@@ -35,8 +39,7 @@ import cinch/soa/storable (
 import cinch/soa/sym-pool (
   SymPool, sflag-auto-borrow, sflag-auto-borrow-call, sflag-bool-ctor, sflag-closure-env,
   sflag-closure-inspect, sflag-frame-readonly, sflag-main-entry, sflag-readonly-builtin,
-  sym-pool-has-flag-u32, sym-pool-lookup-u32, sym-pool-resolve-u32, sym-raw-none,
-  sym-raw-tuple
+  sym-pool-has-flag-u32, sym-pool-lookup-u32, sym-pool-resolve-u32, sym-raw-none, sym-raw-tuple
 )
 import cinch/soa/table (DenseBitSet, bitset-clear, bitset-empty, bitset-set, bitset-test)
 import cinch/soa/type-pool (
@@ -49,14 +52,12 @@ import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
 import data/list (Cons, List, Nil, foldl, reverse)
 import data/machine (
-  bit-and-u16, bit-and-u64, bit-and-u8, bit-not-u64, bit-or-u64, bit-or-u8, eq-u16, eq-u32, eq-u64,
-  eq-u8, gt-u16, le-u16, le-u32, lt-u32, lt-u64, max-bound-u64, ne-u16, ne-u32, ne-u64, ne-u8,
-  u16-to-u64, u32-to-u64, wrapping-add-u16, wrapping-add-u32, wrapping-add-u64, wrapping-mul-u32,
-  wrapping-shl-u64, wrapping-sub-u64, wrapping-u64-to-u16, wrapping-u64-to-u32
+  u16-to-u64, u32-to-u64, wrapping-add-u16, wrapping-add-u32, wrapping-mul-u32,
+  wrapping-u64-to-u16, wrapping-u64-to-u32
 )
 import data/option (None, Option, Some)
 import data/string (length, slice)
-import relation/eq (Eq)
+import effect/reader (Read, ask)
 import text/scan (string-starts-with)
 import text/show (nat-to-string)
 
@@ -73,42 +74,29 @@ data AnfOwnershipResult = {
 -- 64-bit Parameter Bitmask Utilities (`arity <= 64`)
 -- ------------------------------------------------------------------
 
-full-arity-mask: U16 -> U64
-full-arity-mask arity =
-  if eq-u16 arity 0 || gt-u16 arity 64 then 0
-  else if eq-u16 arity 64 then max-bound-u64
-  else wrapping-sub-u64 (wrapping-shl-u64 1 (wrapping-u64-to-u32 (u16-to-u64 arity))) 1
-
-mask-set-bit: U64 -> U32 -> U64
-mask-set-bit mask idx =
-  if lt-u32 idx 64 then bit-or-u64 mask (wrapping-shl-u64 1 idx) else mask
-
-mask-clear-bits: U64 -> U64 -> U64
-mask-clear-bits mask to-clear = bit-and-u64 mask (bit-not-u64 to-clear)
-
-mask-to-bool-list-step: U32 -> U32 -> U64 -> List Bool -> List Bool
+mask-to-bool-list-step: U32 -> U32 -> ParamMask -> List Bool -> List Bool
 mask-to-bool-list-step idx lim mask acc =
-  if lt-u32 idx lim then
-    mask-to-bool-list-step (wrapping-add-u32 idx 1) lim mask (Cons (mask-test-bit mask idx) acc)
+  if idx < lim then
+    mask-to-bool-list-step (wrapping-add-u32 idx 1) lim mask (Cons (param-mask-test mask (ParamIdx idx)) acc)
   else reverse acc
 
-mask-to-bool-list: U16 -> U64 -> List Bool
+mask-to-bool-list: U16 -> ParamMask -> List Bool
 mask-to-bool-list arity mask =
   mask-to-bool-list-step 0 (wrapping-u64-to-u32 (u16-to-u64 arity)) mask Nil
 
-bool-list-to-mask-step: List Bool -> U32 -> U64 -> (U16, U64)
+bool-list-to-mask-step: List Bool -> ParamIdx -> ParamMask -> (U16, ParamMask)
 bool-list-to-mask-step xs idx acc = case xs of
-  Nil -> (wrapping-u64-to-u16 (u32-to-u64 idx), acc)
+  Nil -> (wrapping-u64-to-u16 (u32-to-u64 (param-idx-raw idx)), acc)
   Cons b rest ->
-    let acc1 = if b && lt-u32 idx 64 then mask-set-bit acc idx else acc
-    in bool-list-to-mask-step rest (wrapping-add-u32 idx 1) acc1
+    let acc1 = if b && param-idx-raw idx < 64 then param-mask-set acc idx else acc
+    in bool-list-to-mask-step rest (param-idx-next idx) acc1
 
-bool-list-to-mask: List Bool -> (U16, U64)
-bool-list-to-mask xs = bool-list-to-mask-step xs 0 0
+bool-list-to-mask: List Bool -> (U16, ParamMask)
+bool-list-to-mask xs = bool-list-to-mask-step xs (ParamIdx 0) param-mask-empty
 
 drop-u16: forall a. U16 -> List a -> List a
 drop-u16 n xs =
-  if eq-u16 n 0 then xs
+  if n == 0 then xs
   else case xs of
     Nil -> Nil
     Cons _ rest -> drop-u16 (wrapping-add-u16 n 65535) rest
@@ -119,35 +107,35 @@ drop-u16 n xs =
 
 pcol-put: forall idx a. (ArenaIndex idx, Storable a) => PackedCol idx a -> idx -> a -> PackedCol idx a
 pcol-put col k val =
-  if lt-u64 (idx-to-u64 k) (pcol-length col) then
+  if idx-to-u64 k < pcol-length col then
     case pcol-set col k val of
       Some next -> next
       None -> pcol-empty
   else col
 
-anf-plain-local-var: AnfSlab -> AnfNodeId -> Option U32
+anf-plain-local-var: AnfSlab -> AnfNodeId -> Option LocalId
 anf-plain-local-var slab nid =
-  if eq-u8 (anf-slab-tag slab nid) anf-tag-local
-    && ne-u8 (bit-and-u8 (anf-slab-flags slab nid) anf-hflag-plain-local) 0 then
-    Some (anf-slab-a slab nid)
+  if anf-slab-tag slab nid == anf-tag-local
+    && ((anf-slab-flags slab nid) & anf-hflag-plain-local) /= 0 then
+    Some (LocalId (anf-slab-a slab nid))
   else None
 
-anf-borrowed-arg-var: AnfSlab -> SymPool -> AnfNodeId -> Option U32
+anf-borrowed-arg-var: AnfSlab -> SymPool -> AnfNodeId -> Option LocalId
 anf-borrowed-arg-var slab syms nid =
   case anf-plain-local-var slab nid of
     Some lid -> Some lid
     None ->
-      if eq-u8 (anf-slab-tag slab nid) anf-tag-prim
-        && eq-u16 (anf-slab-arity slab nid) 1
+      if anf-slab-tag slab nid == anf-tag-prim
+        && anf-slab-arity slab nid == 1
         && sym-pool-has-flag-u32 syms (anf-slab-a slab nid) sflag-auto-borrow-call then
         let arg0 = AnfNodeId (extra-u32 slab.anf-extra-pool (anf-slab-b slab nid))
         in anf-plain-local-var slab arg0
       else None
 
-anf-closure-env-var: AnfSlab -> SymPool -> AnfNodeId -> Option U32
+anf-closure-env-var: AnfSlab -> SymPool -> AnfNodeId -> Option LocalId
 anf-closure-env-var slab syms nid =
-  if eq-u8 (anf-slab-tag slab nid) anf-tag-prim
-    && eq-u16 (anf-slab-arity slab nid) 2
+  if anf-slab-tag slab nid == anf-tag-prim
+    && anf-slab-arity slab nid == 2
     && sym-pool-has-flag-u32 syms (anf-slab-a slab nid) sflag-closure-env then
     let arg0 = AnfNodeId (extra-u32 slab.anf-extra-pool (anf-slab-b slab nid))
     in anf-plain-local-var slab arg0
@@ -156,17 +144,17 @@ anf-closure-env-var slab syms nid =
 anf-is-safe-loop-arg: AnfSlab -> SymPool -> DenseBitSet -> AnfNodeId -> Bool
 anf-is-safe-loop-arg slab syms bvars nid =
   case anf-plain-local-var slab nid of
-    Some lid -> bitset-test bvars (u32-to-u64 lid)
+    Some lid -> bitset-test bvars (u32-to-u64 (local-id-raw lid))
     None -> case anf-closure-env-var slab syms nid of
-      Some lid -> bitset-test bvars (u32-to-u64 lid)
+      Some lid -> bitset-test bvars (u32-to-u64 (local-id-raw lid))
       None ->
         let tag = anf-slab-tag slab nid
-        in if eq-u8 tag anf-tag-lit then
+        in if tag == anf-tag-lit then
           let aux = anf-slab-aux slab nid
-          in eq-u32 aux 5 || eq-u32 aux 2 || eq-u32 aux 4
-        else if eq-u8 tag anf-tag-ctor && eq-u16 (anf-slab-arity slab nid) 0 then
+          in aux == 5 || aux == 2 || aux == 4
+        else if tag == anf-tag-ctor && anf-slab-arity slab nid == 0 then
           sym-pool-has-flag-u32 syms (anf-slab-aux slab nid) sflag-bool-ctor
-        else if eq-u8 tag anf-tag-global && ne-u8 (bit-and-u8 (anf-slab-flags slab nid) anf-gflag-plain-use) 0 then
+        else if tag == anf-tag-global && ((anf-slab-flags slab nid) & anf-gflag-plain-use) /= 0 then
           sym-pool-has-flag-u32 syms (anf-slab-a slab nid) sflag-bool-ctor
         else False
 
@@ -177,11 +165,11 @@ anf-is-safe-loop-arg slab syms bvars nid =
 #[diverges]
 anf-alts-have-reuse-alloc: AnfSlab -> U16 -> U32 -> U32 -> Bool
 anf-alts-have-reuse-alloc slab arity cur lim =
-  if lt-u32 cur lim then
+  if cur < lim then
     let
       alt-nid = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
       body-nid =
-        if eq-u8 (anf-slab-tag slab alt-nid) anf-tag-alt then AnfNodeId (anf-slab-a slab alt-nid)
+        if anf-slab-tag slab alt-nid == anf-tag-alt then AnfNodeId (anf-slab-a slab alt-nid)
         else alt-nid
     in anf-arm-has-reuse-alloc slab arity body-nid || anf-alts-have-reuse-alloc slab arity (wrapping-add-u32 cur 1) lim
   else False
@@ -189,7 +177,7 @@ anf-alts-have-reuse-alloc slab arity cur lim =
 #[diverges]
 anf-arm-has-reuse-alloc: AnfSlab -> U16 -> AnfNodeId -> Bool
 anf-arm-has-reuse-alloc slab arity nid =
-  if eq-u16 arity 0 then False
+  if arity == 0 then False
   else
     let
       tag = anf-slab-tag slab nid
@@ -197,31 +185,31 @@ anf-arm-has-reuse-alloc slab arity nid =
       b = anf-slab-b slab nid
       ext = anf-slab-extra slab nid
       aux = anf-slab-aux slab nid
-    in if eq-u8 tag anf-tag-let && ne-u32 aux no-local-u32 then
+    in if tag == anf-tag-let && aux /= no-local-u32 then
       anf-arm-has-reuse-alloc slab arity (AnfNodeId a)
         || anf-arm-has-reuse-alloc slab arity (AnfNodeId b)
-    else if eq-u8 tag anf-tag-if && eq-u32 aux 0 then
+    else if tag == anf-tag-if && aux == 0 then
       anf-arm-has-reuse-alloc slab arity (AnfNodeId b)
         || anf-arm-has-reuse-alloc slab arity (AnfNodeId ext)
-    else if eq-u8 tag anf-tag-switch && eq-u32 aux 0 then
+    else if tag == anf-tag-switch && aux == 0 then
       anf-alts-have-reuse-alloc slab arity b (wrapping-add-u32 b ext)
-    else if eq-u8 tag anf-tag-ctor then
-      eq-u16 (anf-slab-arity slab nid) arity
+    else if tag == anf-tag-ctor then
+      anf-slab-arity slab nid == arity
     else False
 
 #[diverges]
-anf-alts-have-branch-reuse: AnfSlab -> U32 -> U16 -> U32 -> U32 -> Bool
+anf-alts-have-branch-reuse: AnfSlab -> LocalId -> U16 -> U32 -> U32 -> Bool
 anf-alts-have-branch-reuse slab sid arity cur lim =
-  if lt-u32 cur lim then
+  if cur < lim then
     let
       alt-nid = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
       hit =
-        if eq-u8 (anf-slab-tag slab alt-nid) anf-tag-alt then
+        if anf-slab-tag slab alt-nid == anf-tag-alt then
           let
             b = anf-slab-b slab alt-nid
             ext = anf-slab-extra slab alt-nid
             body = AnfNodeId (anf-slab-a slab alt-nid)
-          in bool/not (extra-range-contains-u32 slab.anf-extra-pool b (wrapping-add-u32 b ext) sid)
+          in bool/not (extra-range-contains-u32 slab.anf-extra-pool b (wrapping-add-u32 b ext) (local-id-raw sid))
             && ((bool/not (anf-uses-local slab sid body) && anf-arm-has-reuse-alloc slab arity body)
                 || anf-arm-has-branch-reuse slab sid arity body)
         else False
@@ -229,9 +217,9 @@ anf-alts-have-branch-reuse slab sid arity cur lim =
   else False
 
 #[diverges]
-anf-arm-has-branch-reuse: AnfSlab -> U32 -> U16 -> AnfNodeId -> Bool
+anf-arm-has-branch-reuse: AnfSlab -> LocalId -> U16 -> AnfNodeId -> Bool
 anf-arm-has-branch-reuse slab sid arity nid =
-  if eq-u16 arity 0 then False
+  if arity == 0 then False
   else
     let
       tag = anf-slab-tag slab nid
@@ -239,7 +227,7 @@ anf-arm-has-branch-reuse slab sid arity nid =
       b = anf-slab-b slab nid
       ext = anf-slab-extra slab nid
       aux = anf-slab-aux slab nid
-    in if eq-u8 tag anf-tag-if && eq-u32 aux 0 then
+    in if tag == anf-tag-if && aux == 0 then
       let
         cond = AnfNodeId a
         yes = AnfNodeId b
@@ -249,32 +237,32 @@ anf-arm-has-branch-reuse slab sid arity nid =
             || (bool/not (anf-uses-local slab sid no) && anf-arm-has-reuse-alloc slab arity no)
             || anf-arm-has-branch-reuse slab sid arity yes
             || anf-arm-has-branch-reuse slab sid arity no)
-    else if eq-u8 tag anf-tag-switch && eq-u32 aux 0 then
+    else if tag == anf-tag-switch && aux == 0 then
       bool/not (anf-uses-local slab sid (AnfNodeId a))
         && anf-alts-have-branch-reuse slab sid arity b (wrapping-add-u32 b ext)
-    else if eq-u8 tag anf-tag-let && ne-u32 aux no-local-u32 then
+    else if tag == anf-tag-let && aux /= no-local-u32 then
       let
         rhs = AnfNodeId a
         body = AnfNodeId b
-      in ne-u32 aux sid
+      in LocalId aux /= sid
         && bool/not (anf-uses-local slab sid rhs)
         && ((bool/not (anf-uses-local slab sid body) && anf-arm-has-reuse-alloc slab arity body)
             || anf-arm-has-branch-reuse slab sid arity body)
     else False
 
 #[diverges]
-anf-case-has-reusable-arm: AnfSlab -> U32 -> U32 -> U32 -> Bool
+anf-case-has-reusable-arm: AnfSlab -> LocalId -> U32 -> U32 -> Bool
 anf-case-has-reusable-arm slab sid cur lim =
-  if lt-u32 cur lim then
+  if cur < lim then
     let
       alt-nid = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
       hit =
-        if eq-u8 (anf-slab-tag slab alt-nid) anf-tag-alt
-          && ne-u8 (bit-and-u8 (anf-slab-flags slab alt-nid) anf-alt-is-ctor) 0 then
+        if anf-slab-tag slab alt-nid == anf-tag-alt
+          && ((anf-slab-flags slab alt-nid) & anf-alt-is-ctor) /= 0 then
           let
             n = anf-slab-arity slab alt-nid
             body = AnfNodeId (anf-slab-a slab alt-nid)
-          in gt-u16 n 0
+          in n > 0
             && ((bool/not (anf-uses-local slab sid body) && anf-arm-has-reuse-alloc slab n body)
                 || anf-arm-has-branch-reuse slab sid n body)
         else False
@@ -282,18 +270,18 @@ anf-case-has-reusable-arm slab sid cur lim =
   else False
 
 #[diverges]
-collect-reuse-alts-anf: AnfSlab -> TypePool -> TypeId -> List (U32, U32) -> U32 -> U32 -> U64 -> U64
+collect-reuse-alts-anf: AnfSlab -> TypePool -> TypeId -> List ParamBinding -> U32 -> U32 -> ParamMask -> ParamMask
 collect-reuse-alts-anf slab tpool ret-tid pids cur lim acc =
-  if lt-u32 cur lim then
+  if cur < lim then
     let
       alt-nid = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
-      body = if eq-u8 (anf-slab-tag slab alt-nid) anf-tag-alt then AnfNodeId (anf-slab-a slab alt-nid) else alt-nid
+      body = if anf-slab-tag slab alt-nid == anf-tag-alt then AnfNodeId (anf-slab-a slab alt-nid) else alt-nid
       acc1 = collect-reuse-node-anf slab tpool ret-tid pids body acc
     in collect-reuse-alts-anf slab tpool ret-tid pids (wrapping-add-u32 cur 1) lim acc1
   else acc
 
 #[diverges]
-collect-reuse-node-anf: AnfSlab -> TypePool -> TypeId -> List (U32, U32) -> AnfNodeId -> U64 -> U64
+collect-reuse-node-anf: AnfSlab -> TypePool -> TypeId -> List ParamBinding -> AnfNodeId -> ParamMask -> ParamMask
 collect-reuse-node-anf slab tpool ret-tid pids nid acc =
   let
     tag = anf-slab-tag slab nid
@@ -301,7 +289,7 @@ collect-reuse-node-anf slab tpool ret-tid pids nid acc =
     b = anf-slab-b slab nid
     ext = anf-slab-extra slab nid
     aux = anf-slab-aux slab nid
-  in if eq-u8 tag anf-tag-switch && eq-u32 aux 0 then
+  in if tag == anf-tag-switch && aux == 0 then
     let
       scrut = AnfNodeId a
       lim = wrapping-add-u32 b ext
@@ -310,64 +298,64 @@ collect-reuse-node-anf slab tpool ret-tid pids nid acc =
           Some pidx ->
             if type-pool-same-head tpool (anf-slab-type slab scrut) ret-tid
               && anf-case-has-reusable-arm slab sid b lim then
-              mask-set-bit acc pidx
+              param-mask-set acc pidx
             else acc
           None -> acc
         None -> collect-reuse-node-anf slab tpool ret-tid pids scrut acc
     in collect-reuse-alts-anf slab tpool ret-tid pids b lim acc1
-  else if eq-u8 tag anf-tag-let && ne-u32 aux no-local-u32 then
+  else if tag == anf-tag-let && aux /= no-local-u32 then
     let
       rhs = AnfNodeId a
       acc1 = collect-reuse-node-anf slab tpool ret-tid pids rhs acc
       pids2 = case anf-plain-local-var slab rhs of
         Some src -> case lookup-pid src pids of
-          Some pidx -> Cons (aux, pidx) pids
+          Some pidx -> Cons (ParamBinding (LocalId aux) pidx) pids
           None -> pids
         None -> pids
     in collect-reuse-node-anf slab tpool ret-tid pids2 (AnfNodeId b) acc1
-  else if eq-u8 tag anf-tag-if then
+  else if tag == anf-tag-if then
     let
       a1 = collect-reuse-node-anf slab tpool ret-tid pids (AnfNodeId a) acc
       a2 = collect-reuse-node-anf slab tpool ret-tid pids (AnfNodeId b) a1
-    in if eq-u32 aux 1 then a2
+    in if aux == 1 then a2
     else collect-reuse-node-anf slab tpool ret-tid pids (AnfNodeId ext) a2
   else acc
 
-collect-reuse-clauses-anf: AnfSlab -> TypePool -> U32 -> U32 -> U64 -> U64
+collect-reuse-clauses-anf: AnfSlab -> TypePool -> U32 -> U32 -> ParamMask -> ParamMask
 collect-reuse-clauses-anf slab tpool cur lim acc =
-  if lt-u32 cur lim then
+  if cur < lim then
     case anf-slab-clause slab (ClauseId cur) of
       None -> collect-reuse-clauses-anf slab tpool (wrapping-add-u32 cur 1) lim acc
       Some crow ->
         let
-          pids = clause-all-pids slab.anf-extra-pool crow.acl-param-start 0 crow.acl-param-count Nil
+          pids = clause-all-pids slab.anf-extra-pool crow.acl-param-start (ParamIdx 0) crow.acl-param-count Nil
           acc1 = collect-reuse-node-anf slab tpool (TypeId crow.acl-body-type) pids (AnfNodeId crow.acl-body-root) acc
         in collect-reuse-clauses-anf slab tpool (wrapping-add-u32 cur 1) lim acc1
   else acc
 
-anf-reuse-scrutinee-mask: AnfSlab -> TypePool -> AnfDefRow -> U64
+anf-reuse-scrutinee-mask: AnfSlab -> TypePool -> AnfDefRow -> ParamMask
 anf-reuse-scrutinee-mask slab tpool drow =
   let clen = wrapping-u64-to-u32 (u16-to-u64 (unpack-def-clause-len drow))
-  in collect-reuse-clauses-anf slab tpool drow.adef-clause-start (wrapping-add-u32 drow.adef-clause-start clen) 0
+  in collect-reuse-clauses-anf slab tpool drow.adef-clause-start (wrapping-add-u32 drow.adef-clause-start clen) param-mask-empty
 
 -- ------------------------------------------------------------------
 -- Imported Call Borrow & Non-Escape Mask Lookup
 -- ------------------------------------------------------------------
 
-lookup-imported-exact-u64: SymPool -> U32 -> U16 -> HashMap String (List Bool) -> Option U64
-lookup-imported-exact-u64 syms name-sym n-args table =
-  if eq-u32 name-sym sym-raw-none then None
+lookup-imported-exact-mask: SymPool -> U32 -> U16 -> HashMap String (List Bool) -> Option ParamMask
+lookup-imported-exact-mask syms name-sym n-args table =
+  if name-sym == sym-raw-none then None
   else
     let name = sym-pool-resolve-u32 syms name-sym
     in case hash-map/lookup name table of
       Some mask ->
         let (mlen, bits) = bool-list-to-mask mask
-        in if eq-u16 mlen n-args then Some bits else None
+        in if mlen == n-args then Some bits else None
       None -> None
 
-lookup-imported-ev-u64: SymPool -> U32 -> U16 -> U16 -> HashMap String (List Bool) -> Option U64
-lookup-imported-ev-u64 syms name-sym n-ev n-args table =
-  if eq-u32 name-sym sym-raw-none then None
+lookup-imported-ev-mask: SymPool -> U32 -> U16 -> U16 -> HashMap String (List Bool) -> Option ParamMask
+lookup-imported-ev-mask syms name-sym n-ev n-args table =
+  if name-sym == sym-raw-none then None
   else
     let
       name = sym-pool-resolve-u32 syms name-sym
@@ -375,13 +363,13 @@ lookup-imported-ev-u64 syms name-sym n-ev n-args table =
     in case hash-map/lookup name table of
       Some full ->
         let (flen, _) = bool-list-to-mask full
-        in if eq-u16 flen want then
+        in if flen == want then
           let (_, dropped-bits) = bool-list-to-mask (drop-u16 n-ev full)
           in Some dropped-bits
         else None
       None -> None
 
-anf-lookup-imported-call-mask: AnfSlab -> SymPool -> AnfNodeId -> U16 -> ImportedBorrows -> Option U64
+anf-lookup-imported-call-mask: AnfSlab -> SymPool -> AnfNodeId -> U16 -> ImportedBorrows -> Option ParamMask
 anf-lookup-imported-call-mask slab syms head-nid n-args imported =
   let
     tag = anf-slab-tag slab head-nid
@@ -390,60 +378,98 @@ anf-lookup-imported-call-mask slab syms head-nid n-args imported =
     b = anf-slab-b slab head-nid
     ext = anf-slab-extra slab head-nid
     n-ev = anf-slab-arity slab head-nid
-  in if ne-u8 tag anf-tag-global || ne-u8 (bit-and-u8 hflags anf-gflag-foreign) 0 then
+  in if tag /= anf-tag-global || (hflags & anf-gflag-foreign) /= 0 then
     None
-  else if ne-u8 (bit-and-u8 hflags anf-gflag-method) 0 then
-    lookup-imported-ev-u64 syms b n-ev n-args imported.imported-methods
-  else if ne-u8 (bit-and-u8 hflags anf-gflag-qualified) 0 then
-    if ne-u32 b sym-raw-none && eq-u32 ext (wrapping-u64-to-u32 (u16-to-u64 n-args)) then
-      case lookup-imported-exact-u64 syms b n-args imported.imported-fns of
+  else if (hflags & anf-gflag-method) /= 0 then
+    lookup-imported-ev-mask syms b n-ev n-args imported.imported-methods
+  else if (hflags & anf-gflag-qualified) /= 0 then
+    if b /= sym-raw-none && ext == wrapping-u64-to-u32 (u16-to-u64 n-args) then
+      case lookup-imported-exact-mask syms b n-args imported.imported-fns of
         Some m -> Some m
-        None -> lookup-imported-ev-u64 syms a n-ev n-args imported.imported-fns
+        None -> lookup-imported-ev-mask syms a n-ev n-args imported.imported-fns
     else
-      lookup-imported-ev-u64 syms a n-ev n-args imported.imported-fns
+      lookup-imported-ev-mask syms a n-ev n-args imported.imported-fns
   else
-    lookup-imported-exact-u64 syms a n-args imported.imported-fns
+    lookup-imported-exact-mask syms a n-args imported.imported-fns
 
-anf-imported-frame-masks: SymPool -> U32 -> U16 -> ImportedBorrows -> (Option U64, Option U64)
+anf-imported-frame-masks: SymPool -> U32 -> U16 -> ImportedBorrows -> (Option ParamMask, Option ParamMask)
 anf-imported-frame-masks syms name-sym n-args imported =
-  case lookup-imported-exact-u64 syms name-sym n-args imported.imported-non-escape of
+  case lookup-imported-exact-mask syms name-sym n-args imported.imported-non-escape of
     None -> (None, None)
-    Some ne-bits ->
+    Some ne-mask ->
       let
-        lent-bits = case lookup-imported-exact-u64 syms name-sym n-args imported.imported-fns of
+        lent-mask = case lookup-imported-exact-mask syms name-sym n-args imported.imported-fns of
           Some lb -> lb
-          None -> 0
-        bm = bit-and-u64 ne-bits lent-bits
-        cm = bit-and-u64 ne-bits (bit-not-u64 lent-bits)
-      in (if ne-u64 bm 0 then Some bm else None, if ne-u64 cm 0 then Some cm else None)
+          None -> param-mask-empty
+        bm = param-mask-intersect ne-mask lent-mask
+        cm = param-mask-clear-bits ne-mask lent-mask
+      in (if param-mask-is-empty bm then None else Some bm, if param-mask-is-empty cm then None else Some cm)
 
 -- ------------------------------------------------------------------
--- Ownership worklists
+-- Ownership worklists & shared helpers
 -- ------------------------------------------------------------------
 
 enqueue-def-ids: List U32 -> List U32 -> PackedCol DefId U8 -> (List U32, PackedCol DefId U8)
 enqueue-def-ids dids queue in-q = case dids of
   Nil -> (queue, in-q)
   Cons did rest ->
-    if ne-u8 (pcol-get-or 0 in-q (DefId did)) 0 then
+    if pcol-get-or 0 in-q (DefId did) /= 0 then
       enqueue-def-ids rest queue in-q
     else
       enqueue-def-ids rest (Cons did queue) (pcol-put in-q (DefId did) 1)
 
 def-first-clause-arity: AnfSlab -> AnfDefRow -> U16
 def-first-clause-arity slab drow =
-  if eq-u16 (unpack-def-clause-len drow) 0 then 0
+  if unpack-def-clause-len drow == 0 then 0
   else case anf-slab-clause slab (ClauseId drow.adef-clause-start) of
     Some crow -> wrapping-u64-to-u16 (u32-to-u64 crow.acl-param-count)
     None -> unpack-def-arity drow
+
+zero-def-masks: U32 -> U32 -> (ColBuilder DefId ParamMask) %1 -> PackedCol DefId ParamMask
+zero-def-masks cur lim col =
+  if cur < lim then
+    let col1 = cbuild-push-only col param-mask-empty
+    in zero-def-masks (wrapping-add-u32 cur 1) lim col1
+  else cbuild-to-packed col
+
+all-zero-masks: AnfSlab -> PackedCol DefId ParamMask
+all-zero-masks slab =
+  let n = anf-slab-def-count slab
+  in zero-def-masks 0 n (cbuild-with-capacity (if n == 0 then 4 else u32-to-u64 n))
+
+materialize-mask-map: U32 -> U32 -> AnfSlab -> SymPool -> PackedCol DefId U16 -> PackedCol DefId ParamMask -> HashMap String (List Bool) -> HashMap String (List Bool)
+materialize-mask-map cur lim slab syms arities masks out =
+  if cur < lim then
+    let
+      m = pcol-get-or param-mask-empty masks (DefId cur)
+      ar = pcol-get-or 0 arities (DefId cur)
+      out1 =
+        if bool/not (param-mask-is-empty m) && ar > 0 then
+          case anf-slab-def slab (DefId cur) of
+            Some drow ->
+              hash-map/insert (sym-pool-resolve-u32 syms drow.adef-name-sym) (mask-to-bool-list ar m) out
+            None -> out
+        else out
+    in materialize-mask-map (wrapping-add-u32 cur 1) lim slab syms arities masks out1
+  else out
 
 -- ------------------------------------------------------------------
 -- 2. Borrowed Parameter Inference (`#b`) over `AnfSlab`
 -- ------------------------------------------------------------------
 
+data BorrowEnv = {
+  b-slab: AnfSlab,
+  b-syms: SymPool,
+  b-sym-to-def: PackedCol SymId U32,
+  b-rev-callers: CallerIndex,
+  b-elig: PackedCol DefId U8,
+  b-arities: PackedCol DefId U16,
+  b-imported: ImportedBorrows,
+}
+
 count-tail-groups-anf: U32 -> U32 -> AnfSlab -> SymPool -> HashMap String (Nat, Nat) -> HashMap String Nat -> HashMap String Nat
 count-tail-groups-anf cur lim slab syms tail-groups counts =
-  if lt-u32 cur lim then
+  if cur < lim then
     let
       next = case anf-slab-def slab (DefId cur) of
         None -> counts
@@ -466,235 +492,247 @@ in-multi-tail-group-anf name tail-groups counts = case hash-map/lookup name tail
     None -> False
   None -> False
 
-check-self-tail-args-anf: AnfSlab -> SymPool -> U32 -> U32 -> U32 -> U64 -> DenseBitSet -> U64 -> U64
+check-self-tail-args-anf: AnfSlab -> SymPool -> U32 -> U32 -> U32 -> ParamMask -> DenseBitSet -> ParamMask -> ParamMask
 check-self-tail-args-anf slab syms args-start idx count self-mask bvars owned =
-  if lt-u32 idx count then
+  if idx < count then
     let
       arg-nid = AnfNodeId (extra-u32 slab.anf-extra-pool (wrapping-add-u32 args-start idx))
+      pidx = ParamIdx idx
       owned1 =
-        if mask-test-bit self-mask idx && bool/not (anf-is-safe-loop-arg slab syms bvars arg-nid) then
-          mask-set-bit owned idx
+        if param-mask-test self-mask pidx && bool/not (anf-is-safe-loop-arg slab syms bvars arg-nid) then
+          param-mask-set owned pidx
         else owned
     in check-self-tail-args-anf slab syms args-start (wrapping-add-u32 idx 1) count self-mask bvars owned1
   else owned
 
 #[diverges]
-borrow-analyze-range: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U8 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> U32 -> U16 -> U64 -> List (U32, U32) -> DenseBitSet -> U32 -> U32 -> U64 -> U64
-borrow-analyze-range slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars cur lim owned =
-  if lt-u32 cur lim then
+borrow-analyze-range: (env: Read BorrowEnv) => PackedCol DefId ParamMask -> U32 -> U16 -> ParamMask -> List ParamBinding -> DenseBitSet -> U32 -> U32 -> ParamMask -> ParamMask
+borrow-analyze-range masks self-sym self-arity self-mask pids bvars cur lim owned =
+  if cur < lim then
     let
-      child = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
-      o1 = borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars child owned
-    in borrow-analyze-range slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars (wrapping-add-u32 cur 1) lim o1
+      e = ask
+      child = AnfNodeId (extra-u32 e.b-slab.anf-extra-pool cur)
+      o1 = borrow-analyze-node masks self-sym self-arity self-mask False pids bvars child owned
+    in borrow-analyze-range masks self-sym self-arity self-mask pids bvars (wrapping-add-u32 cur 1) lim o1
   else owned
 
 #[diverges]
-borrow-analyze-readonly-args: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U8 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> U32 -> U16 -> U64 -> List (U32, U32) -> DenseBitSet -> U32 -> U32 -> U64 -> U64
-borrow-analyze-readonly-args slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars cur lim owned =
-  if lt-u32 cur lim then
+borrow-analyze-readonly-args: (env: Read BorrowEnv) => PackedCol DefId ParamMask -> U32 -> U16 -> ParamMask -> List ParamBinding -> DenseBitSet -> U32 -> U32 -> ParamMask -> ParamMask
+borrow-analyze-readonly-args masks self-sym self-arity self-mask pids bvars cur lim owned =
+  if cur < lim then
     let
-      arg = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
-      o1 = case anf-borrowed-arg-var slab syms arg of
+      e = ask
+      arg = AnfNodeId (extra-u32 e.b-slab.anf-extra-pool cur)
+      o1 = case anf-borrowed-arg-var e.b-slab e.b-syms arg of
         Some _ -> owned
-        None -> borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars arg owned
-    in borrow-analyze-readonly-args slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars (wrapping-add-u32 cur 1) lim o1
+        None -> borrow-analyze-node masks self-sym self-arity self-mask False pids bvars arg owned
+    in borrow-analyze-readonly-args masks self-sym self-arity self-mask pids bvars (wrapping-add-u32 cur 1) lim o1
   else owned
 
 #[diverges]
-borrow-analyze-call-args: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U8 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> U32 -> U16 -> U64 -> List (U32, U32) -> DenseBitSet -> U32 -> U32 -> U32 -> U64 -> U64 -> U64
-borrow-analyze-call-args slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars args-start idx count callee-mask owned =
-  if lt-u32 idx count then
+borrow-analyze-call-args: (env: Read BorrowEnv) => PackedCol DefId ParamMask -> U32 -> U16 -> ParamMask -> List ParamBinding -> DenseBitSet -> U32 -> U32 -> U32 -> ParamMask -> ParamMask -> ParamMask
+borrow-analyze-call-args masks self-sym self-arity self-mask pids bvars args-start idx count callee-mask owned =
+  if idx < count then
     let
-      arg = AnfNodeId (extra-u32 slab.anf-extra-pool (wrapping-add-u32 args-start idx))
+      e = ask
+      arg = AnfNodeId (extra-u32 e.b-slab.anf-extra-pool (wrapping-add-u32 args-start idx))
       o1 =
-        if mask-test-bit callee-mask idx then
-          case anf-borrowed-arg-var slab syms arg of
+        if param-mask-test callee-mask (ParamIdx idx) then
+          case anf-borrowed-arg-var e.b-slab e.b-syms arg of
             Some _ -> owned
-            None -> case anf-closure-env-var slab syms arg of
+            None -> case anf-closure-env-var e.b-slab e.b-syms arg of
               Some _ -> owned
-              None -> borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars arg owned
+              None -> borrow-analyze-node masks self-sym self-arity self-mask False pids bvars arg owned
         else
-          borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars arg owned
-    in borrow-analyze-call-args slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars args-start (wrapping-add-u32 idx 1) count callee-mask o1
+          borrow-analyze-node masks self-sym self-arity self-mask False pids bvars arg owned
+    in borrow-analyze-call-args masks self-sym self-arity self-mask pids bvars args-start (wrapping-add-u32 idx 1) count callee-mask o1
   else owned
 
 #[diverges]
-borrow-analyze-alts: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U8 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> U32 -> U16 -> U64 -> Bool -> List (U32, U32) -> DenseBitSet -> Option U32 -> Bool -> U32 -> U32 -> U64 -> U64
-borrow-analyze-alts slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail pids bvars scrut-param scrut-borrowed cur lim owned =
-  if lt-u32 cur lim then
+borrow-analyze-alts: (env: Read BorrowEnv) => PackedCol DefId ParamMask -> U32 -> U16 -> ParamMask -> Bool -> List ParamBinding -> DenseBitSet -> Option ParamIdx -> Bool -> U32 -> U32 -> ParamMask -> ParamMask
+borrow-analyze-alts masks self-sym self-arity self-mask in-tail pids bvars scrut-param scrut-borrowed cur lim owned =
+  if cur < lim then
     let
+      e = ask
+      slab = e.b-slab
       alt-nid = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
       o1 =
-        if eq-u8 (anf-slab-tag slab alt-nid) anf-tag-alt then
+        if anf-slab-tag slab alt-nid == anf-tag-alt then
           let
             aflags = anf-slab-flags slab alt-nid
             top-var = anf-slab-aux slab alt-nid
             bstart = anf-slab-b slab alt-nid
             blen = anf-slab-extra slab alt-nid
-            is-alias = ne-u8 (bit-and-u8 aflags (bit-or-u8 anf-alt-is-pvar anf-alt-is-pas)) 0
+            is-alias = (aflags & ((anf-alt-is-pvar | anf-alt-is-pas))) /= 0
             pids1 = filter-pids-in-extra slab.anf-extra-pool bstart blen pids
             pids2 = case scrut-param of
-              Some pidx | is-alias && ne-u32 top-var no-local-u32 -> Cons (top-var, pidx) pids1
+              Some pidx | is-alias && LocalId top-var /= no-local -> Cons (ParamBinding (LocalId top-var) pidx) pids1
               _ -> pids1
             bvars2 = if scrut-borrowed then bitset-add-extra-range slab.anf-extra-pool bstart (wrapping-add-u32 bstart blen) bvars else bvars
-          in borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail pids2 bvars2 (AnfNodeId (anf-slab-a slab alt-nid)) owned
+          in borrow-analyze-node masks self-sym self-arity self-mask in-tail pids2 bvars2 (AnfNodeId (anf-slab-a slab alt-nid)) owned
         else
-          borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail pids bvars alt-nid owned
-    in borrow-analyze-alts slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail pids bvars scrut-param scrut-borrowed (wrapping-add-u32 cur 1) lim o1
+          borrow-analyze-node masks self-sym self-arity self-mask in-tail pids bvars alt-nid owned
+    in borrow-analyze-alts masks self-sym self-arity self-mask in-tail pids bvars scrut-param scrut-borrowed (wrapping-add-u32 cur 1) lim o1
   else owned
 
 #[diverges]
-borrow-analyze-node: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U8 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> U32 -> U16 -> U64 -> Bool -> List (U32, U32) -> DenseBitSet -> AnfNodeId -> U64 -> U64
-borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail pids bvars nid owned =
+borrow-analyze-node: (env: Read BorrowEnv) => PackedCol DefId ParamMask -> U32 -> U16 -> ParamMask -> Bool -> List ParamBinding -> DenseBitSet -> AnfNodeId -> ParamMask -> ParamMask
+borrow-analyze-node masks self-sym self-arity self-mask in-tail pids bvars nid owned =
   let
+    e = ask
+    slab = e.b-slab
+    syms = e.b-syms
     tag = anf-slab-tag slab nid
     a = anf-slab-a slab nid
     b = anf-slab-b slab nid
     ext = anf-slab-extra slab nid
     aux = anf-slab-aux slab nid
-  in if eq-u8 tag anf-tag-local then
-    case lookup-pid a pids of
-      Some pidx -> mask-set-bit owned pidx
+  in if tag == anf-tag-local then
+    case lookup-pid (LocalId a) pids of
+      Some pidx -> param-mask-set owned pidx
       None -> owned
-  else if eq-u8 tag anf-tag-lit || eq-u8 tag anf-tag-global then
+  else if tag == anf-tag-lit || tag == anf-tag-global then
     owned
-  else if eq-u8 tag anf-tag-if then
-    let o1 = borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars (AnfNodeId a) owned
-    in if eq-u32 aux 1 then
-      borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail pids bvars (AnfNodeId b) o1
+  else if tag == anf-tag-if then
+    let o1 = borrow-analyze-node masks self-sym self-arity self-mask False pids bvars (AnfNodeId a) owned
+    in if aux == 1 then
+      borrow-analyze-node masks self-sym self-arity self-mask in-tail pids bvars (AnfNodeId b) o1
     else
-      let o2 = borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail pids bvars (AnfNodeId b) o1
-      in borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail pids bvars (AnfNodeId ext) o2
-  else if eq-u8 tag anf-tag-let then
-    if eq-u32 aux no-local-u32 then
-      let o1 = borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars (AnfNodeId a) owned
-      in borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars (AnfNodeId b) o1
+      let o2 = borrow-analyze-node masks self-sym self-arity self-mask in-tail pids bvars (AnfNodeId b) o1
+      in borrow-analyze-node masks self-sym self-arity self-mask in-tail pids bvars (AnfNodeId ext) o2
+  else if tag == anf-tag-let then
+    if aux == no-local-u32 then
+      let o1 = borrow-analyze-node masks self-sym self-arity self-mask False pids bvars (AnfNodeId a) owned
+      in borrow-analyze-node masks self-sym self-arity self-mask False pids bvars (AnfNodeId b) o1
     else
-      let rhs = AnfNodeId a
+      let
+        rhs = AnfNodeId a
+        bound = LocalId aux
       in case anf-plain-local-var slab rhs of
         Some src-id ->
           let
-            pids1 = filter-pid-u32 aux pids
+            pids1 = filter-pid bound pids
             pids2 = case lookup-pid src-id pids of
-              Some pidx -> Cons (aux, pidx) pids1
+              Some pidx -> Cons (ParamBinding bound pidx) pids1
               None -> pids1
-            bvars2 = if bitset-test bvars (u32-to-u64 src-id) then bitset-set bvars (u32-to-u64 aux) else bvars
-          in borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail pids2 bvars2 (AnfNodeId b) owned
+            bvars2 = if bitset-test bvars (u32-to-u64 (local-id-raw src-id)) then bitset-set bvars (u32-to-u64 aux) else bvars
+          in borrow-analyze-node masks self-sym self-arity self-mask in-tail pids2 bvars2 (AnfNodeId b) owned
         None ->
-          let o1 = borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars rhs owned
-          in borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail (filter-pid-u32 aux pids) bvars (AnfNodeId b) o1
-  else if eq-u8 tag anf-tag-switch then
-    if eq-u32 aux 1 then
-      borrow-analyze-range slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars b (wrapping-add-u32 b ext) owned
+          let o1 = borrow-analyze-node masks self-sym self-arity self-mask False pids bvars rhs owned
+          in borrow-analyze-node masks self-sym self-arity self-mask in-tail (filter-pid bound pids) bvars (AnfNodeId b) o1
+  else if tag == anf-tag-switch then
+    if aux == 1 then
+      borrow-analyze-range masks self-sym self-arity self-mask pids bvars b (wrapping-add-u32 b ext) owned
     else
       let scrut = AnfNodeId a
       in case anf-plain-local-var slab scrut of
         Some sid ->
-          borrow-analyze-alts slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail pids bvars (lookup-pid sid pids) (bitset-test bvars (u32-to-u64 sid)) b (wrapping-add-u32 b ext) owned
+          borrow-analyze-alts masks self-sym self-arity self-mask in-tail pids bvars (lookup-pid sid pids) (bitset-test bvars (u32-to-u64 (local-id-raw sid))) b (wrapping-add-u32 b ext) owned
         None ->
-          let o1 = borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars scrut owned
-          in borrow-analyze-alts slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask in-tail pids bvars None False b (wrapping-add-u32 b ext) o1
-  else if eq-u8 tag anf-tag-app then
+          let o1 = borrow-analyze-node masks self-sym self-arity self-mask False pids bvars scrut owned
+          in borrow-analyze-alts masks self-sym self-arity self-mask in-tail pids bvars None False b (wrapping-add-u32 b ext) o1
+  else if tag == anf-tag-app then
     let
       head = AnfNodeId a
       htag = anf-slab-tag slab head
       hflags = anf-slab-flags slab head
       n-args = anf-slab-arity slab nid
       args-lim = wrapping-add-u32 b ext
-      is-plain-head = eq-u8 htag anf-tag-global && is-plain-cuse-flags hflags
+      is-plain-head = htag == anf-tag-global && is-plain-cuse-flags hflags
       callee-sym = anf-slab-a slab head
       o0 =
-        if in-tail && is-plain-head && eq-u32 callee-sym self-sym && eq-u16 n-args self-arity then
+        if in-tail && is-plain-head && callee-sym == self-sym && n-args == self-arity then
           check-self-tail-args-anf slab syms b 0 ext self-mask bvars owned
         else owned
     in if is-plain-head then
       if sym-pool-has-flag-u32 syms callee-sym sflag-readonly-builtin then
-        borrow-analyze-readonly-args slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars b args-lim o0
+        borrow-analyze-readonly-args masks self-sym self-arity self-mask pids bvars b args-lim o0
       else
         let
-          cdid = lookup-sym-def sym-to-def callee-sym
+          cdid = lookup-sym-def e.b-sym-to-def callee-sym
           local-opt =
-            if ne-u32 cdid no-local-u32
-              && ne-u8 (pcol-get-or 0 elig (DefId cdid)) 0
-              && eq-u16 (pcol-get-or 0 arities (DefId cdid)) n-args then
-              Some (pcol-get-or 0 masks (DefId cdid))
+            if cdid /= no-local-u32
+              && pcol-get-or 0 e.b-elig (DefId cdid) /= 0
+              && pcol-get-or 0 e.b-arities (DefId cdid) == n-args then
+              Some (pcol-get-or param-mask-empty masks (DefId cdid))
             else None
           mask-opt = case local-opt of
             Some m -> Some m
-            None -> anf-lookup-imported-call-mask slab syms head n-args imported
+            None -> anf-lookup-imported-call-mask slab syms head n-args e.b-imported
         in case mask-opt of
           Some cmask ->
-            borrow-analyze-call-args slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars b 0 ext cmask o0
+            borrow-analyze-call-args masks self-sym self-arity self-mask pids bvars b 0 ext cmask o0
           None ->
-            borrow-analyze-range slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars b args-lim o0
-    else if eq-u8 htag anf-tag-global && eq-u8 (bit-and-u8 hflags anf-gflag-foreign) 0 then
-      case anf-lookup-imported-call-mask slab syms head n-args imported of
+            borrow-analyze-range masks self-sym self-arity self-mask pids bvars b args-lim o0
+    else if htag == anf-tag-global && (hflags & anf-gflag-foreign) == 0 then
+      case anf-lookup-imported-call-mask slab syms head n-args e.b-imported of
         Some cmask ->
-          borrow-analyze-call-args slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars b 0 ext cmask o0
+          borrow-analyze-call-args masks self-sym self-arity self-mask pids bvars b 0 ext cmask o0
         None ->
-          borrow-analyze-range slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars b args-lim o0
+          borrow-analyze-range masks self-sym self-arity self-mask pids bvars b args-lim o0
     else
-      let o1 = borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars head o0
-      in borrow-analyze-range slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars b args-lim o1
-  else if eq-u8 tag anf-tag-prim then
+      let o1 = borrow-analyze-node masks self-sym self-arity self-mask False pids bvars head o0
+      in borrow-analyze-range masks self-sym self-arity self-mask pids bvars b args-lim o1
+  else if tag == anf-tag-prim then
     let n-args = anf-slab-arity slab nid
-    in if gt-u16 n-args 0 && sym-pool-has-flag-u32 syms a sflag-closure-inspect then
+    in if n-args > 0 && sym-pool-has-flag-u32 syms a sflag-closure-inspect then
       let
         arg0 = AnfNodeId (extra-u32 slab.anf-extra-pool b)
         o1 = case anf-plain-local-var slab arg0 of
           Some _ -> owned
-          None -> borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars arg0 owned
-      in borrow-analyze-range slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars (wrapping-add-u32 b 1) (wrapping-add-u32 b ext) o1
-    else if eq-u16 n-args 1 && sym-pool-has-flag-u32 syms a sflag-auto-borrow then
+          None -> borrow-analyze-node masks self-sym self-arity self-mask False pids bvars arg0 owned
+      in borrow-analyze-range masks self-sym self-arity self-mask pids bvars (wrapping-add-u32 b 1) (wrapping-add-u32 b ext) o1
+    else if n-args == 1 && sym-pool-has-flag-u32 syms a sflag-auto-borrow then
       let arg0 = AnfNodeId (extra-u32 slab.anf-extra-pool b)
       in case anf-plain-local-var slab arg0 of
         Some _ -> owned
-        None -> borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars arg0 owned
+        None -> borrow-analyze-node masks self-sym self-arity self-mask False pids bvars arg0 owned
     else
-      borrow-analyze-range slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars b (wrapping-add-u32 b ext) owned
-  else if eq-u8 tag anf-tag-ctor then
-    borrow-analyze-range slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars a (wrapping-add-u32 a b) owned
-  else if eq-u8 tag anf-tag-lambda then
-    borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False (filter-pids-in-extra slab.anf-extra-pool b ext pids) bvars (AnfNodeId a) owned
-  else if eq-u8 tag anf-tag-join then
+      borrow-analyze-range masks self-sym self-arity self-mask pids bvars b (wrapping-add-u32 b ext) owned
+  else if tag == anf-tag-ctor then
+    borrow-analyze-range masks self-sym self-arity self-mask pids bvars a (wrapping-add-u32 a b) owned
+  else if tag == anf-tag-lambda then
+    borrow-analyze-node masks self-sym self-arity self-mask False (filter-pids-in-extra slab.anf-extra-pool b ext pids) bvars (AnfNodeId a) owned
+  else if tag == anf-tag-join then
     let
       pids1 = filter-pids-in-extra slab.anf-extra-pool aux ext pids
-      o1 = borrow-analyze-range slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids1 bvars b (wrapping-add-u32 b ext) owned
-    in borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids1 bvars (AnfNodeId a) o1
-  else if eq-u8 tag anf-tag-region then
-    if eq-u32 aux 0 || eq-u32 aux 5 then
-      let o1 = borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars (AnfNodeId a) owned
-      in borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars (AnfNodeId b) o1
-    else if eq-u32 aux 1 || eq-u32 aux 4 then
-      let o1 = borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars (AnfNodeId a) owned
-      in borrow-analyze-range slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask pids bvars b (wrapping-add-u32 b ext) o1
+      o1 = borrow-analyze-range masks self-sym self-arity self-mask pids1 bvars b (wrapping-add-u32 b ext) owned
+    in borrow-analyze-node masks self-sym self-arity self-mask False pids1 bvars (AnfNodeId a) o1
+  else if tag == anf-tag-region then
+    if aux == 0 || aux == 5 then
+      let o1 = borrow-analyze-node masks self-sym self-arity self-mask False pids bvars (AnfNodeId a) owned
+      in borrow-analyze-node masks self-sym self-arity self-mask False pids bvars (AnfNodeId b) o1
+    else if aux == 1 || aux == 4 then
+      let o1 = borrow-analyze-node masks self-sym self-arity self-mask False pids bvars (AnfNodeId a) owned
+      in borrow-analyze-range masks self-sym self-arity self-mask pids bvars b (wrapping-add-u32 b ext) o1
     else
-      borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity self-mask False pids bvars (AnfNodeId a) owned
+      borrow-analyze-node masks self-sym self-arity self-mask False pids bvars (AnfNodeId a) owned
   else owned
 
-borrow-analyze-clauses: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U8 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> U32 -> U16 -> U64 -> U32 -> U32 -> U64 -> U64
-borrow-analyze-clauses slab syms sym-to-def elig arities masks imported self-sym self-arity cur-mask cur lim owned =
-  if lt-u32 cur lim then
-    case anf-slab-clause slab (ClauseId cur) of
-      None -> borrow-analyze-clauses slab syms sym-to-def elig arities masks imported self-sym self-arity cur-mask (wrapping-add-u32 cur 1) lim owned
+borrow-analyze-clauses: (env: Read BorrowEnv) => PackedCol DefId ParamMask -> U32 -> U16 -> ParamMask -> U32 -> U32 -> ParamMask -> ParamMask
+borrow-analyze-clauses masks self-sym self-arity cur-mask cur lim owned =
+  if cur < lim then
+    let e = ask
+    in case anf-slab-clause e.b-slab (ClauseId cur) of
+      None -> borrow-analyze-clauses masks self-sym self-arity cur-mask (wrapping-add-u32 cur 1) lim owned
       Some crow ->
         let
-          (pids, bvars) = clause-borrowed-bindings slab.anf-extra-pool crow.acl-param-start 0 crow.acl-param-count cur-mask Nil bitset-empty
-          o1 = borrow-analyze-node slab syms sym-to-def elig arities masks imported self-sym self-arity cur-mask True pids bvars (AnfNodeId crow.acl-body-root) owned
-        in borrow-analyze-clauses slab syms sym-to-def elig arities masks imported self-sym self-arity cur-mask (wrapping-add-u32 cur 1) lim o1
+          (pids, bvars) = clause-borrowed-bindings e.b-slab.anf-extra-pool crow.acl-param-start (ParamIdx 0) crow.acl-param-count cur-mask Nil bitset-empty
+          o1 = borrow-analyze-node masks self-sym self-arity cur-mask True pids bvars (AnfNodeId crow.acl-body-root) owned
+        in borrow-analyze-clauses masks self-sym self-arity cur-mask (wrapping-add-u32 cur 1) lim o1
   else owned
 
 -- Each initializer owns its columns through the last append. Hand off
 -- packed columns once, before the worklists begin reading other rows.
-init-borrow-cols: U32 -> U32 -> AnfSlab -> SymPool -> TypePool -> HashMap String (Nat, Nat) -> HashMap String Nat -> (ColBuilder DefId U8) %1 -> (ColBuilder DefId U16) %1 -> (ColBuilder DefId U64) %1 -> (ColBuilder DefId U8) %1 -> List U32 -> (PackedCol DefId U8, PackedCol DefId U16, PackedCol DefId U64, PackedCol DefId U8, List U32)
+init-borrow-cols: U32 -> U32 -> AnfSlab -> SymPool -> TypePool -> HashMap String (Nat, Nat) -> HashMap String Nat -> (ColBuilder DefId U8) %1 -> (ColBuilder DefId U16) %1 -> (ColBuilder DefId ParamMask) %1 -> (ColBuilder DefId U8) %1 -> List U32 -> (PackedCol DefId U8, PackedCol DefId U16, PackedCol DefId ParamMask, PackedCol DefId U8, List U32)
 init-borrow-cols cur lim slab syms tpool tail-groups group-counts elig arities masks in-q queue =
-  if lt-u32 cur lim then
+  if cur < lim then
     case anf-slab-def slab (DefId cur) of
       None ->
         let
           e1 = cbuild-push-only elig 0
           a1 = cbuild-push-only arities 0
-          m1 = cbuild-push-only masks 0
+          m1 = cbuild-push-only masks param-mask-empty
           q1 = cbuild-push-only in-q 0
         in init-borrow-cols (wrapping-add-u32 cur 1) lim slab syms tpool tail-groups group-counts e1 a1 m1 q1 queue
       Some drow ->
@@ -703,174 +741,164 @@ init-borrow-cols cur lim slab syms tpool tail-groups group-counts elig arities m
           dflags = unpack-def-flags drow
           nm = sym-pool-resolve-u32 syms drow.adef-name-sym
           ok =
-            ne-u16 (bit-and-u16 dflags adef-flag-borrow-elig) 0
-              && gt-u16 ar 0
-              && le-u16 ar 64
+            (dflags & adef-flag-borrow-elig) /= 0
+              && ar > 0
+              && ar <= 64
               && bool/not (in-multi-tail-group-anf nm tail-groups group-counts)
-          init-m = if ok then mask-clear-bits (full-arity-mask ar) (anf-reuse-scrutinee-mask slab tpool drow) else 0
+          init-m = if ok then param-mask-clear-bits (param-mask-full ar) (anf-reuse-scrutinee-mask slab tpool drow) else param-mask-empty
+          active = ok && bool/not (param-mask-is-empty init-m)
           e1 = cbuild-push-only elig (if ok then 1 else 0)
           a1 = cbuild-push-only arities (if ok then ar else 0)
           m1 = cbuild-push-only masks init-m
-          q1 = cbuild-push-only in-q (if ok && ne-u64 init-m 0 then 1 else 0)
-          queue1 = if ok && ne-u64 init-m 0 then Cons cur queue else queue
+          q1 = cbuild-push-only in-q (if active then 1 else 0)
+          queue1 = if active then Cons cur queue else queue
         in init-borrow-cols (wrapping-add-u32 cur 1) lim slab syms tpool tail-groups group-counts e1 a1 m1 q1 queue1
   else (cbuild-to-packed elig, cbuild-to-packed arities, cbuild-to-packed masks, cbuild-to-packed in-q, reverse queue)
 
-zero-def-masks: U32 -> U32 -> (ColBuilder DefId U64) %1 -> PackedCol DefId U64
-zero-def-masks cur lim col =
-  if lt-u32 cur lim then
-    let col1 = cbuild-push-only col 0
-    in zero-def-masks (wrapping-add-u32 cur 1) lim col1
-  else cbuild-to-packed col
-
-all-zero-masks: AnfSlab -> PackedCol DefId U64
-all-zero-masks slab =
-  let n = anf-slab-def-count slab
-  in zero-def-masks 0 n (cbuild-with-capacity (if eq-u32 n 0 then 4 else u32-to-u64 n))
-
-borrow-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> CallerIndex -> PackedCol DefId U8 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> PackedCol DefId U64
-borrow-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers elig arities masks imported =
-  case queue of
+borrow-worklist-anf: (env: Read BorrowEnv) => U32 -> U32 -> List U32 -> PackedCol DefId U8 -> PackedCol DefId ParamMask -> PackedCol DefId ParamMask
+borrow-worklist-anf step lim queue in-q masks =
+  let e = ask
+  in case queue of
     Nil -> masks
     Cons did rest ->
-      if lt-u32 step lim then
+      if step < lim then
         let
           next-step = wrapping-add-u32 step 1
           in-q1 = pcol-put in-q (DefId did) 0
-          cur-mask = pcol-get-or 0 masks (DefId did)
-        in if eq-u64 cur-mask 0 then
-          borrow-worklist-anf next-step lim rest in-q1 slab syms sym-to-def rev-callers elig arities masks imported
-        else case anf-slab-def slab (DefId did) of
+          cur-mask = pcol-get-or param-mask-empty masks (DefId did)
+        in if param-mask-is-empty cur-mask then
+          borrow-worklist-anf next-step lim rest in-q1 masks
+        else case anf-slab-def e.b-slab (DefId did) of
           None ->
-            borrow-worklist-anf next-step lim rest in-q1 slab syms sym-to-def rev-callers elig arities masks imported
+            borrow-worklist-anf next-step lim rest in-q1 masks
           Some drow ->
             let
-              ar = pcol-get-or 0 arities (DefId did)
+              ar = pcol-get-or 0 e.b-arities (DefId did)
               clen = wrapping-u64-to-u32 (u16-to-u64 (unpack-def-clause-len drow))
-              owned = borrow-analyze-clauses slab syms sym-to-def elig arities masks imported drow.adef-name-sym ar cur-mask drow.adef-clause-start (wrapping-add-u32 drow.adef-clause-start clen) 0
-              next-mask = mask-clear-bits cur-mask owned
-            in if eq-u64 cur-mask next-mask then
-              borrow-worklist-anf next-step lim rest in-q1 slab syms sym-to-def rev-callers elig arities masks imported
+              owned = borrow-analyze-clauses masks drow.adef-name-sym ar cur-mask drow.adef-clause-start (wrapping-add-u32 drow.adef-clause-start clen) param-mask-empty
+              next-mask = param-mask-clear-bits cur-mask owned
+            in if cur-mask == next-mask then
+              borrow-worklist-anf next-step lim rest in-q1 masks
             else
               let
                 masks1 = pcol-put masks (DefId did) next-mask
-                callers = callers-of rev-callers (DefId did)
-                to-wake = if ne-u64 next-mask 0 then Cons did callers else callers
+                callers = callers-of e.b-rev-callers (DefId did)
+                to-wake = if bool/not (param-mask-is-empty next-mask) then Cons did callers else callers
                 (next-q, next-in-q) = enqueue-def-ids to-wake rest in-q1
-              in borrow-worklist-anf next-step lim next-q next-in-q slab syms sym-to-def rev-callers elig arities masks1 imported
-      else all-zero-masks slab
-
-materialize-mask-map: U32 -> U32 -> AnfSlab -> SymPool -> PackedCol DefId U16 -> PackedCol DefId U64 -> HashMap String (List Bool) -> HashMap String (List Bool)
-materialize-mask-map cur lim slab syms arities masks out =
-  if lt-u32 cur lim then
-    let
-      m = pcol-get-or 0 masks (DefId cur)
-      ar = pcol-get-or 0 arities (DefId cur)
-      out1 =
-        if ne-u64 m 0 && gt-u16 ar 0 then
-          case anf-slab-def slab (DefId cur) of
-            Some drow ->
-              hash-map/insert (sym-pool-resolve-u32 syms drow.adef-name-sym) (mask-to-bool-list ar m) out
-            None -> out
-        else out
-    in materialize-mask-map (wrapping-add-u32 cur 1) lim slab syms arities masks out1
-  else out
+              in borrow-worklist-anf next-step lim next-q next-in-q masks1
+      else all-zero-masks e.b-slab
 
 -- ------------------------------------------------------------------
 -- 3. Frame-Safe Borrow Refinement (`RC_FRAME`) over `AnfSlab`
 -- ------------------------------------------------------------------
 
+data FrameBorrowEnv = {
+  fb-slab: AnfSlab,
+  fb-syms: SymPool,
+  fb-sym-to-def: PackedCol SymId U32,
+  fb-rev-callers: CallerIndex,
+  fb-arities: PackedCol DefId U16,
+}
+
 anf-alts-no-alias: AnfSlab -> U32 -> U32 -> Bool
 anf-alts-no-alias slab cur lim =
-  if lt-u32 cur lim then
+  if cur < lim then
     let
       alt-nid = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
       is-alias =
-        eq-u8 (anf-slab-tag slab alt-nid) anf-tag-alt
-          && ne-u8 (bit-and-u8 (anf-slab-flags slab alt-nid) (bit-or-u8 anf-alt-is-pvar anf-alt-is-pas)) 0
+        anf-slab-tag slab alt-nid == anf-tag-alt
+          && ((anf-slab-flags slab alt-nid) & ((anf-alt-is-pvar | anf-alt-is-pas))) /= 0
     in bool/not is-alias && anf-alts-no-alias slab (wrapping-add-u32 cur 1) lim
   else True
 
 #[diverges]
-fborrow-range: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> List (U32, U32) -> U32 -> U32 -> U64 -> U64
-fborrow-range slab syms sym-to-def arities fmasks pids cur lim unsafe =
-  if lt-u32 cur lim then
+fborrow-range: (env: Read FrameBorrowEnv) => PackedCol DefId ParamMask -> List ParamBinding -> U32 -> U32 -> ParamMask -> ParamMask
+fborrow-range fmasks pids cur lim unsafe =
+  if cur < lim then
     let
-      child = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
-      u1 = fborrow-node slab syms sym-to-def arities fmasks pids False child unsafe
-    in fborrow-range slab syms sym-to-def arities fmasks pids (wrapping-add-u32 cur 1) lim u1
+      e = ask
+      child = AnfNodeId (extra-u32 e.fb-slab.anf-extra-pool cur)
+      u1 = fborrow-node fmasks pids False child unsafe
+    in fborrow-range fmasks pids (wrapping-add-u32 cur 1) lim u1
   else unsafe
 
 #[diverges]
-fborrow-readonly-args: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> List (U32, U32) -> U32 -> U32 -> U64 -> U64
-fborrow-readonly-args slab syms sym-to-def arities fmasks pids cur lim unsafe =
-  if lt-u32 cur lim then
+fborrow-readonly-args: (env: Read FrameBorrowEnv) => PackedCol DefId ParamMask -> List ParamBinding -> U32 -> U32 -> ParamMask -> ParamMask
+fborrow-readonly-args fmasks pids cur lim unsafe =
+  if cur < lim then
     let
-      arg = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
-      u1 = case anf-plain-local-var slab arg of
+      e = ask
+      arg = AnfNodeId (extra-u32 e.fb-slab.anf-extra-pool cur)
+      u1 = case anf-plain-local-var e.fb-slab arg of
         Some _ -> unsafe
-        None -> fborrow-node slab syms sym-to-def arities fmasks pids False arg unsafe
-    in fborrow-readonly-args slab syms sym-to-def arities fmasks pids (wrapping-add-u32 cur 1) lim u1
+        None -> fborrow-node fmasks pids False arg unsafe
+    in fborrow-readonly-args fmasks pids (wrapping-add-u32 cur 1) lim u1
   else unsafe
 
 #[diverges]
-fborrow-call-args: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> List (U32, U32) -> U32 -> U32 -> U32 -> U64 -> U64 -> U64
-fborrow-call-args slab syms sym-to-def arities fmasks pids args-start idx count bm unsafe =
-  if lt-u32 idx count then
+fborrow-call-args: (env: Read FrameBorrowEnv) => PackedCol DefId ParamMask -> List ParamBinding -> U32 -> U32 -> U32 -> ParamMask -> ParamMask -> ParamMask
+fborrow-call-args fmasks pids args-start idx count bm unsafe =
+  if idx < count then
     let
-      arg = AnfNodeId (extra-u32 slab.anf-extra-pool (wrapping-add-u32 args-start idx))
-      u1 = case anf-plain-local-var slab arg of
-        Some _ | mask-test-bit bm idx -> unsafe
-        _ -> fborrow-node slab syms sym-to-def arities fmasks pids False arg unsafe
-    in fborrow-call-args slab syms sym-to-def arities fmasks pids args-start (wrapping-add-u32 idx 1) count bm u1
+      e = ask
+      arg = AnfNodeId (extra-u32 e.fb-slab.anf-extra-pool (wrapping-add-u32 args-start idx))
+      u1 = case anf-plain-local-var e.fb-slab arg of
+        Some _ | param-mask-test bm (ParamIdx idx) -> unsafe
+        _ -> fborrow-node fmasks pids False arg unsafe
+    in fborrow-call-args fmasks pids args-start (wrapping-add-u32 idx 1) count bm u1
   else unsafe
 
 #[diverges]
-fborrow-alts: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> List (U32, U32) -> U32 -> U32 -> U64 -> U64
-fborrow-alts slab syms sym-to-def arities fmasks pids cur lim unsafe =
-  if lt-u32 cur lim then
+fborrow-alts: (env: Read FrameBorrowEnv) => PackedCol DefId ParamMask -> List ParamBinding -> U32 -> U32 -> ParamMask -> ParamMask
+fborrow-alts fmasks pids cur lim unsafe =
+  if cur < lim then
     let
+      e = ask
+      slab = e.fb-slab
       alt-nid = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
       u1 =
-        if eq-u8 (anf-slab-tag slab alt-nid) anf-tag-alt then
+        if anf-slab-tag slab alt-nid == anf-tag-alt then
           let
             bstart = anf-slab-b slab alt-nid
             blen = anf-slab-extra slab alt-nid
             pids1 = filter-pids-in-extra slab.anf-extra-pool bstart blen pids
-          in fborrow-node slab syms sym-to-def arities fmasks pids1 False (AnfNodeId (anf-slab-a slab alt-nid)) unsafe
-        else fborrow-node slab syms sym-to-def arities fmasks pids False alt-nid unsafe
-    in fborrow-alts slab syms sym-to-def arities fmasks pids (wrapping-add-u32 cur 1) lim u1
+          in fborrow-node fmasks pids1 False (AnfNodeId (anf-slab-a slab alt-nid)) unsafe
+        else fborrow-node fmasks pids False alt-nid unsafe
+    in fborrow-alts fmasks pids (wrapping-add-u32 cur 1) lim u1
   else unsafe
 
 #[diverges]
-fborrow-node: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> List (U32, U32) -> Bool -> AnfNodeId -> U64 -> U64
-fborrow-node slab syms sym-to-def arities fmasks pids in-case-scrut nid unsafe =
+fborrow-node: (env: Read FrameBorrowEnv) => PackedCol DefId ParamMask -> List ParamBinding -> Bool -> AnfNodeId -> ParamMask -> ParamMask
+fborrow-node fmasks pids in-case-scrut nid unsafe =
   let
+    e = ask
+    slab = e.fb-slab
+    syms = e.fb-syms
     tag = anf-slab-tag slab nid
     a = anf-slab-a slab nid
     b = anf-slab-b slab nid
     ext = anf-slab-extra slab nid
     aux = anf-slab-aux slab nid
-  in if eq-u8 tag anf-tag-local then
-    case lookup-pid a pids of
-      Some pidx -> mask-set-bit unsafe pidx
+  in if tag == anf-tag-local then
+    case lookup-pid (LocalId a) pids of
+      Some pidx -> param-mask-set unsafe pidx
       None -> unsafe
-  else if eq-u8 tag anf-tag-lit || eq-u8 tag anf-tag-global then
+  else if tag == anf-tag-lit || tag == anf-tag-global then
     unsafe
-  else if eq-u8 tag anf-tag-if then
+  else if tag == anf-tag-if then
     let
-      u1 = fborrow-node slab syms sym-to-def arities fmasks pids False (AnfNodeId a) unsafe
-      u2 = fborrow-node slab syms sym-to-def arities fmasks pids False (AnfNodeId b) u1
-    in if eq-u32 aux 1 then u2
-    else fborrow-node slab syms sym-to-def arities fmasks pids False (AnfNodeId ext) u2
-  else if eq-u8 tag anf-tag-let then
+      u1 = fborrow-node fmasks pids False (AnfNodeId a) unsafe
+      u2 = fborrow-node fmasks pids False (AnfNodeId b) u1
+    in if aux == 1 then u2
+    else fborrow-node fmasks pids False (AnfNodeId ext) u2
+  else if tag == anf-tag-let then
     let
-      u1 = fborrow-node slab syms sym-to-def arities fmasks pids False (AnfNodeId a) unsafe
-      pids1 = if eq-u32 aux no-local-u32 then pids else filter-pid-u32 aux pids
-    in fborrow-node slab syms sym-to-def arities fmasks pids1 False (AnfNodeId b) u1
-  else if eq-u8 tag anf-tag-switch then
-    if eq-u32 aux 1 then
-      fborrow-range slab syms sym-to-def arities fmasks pids b (wrapping-add-u32 b ext) unsafe
+      u1 = fborrow-node fmasks pids False (AnfNodeId a) unsafe
+      pids1 = if aux == no-local-u32 then pids else filter-pid (LocalId aux) pids
+    in fborrow-node fmasks pids1 False (AnfNodeId b) u1
+  else if tag == anf-tag-switch then
+    if aux == 1 then
+      fborrow-range fmasks pids b (wrapping-add-u32 b ext) unsafe
     else
       let
         scrut = AnfNodeId a
@@ -879,324 +907,349 @@ fborrow-node slab syms sym-to-def arities fmasks pids in-case-scrut nid unsafe =
         Some sid ->
           let
             u0 = case lookup-pid sid pids of
-              Some pidx | bool/not (anf-alts-no-alias slab b lim) -> mask-set-bit unsafe pidx
+              Some pidx | bool/not (anf-alts-no-alias slab b lim) -> param-mask-set unsafe pidx
               _ -> unsafe
-          in fborrow-alts slab syms sym-to-def arities fmasks pids b lim u0
+          in fborrow-alts fmasks pids b lim u0
         None ->
-          let u1 = fborrow-node slab syms sym-to-def arities fmasks pids True scrut unsafe
-          in fborrow-alts slab syms sym-to-def arities fmasks pids b lim u1
-  else if eq-u8 tag anf-tag-app then
+          let u1 = fborrow-node fmasks pids True scrut unsafe
+          in fborrow-alts fmasks pids b lim u1
+  else if tag == anf-tag-app then
     let
       head = AnfNodeId a
       htag = anf-slab-tag slab head
       hflags = anf-slab-flags slab head
       n-args = anf-slab-arity slab nid
       args-lim = wrapping-add-u32 b ext
-    in if bool/not in-case-scrut && eq-u8 htag anf-tag-global && is-plain-cuse-flags hflags then
+    in if bool/not in-case-scrut && htag == anf-tag-global && is-plain-cuse-flags hflags then
       let callee-sym = anf-slab-a slab head
       in if sym-pool-has-flag-u32 syms callee-sym sflag-frame-readonly then
-        fborrow-readonly-args slab syms sym-to-def arities fmasks pids b args-lim unsafe
+        fborrow-readonly-args fmasks pids b args-lim unsafe
       else
         let
-          cdid = lookup-sym-def sym-to-def callee-sym
-          bm = if ne-u32 cdid no-local-u32 && eq-u16 (pcol-get-or 0 arities (DefId cdid)) n-args then pcol-get-or 0 fmasks (DefId cdid) else 0
-        in if ne-u64 bm 0 then
-          fborrow-call-args slab syms sym-to-def arities fmasks pids b 0 ext bm unsafe
+          cdid = lookup-sym-def e.fb-sym-to-def callee-sym
+          bm = if cdid /= no-local-u32 && pcol-get-or 0 e.fb-arities (DefId cdid) == n-args then pcol-get-or param-mask-empty fmasks (DefId cdid) else param-mask-empty
+        in if bool/not (param-mask-is-empty bm) then
+          fborrow-call-args fmasks pids b 0 ext bm unsafe
         else
-          fborrow-range slab syms sym-to-def arities fmasks pids b args-lim unsafe
+          fborrow-range fmasks pids b args-lim unsafe
     else
-      let u1 = fborrow-node slab syms sym-to-def arities fmasks pids False head unsafe
-      in fborrow-range slab syms sym-to-def arities fmasks pids b args-lim u1
-  else if eq-u8 tag anf-tag-prim then
+      let u1 = fborrow-node fmasks pids False head unsafe
+      in fborrow-range fmasks pids b args-lim u1
+  else if tag == anf-tag-prim then
     let n-args = anf-slab-arity slab nid
-    in if gt-u16 n-args 0 && sym-pool-has-flag-u32 syms a sflag-closure-inspect then
+    in if n-args > 0 && sym-pool-has-flag-u32 syms a sflag-closure-inspect then
       let
         arg0 = AnfNodeId (extra-u32 slab.anf-extra-pool b)
         u1 = case anf-plain-local-var slab arg0 of
           Some _ -> unsafe
-          None -> fborrow-node slab syms sym-to-def arities fmasks pids False arg0 unsafe
-      in fborrow-range slab syms sym-to-def arities fmasks pids (wrapping-add-u32 b 1) (wrapping-add-u32 b ext) u1
+          None -> fborrow-node fmasks pids False arg0 unsafe
+      in fborrow-range fmasks pids (wrapping-add-u32 b 1) (wrapping-add-u32 b ext) u1
     else
-      fborrow-range slab syms sym-to-def arities fmasks pids b (wrapping-add-u32 b ext) unsafe
-  else if eq-u8 tag anf-tag-ctor then
-    fborrow-range slab syms sym-to-def arities fmasks pids a (wrapping-add-u32 a b) unsafe
-  else if eq-u8 tag anf-tag-lambda then
-    fborrow-node slab syms sym-to-def arities fmasks (filter-pids-in-extra slab.anf-extra-pool b ext pids) False (AnfNodeId a) unsafe
-  else if eq-u8 tag anf-tag-join then
+      fborrow-range fmasks pids b (wrapping-add-u32 b ext) unsafe
+  else if tag == anf-tag-ctor then
+    fborrow-range fmasks pids a (wrapping-add-u32 a b) unsafe
+  else if tag == anf-tag-lambda then
+    fborrow-node fmasks (filter-pids-in-extra slab.anf-extra-pool b ext pids) False (AnfNodeId a) unsafe
+  else if tag == anf-tag-join then
     let
       pids1 = filter-pids-in-extra slab.anf-extra-pool aux ext pids
-      u1 = fborrow-range slab syms sym-to-def arities fmasks pids1 b (wrapping-add-u32 b ext) unsafe
-    in fborrow-node slab syms sym-to-def arities fmasks pids1 False (AnfNodeId a) u1
-  else if eq-u8 tag anf-tag-region then
-    if eq-u32 aux 0 || eq-u32 aux 5 then
-      let u1 = fborrow-node slab syms sym-to-def arities fmasks pids False (AnfNodeId a) unsafe
-      in fborrow-node slab syms sym-to-def arities fmasks pids False (AnfNodeId b) u1
-    else if eq-u32 aux 1 || eq-u32 aux 4 then
-      let u1 = fborrow-node slab syms sym-to-def arities fmasks pids False (AnfNodeId a) unsafe
-      in fborrow-range slab syms sym-to-def arities fmasks pids b (wrapping-add-u32 b ext) u1
+      u1 = fborrow-range fmasks pids1 b (wrapping-add-u32 b ext) unsafe
+    in fborrow-node fmasks pids1 False (AnfNodeId a) u1
+  else if tag == anf-tag-region then
+    if aux == 0 || aux == 5 then
+      let u1 = fborrow-node fmasks pids False (AnfNodeId a) unsafe
+      in fborrow-node fmasks pids False (AnfNodeId b) u1
+    else if aux == 1 || aux == 4 then
+      let u1 = fborrow-node fmasks pids False (AnfNodeId a) unsafe
+      in fborrow-range fmasks pids b (wrapping-add-u32 b ext) u1
     else
-      fborrow-node slab syms sym-to-def arities fmasks pids False (AnfNodeId a) unsafe
+      fborrow-node fmasks pids False (AnfNodeId a) unsafe
   else unsafe
 
-fborrow-clauses: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> U64 -> U32 -> U32 -> U64 -> U64
-fborrow-clauses slab syms sym-to-def arities fmasks cur-mask cur lim unsafe =
-  if lt-u32 cur lim then
-    case anf-slab-clause slab (ClauseId cur) of
-      None -> fborrow-clauses slab syms sym-to-def arities fmasks cur-mask (wrapping-add-u32 cur 1) lim unsafe
+fborrow-clauses: (env: Read FrameBorrowEnv) => PackedCol DefId ParamMask -> ParamMask -> U32 -> U32 -> ParamMask -> ParamMask
+fborrow-clauses fmasks cur-mask cur lim unsafe =
+  if cur < lim then
+    let e = ask
+    in case anf-slab-clause e.fb-slab (ClauseId cur) of
+      None -> fborrow-clauses fmasks cur-mask (wrapping-add-u32 cur 1) lim unsafe
       Some crow ->
         let
-          raw-pids = clause-all-pids slab.anf-extra-pool crow.acl-param-start 0 crow.acl-param-count Nil
+          raw-pids = clause-all-pids e.fb-slab.anf-extra-pool crow.acl-param-start (ParamIdx 0) crow.acl-param-count Nil
           pids = filter-pids-by-mask raw-pids cur-mask
-          u1 = fborrow-node slab syms sym-to-def arities fmasks pids False (AnfNodeId crow.acl-body-root) unsafe
-        in fborrow-clauses slab syms sym-to-def arities fmasks cur-mask (wrapping-add-u32 cur 1) lim u1
+          u1 = fborrow-node fmasks pids False (AnfNodeId crow.acl-body-root) unsafe
+        in fborrow-clauses fmasks cur-mask (wrapping-add-u32 cur 1) lim u1
   else unsafe
 
-init-fborrow-cols: U32 -> U32 -> AnfSlab -> SymPool -> PackedCol DefId U64 -> HashMap String Bool -> (ColBuilder DefId U64) %1 -> (ColBuilder DefId U8) %1 -> List U32 -> (PackedCol DefId U64, PackedCol DefId U8, List U32)
+init-fborrow-cols: U32 -> U32 -> AnfSlab -> SymPool -> PackedCol DefId ParamMask -> HashMap String Bool -> (ColBuilder DefId ParamMask) %1 -> (ColBuilder DefId U8) %1 -> List U32 -> (PackedCol DefId ParamMask, PackedCol DefId U8, List U32)
 init-fborrow-cols cur lim slab syms borrow-masks frame-unsafe fmasks in-q queue =
-  if lt-u32 cur lim then
+  if cur < lim then
     let
-      bm = pcol-get-or 0 borrow-masks (DefId cur)
+      bm = pcol-get-or param-mask-empty borrow-masks (DefId cur)
       blocked = case anf-slab-def slab (DefId cur) of
         Some drow -> case hash-map/lookup (sym-pool-resolve-u32 syms drow.adef-name-sym) frame-unsafe of
           Some True -> True
           _ -> False
         None -> True
-      fm = if blocked then 0 else bm
+      fm = if blocked then param-mask-empty else bm
+      active = bool/not (param-mask-is-empty fm)
       fm1 = cbuild-push-only fmasks fm
-      q1 = cbuild-push-only in-q (if ne-u64 fm 0 then 1 else 0)
-      queue1 = if ne-u64 fm 0 then Cons cur queue else queue
+      q1 = cbuild-push-only in-q (if active then 1 else 0)
+      queue1 = if active then Cons cur queue else queue
     in init-fborrow-cols (wrapping-add-u32 cur 1) lim slab syms borrow-masks frame-unsafe fm1 q1 queue1
   else (cbuild-to-packed fmasks, cbuild-to-packed in-q, reverse queue)
 
-fborrow-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> CallerIndex -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U64
-fborrow-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers arities fmasks =
-  case queue of
+fborrow-worklist-anf: (env: Read FrameBorrowEnv) => U32 -> U32 -> List U32 -> PackedCol DefId U8 -> PackedCol DefId ParamMask -> PackedCol DefId ParamMask
+fborrow-worklist-anf step lim queue in-q fmasks =
+  let e = ask
+  in case queue of
     Nil -> fmasks
     Cons did rest ->
-      if lt-u32 step lim then
+      if step < lim then
         let
           next-step = wrapping-add-u32 step 1
           in-q1 = pcol-put in-q (DefId did) 0
-          cur-mask = pcol-get-or 0 fmasks (DefId did)
-        in if eq-u64 cur-mask 0 then
-          fborrow-worklist-anf next-step lim rest in-q1 slab syms sym-to-def rev-callers arities fmasks
-        else case anf-slab-def slab (DefId did) of
+          cur-mask = pcol-get-or param-mask-empty fmasks (DefId did)
+        in if param-mask-is-empty cur-mask then
+          fborrow-worklist-anf next-step lim rest in-q1 fmasks
+        else case anf-slab-def e.fb-slab (DefId did) of
           None ->
-            fborrow-worklist-anf next-step lim rest in-q1 slab syms sym-to-def rev-callers arities fmasks
+            fborrow-worklist-anf next-step lim rest in-q1 fmasks
           Some drow ->
             let
               clen = wrapping-u64-to-u32 (u16-to-u64 (unpack-def-clause-len drow))
-              bad = fborrow-clauses slab syms sym-to-def arities fmasks cur-mask drow.adef-clause-start (wrapping-add-u32 drow.adef-clause-start clen) 0
-              next-mask = mask-clear-bits cur-mask bad
-            in if eq-u64 cur-mask next-mask then
-              fborrow-worklist-anf next-step lim rest in-q1 slab syms sym-to-def rev-callers arities fmasks
+              bad = fborrow-clauses fmasks cur-mask drow.adef-clause-start (wrapping-add-u32 drow.adef-clause-start clen) param-mask-empty
+              next-mask = param-mask-clear-bits cur-mask bad
+            in if cur-mask == next-mask then
+              fborrow-worklist-anf next-step lim rest in-q1 fmasks
             else
               let
                 fmasks1 = pcol-put fmasks (DefId did) next-mask
-                callers = callers-of rev-callers (DefId did)
-                to-wake = if ne-u64 next-mask 0 then Cons did callers else callers
+                callers = callers-of e.fb-rev-callers (DefId did)
+                to-wake = if bool/not (param-mask-is-empty next-mask) then Cons did callers else callers
                 (next-q, next-in-q) = enqueue-def-ids to-wake rest in-q1
-              in fborrow-worklist-anf next-step lim next-q next-in-q slab syms sym-to-def rev-callers arities fmasks1
-      else all-zero-masks slab
+              in fborrow-worklist-anf next-step lim next-q next-in-q fmasks1
+      else all-zero-masks e.fb-slab
 
 -- ------------------------------------------------------------------
 -- 4. Non-Escaping (`consumed`) Parameter Inference over `AnfSlab`
 -- ------------------------------------------------------------------
 
+data ConsumedEnv = {
+  c-slab: AnfSlab,
+  c-syms: SymPool,
+  c-sym-to-def: PackedCol SymId U32,
+  c-rev-callers: CallerIndex,
+  c-fb-arities: PackedCol DefId U16,
+  c-fb-masks: PackedCol DefId ParamMask,
+  c-arities: PackedCol DefId U16,
+  c-imported: ImportedBorrows,
+  c-prepared: Array (List EscapeClause),
+}
+
 #[diverges]
-escape-range-anf: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> List (U32, U32) -> DenseBitSet -> U32 -> U32 -> U64 -> U64
-escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles cur lim esc =
-  if lt-u32 cur lim then
+escape-range-anf: (env: Read ConsumedEnv) => PackedCol DefId ParamMask -> List ParamBinding -> DenseBitSet -> U32 -> U32 -> ParamMask -> ParamMask
+escape-range-anf c-masks pids singles cur lim esc =
+  if cur < lim then
     let
-      child = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
-      e1 = escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False child esc
-    in escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles (wrapping-add-u32 cur 1) lim e1
+      e = ask
+      child = AnfNodeId (extra-u32 e.c-slab.anf-extra-pool cur)
+      e1 = escape-node-anf c-masks pids singles False False child esc
+    in escape-range-anf c-masks pids singles (wrapping-add-u32 cur 1) lim e1
   else esc
 
 #[diverges]
-escape-readonly-args-anf: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> List (U32, U32) -> DenseBitSet -> U32 -> U32 -> U64 -> U64
-escape-readonly-args-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles cur lim esc =
-  if lt-u32 cur lim then
+escape-readonly-args-anf: (env: Read ConsumedEnv) => PackedCol DefId ParamMask -> List ParamBinding -> DenseBitSet -> U32 -> U32 -> ParamMask -> ParamMask
+escape-readonly-args-anf c-masks pids singles cur lim esc =
+  if cur < lim then
     let
-      arg = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
-      e1 = case anf-plain-local-var slab arg of
+      e = ask
+      arg = AnfNodeId (extra-u32 e.c-slab.anf-extra-pool cur)
+      e1 = case anf-plain-local-var e.c-slab arg of
         Some _ -> esc
-        None -> escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False arg esc
-    in escape-readonly-args-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles (wrapping-add-u32 cur 1) lim e1
+        None -> escape-node-anf c-masks pids singles False False arg esc
+    in escape-readonly-args-anf c-masks pids singles (wrapping-add-u32 cur 1) lim e1
   else esc
 
 #[diverges]
-escape-call-args-anf: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> List (U32, U32) -> DenseBitSet -> U32 -> U32 -> U32 -> U64 -> U64 -> U64 -> U64
-escape-call-args-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles args-start idx count bm cm esc =
-  if lt-u32 idx count then
+escape-call-args-anf: (env: Read ConsumedEnv) => PackedCol DefId ParamMask -> List ParamBinding -> DenseBitSet -> U32 -> U32 -> U32 -> ParamMask -> ParamMask -> ParamMask -> ParamMask
+escape-call-args-anf c-masks pids singles args-start idx count bm cm esc =
+  if idx < count then
     let
-      arg = AnfNodeId (extra-u32 slab.anf-extra-pool (wrapping-add-u32 args-start idx))
-      is-b = mask-test-bit bm idx
-      is-c = mask-test-bit cm idx
-      e1 = case anf-plain-local-var slab arg of
+      e = ask
+      arg = AnfNodeId (extra-u32 e.c-slab.anf-extra-pool (wrapping-add-u32 args-start idx))
+      pidx = ParamIdx idx
+      is-b = param-mask-test bm pidx
+      is-c = param-mask-test cm pidx
+      e1 = case anf-plain-local-var e.c-slab arg of
         Some lid ->
-          if is-b || (is-c && bitset-test singles (u32-to-u64 lid)) then esc
-          else escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False arg esc
+          if is-b || (is-c && bitset-test singles (u32-to-u64 (local-id-raw lid))) then esc
+          else escape-node-anf c-masks pids singles False False arg esc
         None ->
-          escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False arg esc
-    in escape-call-args-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles args-start (wrapping-add-u32 idx 1) count bm cm e1
+          escape-node-anf c-masks pids singles False False arg esc
+    in escape-call-args-anf c-masks pids singles args-start (wrapping-add-u32 idx 1) count bm cm e1
   else esc
 
 #[diverges]
-escape-alts-anf: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> List (U32, U32) -> DenseBitSet -> Bool -> Option U32 -> Bool -> U32 -> U32 -> U64 -> U64
-escape-alts-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles in-tail scrut-p scrut-s cur lim esc =
-  if lt-u32 cur lim then
+escape-alts-anf: (env: Read ConsumedEnv) => PackedCol DefId ParamMask -> List ParamBinding -> DenseBitSet -> Bool -> Option ParamIdx -> Bool -> U32 -> U32 -> ParamMask -> ParamMask
+escape-alts-anf c-masks pids singles in-tail scrut-p scrut-s cur lim esc =
+  if cur < lim then
     let
+      e = ask
+      slab = e.c-slab
       alt-nid = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
       e1 =
-        if eq-u8 (anf-slab-tag slab alt-nid) anf-tag-alt then
+        if anf-slab-tag slab alt-nid == anf-tag-alt then
           let
             aflags = anf-slab-flags slab alt-nid
             top-var = anf-slab-aux slab alt-nid
+            top-lid = LocalId top-var
             bstart = anf-slab-b slab alt-nid
             blen = anf-slab-extra slab alt-nid
             body = AnfNodeId (anf-slab-a slab alt-nid)
-            is-pvar = ne-u8 (bit-and-u8 aflags anf-alt-is-pvar) 0
-            is-alias = is-pvar || ne-u8 (bit-and-u8 aflags anf-alt-is-pas) 0
+            is-pvar = (aflags & anf-alt-is-pvar) /= 0
+            is-alias = is-pvar || (aflags & anf-alt-is-pas) /= 0
             pids1 = filter-pids-in-extra slab.anf-extra-pool bstart blen pids
             pids2 = case scrut-p of
-              Some pidx | is-alias && ne-u32 top-var no-local-u32 -> Cons (top-var, pidx) pids1
+              Some pidx | is-alias && top-lid /= no-local -> Cons (ParamBinding top-lid pidx) pids1
               _ -> pids1
             singles2 =
-              if is-pvar && scrut-s && ne-u32 top-var no-local-u32 && le-u32 (anf-local-use-count slab top-var body) 1 then
+              if is-pvar && scrut-s && top-lid /= no-local && anf-local-use-count slab top-lid body <= 1 then
                 bitset-set singles (u32-to-u64 top-var)
               else singles
-          in escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids2 singles2 in-tail False body esc
+          in escape-node-anf c-masks pids2 singles2 in-tail False body esc
         else
-          escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles in-tail False alt-nid esc
-    in escape-alts-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles in-tail scrut-p scrut-s (wrapping-add-u32 cur 1) lim e1
+          escape-node-anf c-masks pids singles in-tail False alt-nid esc
+    in escape-alts-anf c-masks pids singles in-tail scrut-p scrut-s (wrapping-add-u32 cur 1) lim e1
   else esc
 
 #[diverges]
-escape-node-anf: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> List (U32, U32) -> DenseBitSet -> Bool -> Bool -> AnfNodeId -> U64 -> U64
-escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles in-tail in-case-scrut nid esc =
+escape-node-anf: (env: Read ConsumedEnv) => PackedCol DefId ParamMask -> List ParamBinding -> DenseBitSet -> Bool -> Bool -> AnfNodeId -> ParamMask -> ParamMask
+escape-node-anf c-masks pids singles in-tail in-case-scrut nid esc =
   let
+    e = ask
+    slab = e.c-slab
+    syms = e.c-syms
     tag = anf-slab-tag slab nid
     a = anf-slab-a slab nid
     b = anf-slab-b slab nid
     ext = anf-slab-extra slab nid
     aux = anf-slab-aux slab nid
-  in if eq-u8 tag anf-tag-local then
-    case lookup-pid a pids of
-      Some pidx -> mask-set-bit esc pidx
+  in if tag == anf-tag-local then
+    case lookup-pid (LocalId a) pids of
+      Some pidx -> param-mask-set esc pidx
       None -> esc
-  else if eq-u8 tag anf-tag-lit || eq-u8 tag anf-tag-global then
+  else if tag == anf-tag-lit || tag == anf-tag-global then
     esc
-  else if eq-u8 tag anf-tag-if then
-    let e1 = escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False (AnfNodeId a) esc
-    in if eq-u32 aux 1 then
-      escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles in-tail False (AnfNodeId b) e1
+  else if tag == anf-tag-if then
+    let e1 = escape-node-anf c-masks pids singles False False (AnfNodeId a) esc
+    in if aux == 1 then
+      escape-node-anf c-masks pids singles in-tail False (AnfNodeId b) e1
     else
-      let e2 = escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles in-tail False (AnfNodeId b) e1
-      in escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles in-tail False (AnfNodeId ext) e2
-  else if eq-u8 tag anf-tag-let then
+      let e2 = escape-node-anf c-masks pids singles in-tail False (AnfNodeId b) e1
+      in escape-node-anf c-masks pids singles in-tail False (AnfNodeId ext) e2
+  else if tag == anf-tag-let then
     let
-      e1 = escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False (AnfNodeId a) esc
-      next-tail = if eq-u32 aux no-local-u32 then False else in-tail
-      pids1 = if eq-u32 aux no-local-u32 then pids else filter-pid-u32 aux pids
-    in escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids1 singles next-tail False (AnfNodeId b) e1
-  else if eq-u8 tag anf-tag-switch then
-    if eq-u32 aux 1 then
-      escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles b (wrapping-add-u32 b ext) esc
+      e1 = escape-node-anf c-masks pids singles False False (AnfNodeId a) esc
+      next-tail = if aux == no-local-u32 then False else in-tail
+      pids1 = if aux == no-local-u32 then pids else filter-pid (LocalId aux) pids
+    in escape-node-anf c-masks pids1 singles next-tail False (AnfNodeId b) e1
+  else if tag == anf-tag-switch then
+    if aux == 1 then
+      escape-range-anf c-masks pids singles b (wrapping-add-u32 b ext) esc
     else
       let
         scrut = AnfNodeId a
         lim = wrapping-add-u32 b ext
       in case anf-plain-local-var slab scrut of
         Some sid ->
-          escape-alts-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles in-tail (lookup-pid sid pids) (bitset-test singles (u32-to-u64 sid)) b lim esc
+          escape-alts-anf c-masks pids singles in-tail (lookup-pid sid pids) (bitset-test singles (u32-to-u64 (local-id-raw sid))) b lim esc
         None ->
-          let e1 = escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False True scrut esc
-          in escape-alts-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles in-tail None False b lim e1
-  else if eq-u8 tag anf-tag-app then
+          let e1 = escape-node-anf c-masks pids singles False True scrut esc
+          in escape-alts-anf c-masks pids singles in-tail None False b lim e1
+  else if tag == anf-tag-app then
     let
       head = AnfNodeId a
       htag = anf-slab-tag slab head
       hflags = anf-slab-flags slab head
       n-args = anf-slab-arity slab nid
       args-lim = wrapping-add-u32 b ext
-    in if eq-u8 htag anf-tag-global && is-plain-cuse-flags hflags then
+    in if htag == anf-tag-global && is-plain-cuse-flags hflags then
       let callee-sym = anf-slab-a slab head
       in if sym-pool-has-flag-u32 syms callee-sym sflag-frame-readonly then
-        escape-readonly-args-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles b args-lim esc
+        escape-readonly-args-anf c-masks pids singles b args-lim esc
       else
         let
-          (imp-b, imp-c) = anf-imported-frame-masks syms callee-sym n-args imported
-          cdid = lookup-sym-def sym-to-def callee-sym
+          (imp-b, imp-c) = anf-imported-frame-masks syms callee-sym n-args e.c-imported
+          cdid = lookup-sym-def e.c-sym-to-def callee-sym
           local-fb =
-            if bool/not in-case-scrut && ne-u32 cdid no-local-u32 && eq-u16 (pcol-get-or 0 fb-arities (DefId cdid)) n-args then
-              pcol-get-or 0 fb-masks (DefId cdid)
-            else 0
+            if bool/not in-case-scrut && cdid /= no-local-u32 && pcol-get-or 0 e.c-fb-arities (DefId cdid) == n-args then
+              pcol-get-or param-mask-empty e.c-fb-masks (DefId cdid)
+            else param-mask-empty
           local-c =
-            if ne-u32 cdid no-local-u32 && eq-u16 (pcol-get-or 0 c-arities (DefId cdid)) n-args then
-              pcol-get-or 0 c-masks (DefId cdid)
-            else 0
-          bm = if ne-u64 local-fb 0 then local-fb else (if in-case-scrut then 0 else (case imp-b of Some m -> m; None -> 0))
-          cm = if ne-u64 local-c 0 then local-c else (case imp-c of Some m -> m; None -> 0)
-        in if eq-u64 bm 0 && eq-u64 cm 0 then
-          escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles b args-lim esc
+            if cdid /= no-local-u32 && pcol-get-or 0 e.c-arities (DefId cdid) == n-args then
+              pcol-get-or param-mask-empty c-masks (DefId cdid)
+            else param-mask-empty
+          bm = if bool/not (param-mask-is-empty local-fb) then local-fb else (if in-case-scrut then param-mask-empty else (case imp-b of Some m -> m; None -> param-mask-empty))
+          cm = if bool/not (param-mask-is-empty local-c) then local-c else (case imp-c of Some m -> m; None -> param-mask-empty)
+        in if param-mask-is-empty bm && param-mask-is-empty cm then
+          escape-range-anf c-masks pids singles b args-lim esc
         else
-          escape-call-args-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles b 0 ext bm cm esc
-    else if eq-u8 htag anf-tag-global then
-      escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles b args-lim esc
+          escape-call-args-anf c-masks pids singles b 0 ext bm cm esc
+    else if htag == anf-tag-global then
+      escape-range-anf c-masks pids singles b args-lim esc
     else
       case anf-plain-local-var slab head of
-        Some sid | bool/not in-tail && bitset-test singles (u32-to-u64 sid) ->
-          escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles b args-lim esc
+        Some sid | bool/not in-tail && bitset-test singles (u32-to-u64 (local-id-raw sid)) ->
+          escape-range-anf c-masks pids singles b args-lim esc
         _ ->
-          let e1 = escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False head esc
-          in escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles b args-lim e1
-  else if eq-u8 tag anf-tag-prim then
+          let e1 = escape-node-anf c-masks pids singles False False head esc
+          in escape-range-anf c-masks pids singles b args-lim e1
+  else if tag == anf-tag-prim then
     let n-args = anf-slab-arity slab nid
-    in if gt-u16 n-args 0 && sym-pool-has-flag-u32 syms a sflag-closure-inspect then
+    in if n-args > 0 && sym-pool-has-flag-u32 syms a sflag-closure-inspect then
       let
         arg0 = AnfNodeId (extra-u32 slab.anf-extra-pool b)
         e1 = case anf-plain-local-var slab arg0 of
           Some _ -> esc
-          None -> escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False arg0 esc
-      in escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles (wrapping-add-u32 b 1) (wrapping-add-u32 b ext) e1
+          None -> escape-node-anf c-masks pids singles False False arg0 esc
+      in escape-range-anf c-masks pids singles (wrapping-add-u32 b 1) (wrapping-add-u32 b ext) e1
     else
-      escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles b (wrapping-add-u32 b ext) esc
-  else if eq-u8 tag anf-tag-ctor then
-    escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles a (wrapping-add-u32 a b) esc
-  else if eq-u8 tag anf-tag-lambda then
-    escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported (filter-pids-in-extra slab.anf-extra-pool b ext pids) singles False False (AnfNodeId a) esc
-  else if eq-u8 tag anf-tag-join then
+      escape-range-anf c-masks pids singles b (wrapping-add-u32 b ext) esc
+  else if tag == anf-tag-ctor then
+    escape-range-anf c-masks pids singles a (wrapping-add-u32 a b) esc
+  else if tag == anf-tag-lambda then
+    escape-node-anf c-masks (filter-pids-in-extra slab.anf-extra-pool b ext pids) singles False False (AnfNodeId a) esc
+  else if tag == anf-tag-join then
     let
       pids1 = filter-pids-in-extra slab.anf-extra-pool aux ext pids
-      e1 = escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids1 singles b (wrapping-add-u32 b ext) esc
-    in escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids1 singles False False (AnfNodeId a) e1
-  else if eq-u8 tag anf-tag-region then
-    if eq-u32 aux 0 || eq-u32 aux 5 then
-      let e1 = escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False (AnfNodeId a) esc
-      in escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False (AnfNodeId b) e1
-    else if eq-u32 aux 1 || eq-u32 aux 4 then
-      let e1 = escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False (AnfNodeId a) esc
-      in escape-range-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles b (wrapping-add-u32 b ext) e1
+      e1 = escape-range-anf c-masks pids1 singles b (wrapping-add-u32 b ext) esc
+    in escape-node-anf c-masks pids1 singles False False (AnfNodeId a) e1
+  else if tag == anf-tag-region then
+    if aux == 0 || aux == 5 then
+      let e1 = escape-node-anf c-masks pids singles False False (AnfNodeId a) esc
+      in escape-node-anf c-masks pids singles False False (AnfNodeId b) e1
+    else if aux == 1 || aux == 4 then
+      let e1 = escape-node-anf c-masks pids singles False False (AnfNodeId a) esc
+      in escape-range-anf c-masks pids singles b (wrapping-add-u32 b ext) e1
     else
-      escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles False False (AnfNodeId a) esc
+      escape-node-anf c-masks pids singles False False (AnfNodeId a) esc
   else esc
 
-escape-clauses-anf: AnfSlab -> SymPool -> PackedCol SymId U32 -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> List EscapeClause -> U64 -> U64
-escape-clauses-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported clauses esc = case clauses of
+escape-clauses-anf: (env: Read ConsumedEnv) => PackedCol DefId ParamMask -> List EscapeClause -> ParamMask -> ParamMask
+escape-clauses-anf c-masks clauses esc = case clauses of
   Nil -> esc
   Cons (EscapeClause body pids singles) rest ->
-    let e1 = escape-node-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported pids singles True False body esc
-    in escape-clauses-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported rest e1
+    let e1 = escape-node-anf c-masks pids singles True False body esc
+    in escape-clauses-anf c-masks rest e1
 
-init-consumed-cols: U32 -> U32 -> AnfSlab -> SymPool -> (ColBuilder DefId U16) %1 -> (ColBuilder DefId U64) %1 -> (ColBuilder DefId U8) %1 -> List U32 -> (PackedCol DefId U16, PackedCol DefId U64, PackedCol DefId U8, List U32)
+init-consumed-cols: U32 -> U32 -> AnfSlab -> SymPool -> (ColBuilder DefId U16) %1 -> (ColBuilder DefId ParamMask) %1 -> (ColBuilder DefId U8) %1 -> List U32 -> (PackedCol DefId U16, PackedCol DefId ParamMask, PackedCol DefId U8, List U32)
 init-consumed-cols cur lim slab syms c-arities c-masks in-q queue =
-  if lt-u32 cur lim then
+  if cur < lim then
     case anf-slab-def slab (DefId cur) of
       None ->
         let
           a1 = cbuild-push-only c-arities 0
-          m1 = cbuild-push-only c-masks 0
+          m1 = cbuild-push-only c-masks param-mask-empty
           q1 = cbuild-push-only in-q 0
         in init-consumed-cols (wrapping-add-u32 cur 1) lim slab syms a1 m1 q1 queue
       Some drow ->
@@ -1204,47 +1257,49 @@ init-consumed-cols cur lim slab syms c-arities c-masks in-q queue =
           ar = def-first-clause-arity slab drow
           dflags = unpack-def-flags drow
           ok =
-            ne-u16 (bit-and-u16 dflags adef-flag-pure-openings) 0
+            (dflags & adef-flag-pure-openings) /= 0
               && bool/not (sym-pool-has-flag-u32 syms drow.adef-name-sym sflag-main-entry)
-              && gt-u16 ar 0
-              && le-u16 ar 64
-          init-m = if ok then full-arity-mask ar else 0
+              && ar > 0
+              && ar <= 64
+          init-m = if ok then param-mask-full ar else param-mask-empty
+          active = bool/not (param-mask-is-empty init-m)
           a1 = cbuild-push-only c-arities (if ok then ar else 0)
           m1 = cbuild-push-only c-masks init-m
-          q1 = cbuild-push-only in-q (if ne-u64 init-m 0 then 1 else 0)
-          queue1 = if ne-u64 init-m 0 then Cons cur queue else queue
+          q1 = cbuild-push-only in-q (if active then 1 else 0)
+          queue1 = if active then Cons cur queue else queue
         in init-consumed-cols (wrapping-add-u32 cur 1) lim slab syms a1 m1 q1 queue1
   else (cbuild-to-packed c-arities, cbuild-to-packed c-masks, cbuild-to-packed in-q, reverse queue)
 
-consumed-worklist-anf: U32 -> U32 -> List U32 -> PackedCol DefId U8 -> AnfSlab -> SymPool -> PackedCol SymId U32 -> CallerIndex -> PackedCol DefId U16 -> PackedCol DefId U64 -> PackedCol DefId U16 -> PackedCol DefId U64 -> ImportedBorrows -> Array (List EscapeClause) -> PackedCol DefId U64
-consumed-worklist-anf step lim queue in-q slab syms sym-to-def rev-callers fb-arities fb-masks c-arities c-masks imported prepared =
-  case queue of
+consumed-worklist-anf: (env: Read ConsumedEnv) => U32 -> U32 -> List U32 -> PackedCol DefId U8 -> PackedCol DefId ParamMask -> PackedCol DefId ParamMask
+consumed-worklist-anf step lim queue in-q c-masks =
+  let e = ask
+  in case queue of
     Nil -> c-masks
     Cons did rest ->
-      if lt-u32 step lim then
+      if step < lim then
         let
           next-step = wrapping-add-u32 step 1
           in-q1 = pcol-put in-q (DefId did) 0
-          cur-mask = pcol-get-or 0 c-masks (DefId did)
-        in if eq-u64 cur-mask 0 then
-          consumed-worklist-anf next-step lim rest in-q1 slab syms sym-to-def rev-callers fb-arities fb-masks c-arities c-masks imported prepared
-        else case array/get prepared (u64-to-nat-clamped (u32-to-u64 did)) of
+          cur-mask = pcol-get-or param-mask-empty c-masks (DefId did)
+        in if param-mask-is-empty cur-mask then
+          consumed-worklist-anf next-step lim rest in-q1 c-masks
+        else case array/get e.c-prepared (u64-to-nat-clamped (u32-to-u64 did)) of
           None ->
-            consumed-worklist-anf next-step lim rest in-q1 slab syms sym-to-def rev-callers fb-arities fb-masks c-arities c-masks imported prepared
+            consumed-worklist-anf next-step lim rest in-q1 c-masks
           Some clauses ->
             let
-              esc = escape-clauses-anf slab syms sym-to-def fb-arities fb-masks c-arities c-masks imported clauses 0
-              next-mask = mask-clear-bits cur-mask esc
-            in if eq-u64 cur-mask next-mask then
-              consumed-worklist-anf next-step lim rest in-q1 slab syms sym-to-def rev-callers fb-arities fb-masks c-arities c-masks imported prepared
+              esc = escape-clauses-anf c-masks clauses param-mask-empty
+              next-mask = param-mask-clear-bits cur-mask esc
+            in if cur-mask == next-mask then
+              consumed-worklist-anf next-step lim rest in-q1 c-masks
             else
               let
                 c-masks1 = pcol-put c-masks (DefId did) next-mask
-                callers = callers-of rev-callers (DefId did)
-                to-wake = if ne-u64 next-mask 0 then Cons did callers else callers
+                callers = callers-of e.c-rev-callers (DefId did)
+                to-wake = if bool/not (param-mask-is-empty next-mask) then Cons did callers else callers
                 (next-q, next-in-q) = enqueue-def-ids to-wake rest in-q1
-              in consumed-worklist-anf next-step lim next-q next-in-q slab syms sym-to-def rev-callers fb-arities fb-masks c-arities c-masks1 imported prepared
-      else all-zero-masks slab
+              in consumed-worklist-anf next-step lim next-q next-in-q c-masks1
+      else all-zero-masks e.c-slab
 
 -- ------------------------------------------------------------------
 -- 5. Interprocedural Unique Return (`returns-unique`) over `AnfSlab`
@@ -1275,7 +1330,7 @@ index-seeded-uniq-fns syms pairs =
 #[diverges]
 ctor-args-need-storage-anf: AnfSlab -> TypePool -> DenseBitSet -> DenseBitSet -> DenseBitSet -> U32 -> U32 -> Bool
 ctor-args-need-storage-anf slab tpool uniq-heads uniq-fns uniq-locals cur lim =
-  if lt-u32 cur lim then
+  if cur < lim then
     let
       arg = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
       hit =
@@ -1287,10 +1342,10 @@ ctor-args-need-storage-anf slab tpool uniq-heads uniq-fns uniq-locals cur lim =
 #[diverges]
 alts-are-unique-alloc-anf: AnfSlab -> TypePool -> DenseBitSet -> DenseBitSet -> DenseBitSet -> U32 -> U32 -> Bool
 alts-are-unique-alloc-anf slab tpool uniq-heads uniq-fns uniq-locals cur lim =
-  if lt-u32 cur lim then
+  if cur < lim then
     let
       alt-nid = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
-      body = if eq-u8 (anf-slab-tag slab alt-nid) anf-tag-alt then AnfNodeId (anf-slab-a slab alt-nid) else alt-nid
+      body = if anf-slab-tag slab alt-nid == anf-tag-alt then AnfNodeId (anf-slab-a slab alt-nid) else alt-nid
     in node-is-unique-alloc-anf slab tpool uniq-heads uniq-fns uniq-locals body
       && alts-are-unique-alloc-anf slab tpool uniq-heads uniq-fns uniq-locals (wrapping-add-u32 cur 1) lim
   else True
@@ -1301,7 +1356,7 @@ node-is-unique-alloc-anf slab tpool uniq-heads uniq-fns uniq-locals nid =
   let
     tid = anf-slab-type slab nid
     hsym = type-pool-head-sym tpool tid
-  in if ne-u32 hsym sym-raw-none && bitset-test uniq-heads (u32-to-u64 hsym) then
+  in if hsym /= sym-raw-none && bitset-test uniq-heads (u32-to-u64 hsym) then
     True
   else
     let
@@ -1310,45 +1365,45 @@ node-is-unique-alloc-anf slab tpool uniq-heads uniq-fns uniq-locals nid =
       b = anf-slab-b slab nid
       ext = anf-slab-extra slab nid
       aux = anf-slab-aux slab nid
-    in if eq-u8 tag anf-tag-local then
+    in if tag == anf-tag-local then
       bitset-test uniq-locals (u32-to-u64 a)
-    else if eq-u8 tag anf-tag-if then
-      if eq-u32 aux 1 then
+    else if tag == anf-tag-if then
+      if aux == 1 then
         node-is-unique-alloc-anf slab tpool uniq-heads uniq-fns uniq-locals (AnfNodeId b)
       else
         node-is-unique-alloc-anf slab tpool uniq-heads uniq-fns uniq-locals (AnfNodeId b)
           && node-is-unique-alloc-anf slab tpool uniq-heads uniq-fns uniq-locals (AnfNodeId ext)
-    else if eq-u8 tag anf-tag-let && ne-u32 aux no-local-u32 then
+    else if tag == anf-tag-let && aux /= no-local-u32 then
       let
         rhs = AnfNodeId a
         body = AnfNodeId b
         next-locals =
           if node-is-unique-alloc-anf slab tpool uniq-heads uniq-fns uniq-locals rhs
-            && le-u32 (anf-local-use-count slab aux body) 1 then
+            && anf-local-use-count slab (LocalId aux) body <= 1 then
             bitset-set uniq-locals (u32-to-u64 aux)
           else uniq-locals
       in node-is-unique-alloc-anf slab tpool uniq-heads uniq-fns next-locals body
-    else if eq-u8 tag anf-tag-switch && eq-u32 aux 0 then
+    else if tag == anf-tag-switch && aux == 0 then
       alts-are-unique-alloc-anf slab tpool uniq-heads uniq-fns uniq-locals b (wrapping-add-u32 b ext)
-    else if eq-u8 tag anf-tag-ctor then
+    else if tag == anf-tag-ctor then
       let n = anf-slab-arity slab nid
-      in if eq-u16 n 0 then False
-      else if ne-u32 aux sym-raw-tuple && type-pool-is-arrow tpool tid then False
+      in if n == 0 then False
+      else if aux /= sym-raw-tuple && type-pool-is-arrow tpool tid then False
       else ctor-args-need-storage-anf slab tpool uniq-heads uniq-fns uniq-locals a (wrapping-add-u32 a b)
-    else if eq-u8 tag anf-tag-app then
-      if eq-u16 (anf-slab-arity slab nid) 0 || type-pool-is-arrow tpool tid then False
+    else if tag == anf-tag-app then
+      if anf-slab-arity slab nid == 0 || type-pool-is-arrow tpool tid then False
       else
         let
           head = AnfNodeId a
           hflags = anf-slab-flags slab head
-        in eq-u8 (anf-slab-tag slab head) anf-tag-global
-          && eq-u8 (bit-and-u8 hflags (bit-or-u8 anf-gflag-qualified anf-gflag-method)) 0
+        in anf-slab-tag slab head == anf-tag-global
+          && (hflags & ((anf-gflag-qualified | anf-gflag-method))) == 0
           && bitset-test uniq-fns (u32-to-u64 (anf-slab-a slab head))
     else False
 
 clauses-return-unique-anf: AnfSlab -> TypePool -> DenseBitSet -> DenseBitSet -> U32 -> U32 -> Bool
 clauses-return-unique-anf slab tpool uniq-heads uniq-fns cur lim =
-  if lt-u32 cur lim then
+  if cur < lim then
     case anf-slab-clause slab (ClauseId cur) of
       None -> False
       Some crow ->
@@ -1358,11 +1413,11 @@ clauses-return-unique-anf slab tpool uniq-heads uniq-fns cur lim =
 
 init-returns-unique-anf: U32 -> U32 -> AnfSlab -> DenseBitSet -> List U32 -> (List U32, DenseBitSet)
 init-returns-unique-anf cur lim slab seeded-fns active =
-  if lt-u32 cur lim then
+  if cur < lim then
     case anf-slab-def slab (DefId cur) of
       None -> init-returns-unique-anf (wrapping-add-u32 cur 1) lim slab seeded-fns active
       Some drow ->
-        if ne-u16 (bit-and-u16 (unpack-def-flags drow) adef-flag-pure-openings) 0 then
+        if ((unpack-def-flags drow) & adef-flag-pure-openings) /= 0 then
           init-returns-unique-anf (wrapping-add-u32 cur 1) lim slab (bitset-set seeded-fns (u32-to-u64 drow.adef-name-sym)) (Cons cur active)
         else
           init-returns-unique-anf (wrapping-add-u32 cur 1) lim slab seeded-fns active
@@ -1415,11 +1470,11 @@ remove-unique-defs rejected slab rev-callers fns queue seen = case rejected of
 -- A sparse round with no removals uses no extra convergence fuel.
 fixpoint-returns-unique-anf: U32 -> U32 -> AnfSlab -> TypePool -> DenseBitSet -> DenseBitSet -> CallerIndex -> List U32 -> List U32 -> DenseBitSet -> DenseBitSet
 fixpoint-returns-unique-anf step lim slab tpool uniq-heads seeded rev-callers candidates pending fns =
-  if lt-u32 step lim then
+  if step < lim then
     let
       failed = rejected-unique-defs pending slab tpool uniq-heads seeded fns Nil
       removals = case failed of
-        Nil -> if eq-u32 step 0 then Nil else rejected-unique-defs candidates slab tpool uniq-heads seeded fns Nil
+        Nil -> if step == 0 then Nil else rejected-unique-defs candidates slab tpool uniq-heads seeded fns Nil
         _ -> failed
     in case removals of
       Nil -> fns
@@ -1460,28 +1515,34 @@ anf-compute-all-ownership bundle allow-cross-def tail-groups imported frame-unsa
       tpool = bundle.abun-types
       slab = bundle.abun-slab
       ndefs = anf-slab-def-count slab
-      cap = if eq-u32 ndefs 0 then (4: U64) else u32-to-u64 ndefs
+      cap = if ndefs == 0 then (4: U64) else u32-to-u64 ndefs
       sym-to-def = build-sym-to-def-col slab syms
       rev-callers = build-reverse-callers-col slab sym-to-def
       max-steps =
-        let capped = if lt-u32 16384 ndefs then (16384: U32) else ndefs
+        let capped = if (16384: U32) < ndefs then (16384: U32) else ndefs
         in wrapping-add-u32 (wrapping-mul-u32 capped (wrapping-add-u32 capped 64)) 16384
       -- 1. Perceus `#b` borrow modes (seeded with reuse-scrutinee exclusions)
       group-counts = count-tail-groups-anf 0 ndefs slab syms tail-groups empty
       (b-elig, b-arities, b-init, b-inq, b-q) =
         init-borrow-cols 0 ndefs slab syms tpool tail-groups group-counts (cbuild-with-capacity cap) (cbuild-with-capacity cap) (cbuild-with-capacity cap) (cbuild-with-capacity cap) Nil
-      b-settled = borrow-worklist-anf 0 max-steps b-q b-inq slab syms sym-to-def rev-callers b-elig b-arities b-init imported
+      b-settled =
+        with (env = Read (BorrowEnv slab syms sym-to-def rev-callers b-elig b-arities imported)) in
+          borrow-worklist-anf 0 max-steps b-q b-inq b-init
       borrows-map = materialize-mask-map 0 ndefs slab syms b-arities b-settled empty
       -- 2. Frame-safe `#b` borrows (`RC_FRAME`)
       (fb-init, fb-inq, fb-q) =
         init-fborrow-cols 0 ndefs slab syms b-settled frame-unsafe (cbuild-with-capacity cap) (cbuild-with-capacity cap) Nil
-      fb-settled = fborrow-worklist-anf 0 max-steps fb-q fb-inq slab syms sym-to-def rev-callers b-arities fb-init
+      fb-settled =
+        with (env = Read (FrameBorrowEnv slab syms sym-to-def rev-callers b-arities)) in
+          fborrow-worklist-anf 0 max-steps fb-q fb-inq fb-init
       fborrows-map = materialize-mask-map 0 ndefs slab syms b-arities fb-settled empty
       -- 3. Non-escaping `consumed` parameters
       (c-arities, c-init, c-inq, c-q) =
         init-consumed-cols 0 ndefs slab syms (cbuild-with-capacity cap) (cbuild-with-capacity cap) (cbuild-with-capacity cap) Nil
       prepared = prepare-escape-inputs slab (fcol-from-packed c-init)
-      c-settled = consumed-worklist-anf 0 max-steps c-q c-inq slab syms sym-to-def rev-callers b-arities fb-settled c-arities c-init imported prepared
+      c-settled =
+        with (env = Read (ConsumedEnv slab syms sym-to-def rev-callers b-arities fb-settled c-arities imported prepared)) in
+          consumed-worklist-anf 0 max-steps c-q c-inq c-init
       consumed-map = materialize-mask-map 0 ndefs slab syms c-arities c-settled empty
       -- 4. Interprocedural unique return (`returns-unique`)
       seed-pairs = hash-map/to-list seed-hash-flags

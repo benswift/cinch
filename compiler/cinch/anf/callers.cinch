@@ -1,5 +1,6 @@
 -- | Reverse edges for the ANF ownership worklists. A head per definition
 -- holds the most recent caller. Only additional callers need link rows.
+import algebra/bits ((&), (|), (<<), (>>))
 import cinch/anf/slab (
   AnfNodeId, AnfSlab, DefId, anf-gflag-foreign, anf-gflag-method, anf-gflag-qualified,
   anf-slab-a, anf-slab-def, anf-slab-def-count, anf-slab-flags, anf-slab-node-count,
@@ -14,9 +15,8 @@ import cinch/soa/storable (
 import cinch/soa/sym-pool (SymPool, sym-pool-len)
 import data/list (Cons, List, Nil)
 import data/machine (
-  bit-and-u8, bit-or-u8, bit-or-u64, eq-u8, eq-u32, eq-u64, lt-u32, lt-u64, max-bound-u64,
-  ne-u32, u32-to-u64, wrapping-add-u32, wrapping-add-u64, wrapping-shl-u64,
-  wrapping-shr-u64, wrapping-sub-u32, wrapping-sub-u64, wrapping-u64-to-u32
+  max-bound-u64, u32-to-u64, wrapping-add-u32, wrapping-add-u64, wrapping-sub-u32,
+  wrapping-sub-u64, wrapping-u64-to-u32
 )
 import data/option (None, Some)
 
@@ -25,17 +25,17 @@ export build-sym-to-def-col, lookup-sym-def
 
 is-plain-cuse-flags: U8 -> Bool
 is-plain-cuse-flags hflags =
-  eq-u8 (bit-and-u8 hflags (bit-or-u8 anf-gflag-foreign (bit-or-u8 anf-gflag-qualified anf-gflag-method))) 0
+  (hflags & ((anf-gflag-foreign | ((anf-gflag-qualified | anf-gflag-method))))) == 0
 
 fill-symbols: U64 -> U64 -> (ColBuilder SymId U32) %1 -> ColBuilder SymId U32
 fill-symbols cur lim col =
-  if lt-u64 cur lim then
+  if cur < lim then
     fill-symbols (wrapping-add-u64 cur 1) lim (cbuild-push-only col no-local-u32)
   else col
 
 populate-symbols: U32 -> U32 -> AnfSlab -> (ColBuilder SymId U32) %1 -> ColBuilder SymId U32
 populate-symbols cur lim slab col =
-  if lt-u32 cur lim then
+  if cur < lim then
     let next = case anf-slab-def slab (DefId cur) of
           Some row -> cbuild-set col (SymId (u32-to-u64 row.adef-name-sym)) cur
           None -> col
@@ -63,7 +63,7 @@ data %1 CallerBuilder
 
 fill-heads: U32 -> U32 -> (ColBuilder DefId U64) %1 -> ColBuilder DefId U64
 fill-heads cur lim col =
-  if lt-u32 cur lim then
+  if cur < lim then
     fill-heads (wrapping-add-u32 cur 1) lim (cbuild-push-only col max-bound-u64)
   else col
 
@@ -73,22 +73,22 @@ add-caller: CallerBuilder %1 -> U32 -> DefId -> CallerBuilder
 add-caller builder caller callee = case builder of
   CallerBuilder heads links ->
     let (current, old) = cbuild-get-or-keep max-bound-u64 heads callee in
-    if eq-u32 (wrapping-u64-to-u32 old) caller then CallerBuilder current links
+    if wrapping-u64-to-u32 old == caller then CallerBuilder current links
     else
       let (more, previous) =
-            if eq-u64 old max-bound-u64 then (links, u32-to-u64 no-local-u32)
+            if old == max-bound-u64 then (links, u32-to-u64 no-local-u32)
             else cbuild-push links old
-          head = bit-or-u64 (wrapping-shl-u64 previous 32) (u32-to-u64 caller)
+          head = (((previous << 32)) | (u32-to-u64 caller))
       in CallerBuilder (cbuild-set current callee head) more
 
 scan-calls: U32 -> U32 -> AnfSlab -> PackedCol SymId U32 -> U32 -> CallerBuilder %1 -> CallerBuilder
 scan-calls cur lim slab syms caller builder =
-  if lt-u32 cur lim then
+  if cur < lim then
     let nid = AnfNodeId cur
         next =
-          if eq-u8 (anf-slab-tag slab nid) anf-tag-global && is-plain-cuse-flags (anf-slab-flags slab nid) then
+          if anf-slab-tag slab nid == anf-tag-global && is-plain-cuse-flags (anf-slab-flags slab nid) then
             let callee = lookup-sym-def syms (anf-slab-a slab nid) in
-            if ne-u32 callee no-local-u32 && ne-u32 callee caller then
+            if callee /= no-local-u32 && callee /= caller then
               add-caller builder caller (DefId callee)
             else builder
           else builder
@@ -99,7 +99,7 @@ scan-calls cur lim slab syms caller builder =
 -- the original descending caller order, including for shared callees.
 scan-defs: U32 -> AnfSlab -> PackedCol SymId U32 -> CallerBuilder %1 -> CallerBuilder
 scan-defs remaining slab syms builder =
-  if eq-u32 remaining 0 then builder
+  if remaining == 0 then builder
   else
     let did = wrapping-sub-u32 remaining 1
         next = case anf-slab-def slab (DefId did) of
@@ -107,7 +107,7 @@ scan-defs remaining slab syms builder =
           Some row ->
             let
               n = anf-slab-node-count slab
-              limit = if lt-u32 row.adef-root-node n then wrapping-add-u32 row.adef-root-node 1 else n
+              limit = if row.adef-root-node < n then wrapping-add-u32 row.adef-root-node 1 else n
             in scan-calls row.adef-start-node limit slab syms did builder
     in scan-defs did slab syms next
 
@@ -121,10 +121,10 @@ build-reverse-callers-col slab syms =
 -- Every caller occurs at most once, so the definition count bounds a chain.
 read-callers: U64 -> FrozenCol U64 U64 -> U64 -> List U32 -> List U32
 read-callers fuel links word acc =
-  if eq-u64 fuel 0 || eq-u64 word max-bound-u64 then acc
+  if fuel == 0 || word == max-bound-u64 then acc
   else
     let more = Cons (wrapping-u64-to-u32 word) acc
-        previous = wrapping-shr-u64 word 32
+        previous = (word >> 32)
     in read-callers (wrapping-sub-u64 fuel 1) links (fcol-get-or max-bound-u64 links previous) more
 
 callers-of: CallerIndex -> DefId -> List U32

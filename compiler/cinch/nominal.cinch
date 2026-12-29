@@ -1,6 +1,7 @@
 -- Definition-site nominal contracts. These private type facts grant no
 -- source names; only the interface's export table builds a source scope.
 
+import algebra/bits ((&), (|), (<<), (>>))
 import algebra/semigroup
 import cinch/ast
 import cinch/ast as ast
@@ -15,8 +16,7 @@ import data/hash-map as hash-map
 import data/list (all, elem, reverse)
 import data/list as list
 import data/machine (
-  bit-and-i64, eq-u8, lt-i64, wrapping-add-i64, wrapping-i64-to-u8, wrapping-shl-i64,
-  wrapping-shr-i64, wrapping-sub-i64, wrapping-u8-to-i64
+  wrapping-add-i64, wrapping-i64-to-u8, wrapping-sub-i64, wrapping-u8-to-i64
 )
 import data/nat (div, from-i64, rem)
 import data/string (byte-length, byte-length-i64, find-byte-from, from-bytes, slice-bytes, to-bytes)
@@ -207,9 +207,9 @@ byte-at raw i = if 0 <= i && i < len-i64 raw then bytes/get-u8-at raw i else 0
 identity-escaped-size-f: Nat -> Bytes -> I64 -> I64 -> I64 -> I64
 identity-escaped-size-f fuel input length at size =
   if fuel == 0 then size
-  else if lt-i64 at length then
+  else if at < length then
     let code = classify-identity-byte (byte-at input at)
-        next = if lt-i64 code 256 then wrapping-add-i64 size 1 else wrapping-add-i64 size 3
+        next = if code < 256 then wrapping-add-i64 size 1 else wrapping-add-i64 size 3
     in identity-escaped-size-f (fuel - 1) input length (wrapping-add-i64 at 1) next
   else size
 
@@ -220,7 +220,7 @@ identity-escaped-size input start =
 
 identity-digit: I64 -> U8
 identity-digit code =
-  wrapping-i64-to-u8 (wrapping-add-i64 (if lt-i64 code 10 then 48 else 87) code)
+  wrapping-i64-to-u8 (wrapping-add-i64 (if code < 10 then 48 else 87) code)
 
 -- The size pass and writer use the same classification. Offsets fit in
 -- I64 even at the maximum accepted input length. Check each destination
@@ -233,7 +233,7 @@ write-identity-loop fuel input length at output pos limit =
   else if 0 <= pos && pos < len-i64 output then
     let code = classify-identity-byte (byte-at input at)
         next = wrapping-add-i64 at 1
-    in if lt-i64 code 256 then
+    in if code < 256 then
       let plain = set-u8-at output pos (wrapping-i64-to-u8 code) in
       write-identity-loop (fuel - 1) input length next output (wrapping-add-i64 pos 1) limit
     else
@@ -241,8 +241,8 @@ write-identity-loop fuel input length at output pos limit =
           lo = wrapping-add-i64 pos 2
       in if 0 <= hi && hi < len-i64 output && 0 <= lo && lo < len-i64 output then
         let dollar = set-u8-at output pos 36
-            high = set-u8-at output hi (identity-digit (bit-and-i64 (wrapping-shr-i64 code 4) 15))
-            low = set-u8-at output lo (identity-digit (bit-and-i64 code 15))
+            high = set-u8-at output hi (identity-digit ((((code >> 4)) & 15)))
+            low = set-u8-at output lo (identity-digit ((code & 15)))
         in write-identity-loop (fuel - 1) input length next output (wrapping-add-i64 pos 3) limit
       else False
   else False
@@ -329,7 +329,7 @@ raw-identity-size: Nat -> Bytes -> I64 -> I64 -> I64 -> I64
 raw-identity-size fuel input end at size =
   if fuel == 0 || at >= end then size
   else
-    let step = if eq-u8 (byte-at input at) 36 then 3 else 1 in
+    let step = if byte-at input at == 36 then 3 else 1 in
     raw-identity-size (fuel - 1) input end (wrapping-add-i64 at step) (wrapping-add-i64 size 1)
 
 raw-identity-hex: U8 -> I64
@@ -345,8 +345,8 @@ unescape-byte canonical input at =
   let high = raw-identity-hex (byte-at input (wrapping-add-i64 at 1))
       low = raw-identity-hex (byte-at input (wrapping-add-i64 at 2))
   in if high < 16 && low < 16 then
-    let byte = wrapping-add-i64 (wrapping-shl-i64 high 4) low in
-    if canonical && lt-i64 (classify-identity-byte (wrapping-i64-to-u8 byte)) 256 then -1 else byte
+    let byte = wrapping-add-i64 ((high << 4)) low in
+    if canonical && classify-identity-byte (wrapping-i64-to-u8 byte) < 256 then -1 else byte
   else -1
 
 valid-raw-interface-global: String -> Bool
@@ -359,8 +359,8 @@ valid-raw-identity-scan fuel name raw end at =
   else if fuel == 0 || at > end then False
   else
     let code = byte-at raw at in
-    if lt-i64 (classify-identity-byte code) 256 then valid-raw-identity-scan (fuel - 1) name raw end (wrapping-add-i64 at 1)
-    else if eq-u8 code 36 && wrapping-add-i64 at 2 < end then
+    if classify-identity-byte code < 256 then valid-raw-identity-scan (fuel - 1) name raw end (wrapping-add-i64 at 1)
+    else if code == 36 && wrapping-add-i64 at 2 < end then
       let byte = unescape-byte True raw at in
       if byte < 0 then False
       else if byte < 128 then valid-raw-identity-scan (fuel - 1) name raw end (wrapping-add-i64 at 3)
@@ -374,10 +374,10 @@ write-raw-identity fuel canonical separator input end at output pos =
   else if fuel == 0 || at > end then False
   else if 0 <= pos && pos < len-i64 output then
     let code = byte-at input at in
-    if lt-i64 (classify-identity-byte code) 256 || (at == separator && eq-u8 code 46) then
+    if classify-identity-byte code < 256 || (at == separator && code == 46) then
       let written = set-u8-at output pos code in
       write-raw-identity (fuel - 1) canonical separator input end (wrapping-add-i64 at 1) output (wrapping-add-i64 pos 1)
-    else if eq-u8 code 36 && wrapping-add-i64 at 2 < end then
+    else if code == 36 && wrapping-add-i64 at 2 < end then
       let byte = unescape-byte canonical input at in
       if byte < 0 then False else
         let written = set-u8-at output pos (wrapping-i64-to-u8 byte) in
