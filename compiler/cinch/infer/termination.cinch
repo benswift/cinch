@@ -1059,7 +1059,7 @@ check-mutual-explicit: CompileTuning -> Store -> list/List Decl -> TermEnv -> li
 check-mutual-explicit tuning st ds base-env defs =
   if all-defs-have-decreases ds defs then
     let total = if tuning.workers == 1 then 0 else length-nat defs in
-    if total < 16 then Some (check-all-explicit-in-scc st ds base-env defs defs)
+    if total < 4 then Some (check-all-explicit-in-scc st ds base-env defs defs)
     else
       let chunks = chunk-list (tuning-chunk-size tuning total) defs
           results = parMap (\batch -> check-all-explicit-in-scc st ds base-env defs batch) chunks

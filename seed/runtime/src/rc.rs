@@ -631,6 +631,9 @@ pub unsafe extern "C" fn cinch_mark_mt(word: i64) {
     }
     let mut stack = [std::mem::MaybeUninit::<(*mut u8, usize)>::uninit(); MARK_STACK];
     let mut sp: usize = 0;
+    // Lazy heap overflow stack so deep non-cons graphs stay read-only
+    // and O(1) per pop; pointer reversal remains strictly as an OOM fallback.
+    let mut overflow: Vec<(*mut u8, usize)> = Vec::new();
     // The next slot of `cur` to visit (0 on a fresh visit). Scanning
     // low-to-high lets `Cons(head, tail)` visit `head` first and
     // tail-descend on `tail` in O(1) stack depth without spilling.
@@ -670,19 +673,27 @@ pub unsafe extern "C" fn cinch_mark_mt(word: i64) {
                 h = ch;
                 continue;
             }
-            // Depth exceeded `MARK_STACK`: mark the entire subtree rooted
-            // at `c` using strictly O(1)-stack pointer reversal, then
-            // resume scanning `cur` from `after`.
+            if overflow.try_reserve(1).is_ok() {
+                overflow.push((cur, after));
+                cur = c;
+                h = ch;
+                continue;
+            }
+            // Out of memory for the overflow stack: mark the subtree
+            // rooted at `c` using strictly O(1)-stack pointer reversal.
             unsafe { mark_mt_pointer_reversal(c, ch) };
             resume = after;
             continue;
         }
-        if sp == 0 {
+        let (parent, after) = if let Some(entry) = overflow.pop() {
+            entry
+        } else if sp == 0 {
             return;
-        }
-        sp -= 1;
-        // SAFETY: `stack[0..sp]` was written before `sp` was incremented.
-        let (parent, after) = unsafe { stack[sp].assume_init() };
+        } else {
+            sp -= 1;
+            // SAFETY: `stack[0..sp]` was written before `sp` was incremented.
+            unsafe { stack[sp].assume_init() }
+        };
         cur = parent;
         h = unsafe { block::read_header(cur) };
         resume = after;
@@ -2039,5 +2050,72 @@ mod tests {
         }
         let freed = freed_by(|| unsafe { cinch_drop_mt(root) });
         assert_eq!(freed.len(), LEN * 2);
+    }
+
+    #[test]
+    fn mark_mt_deep_left_nested_tree_uses_overflow_stack() {
+        const DEPTH: usize = 1000;
+        let mut nodes = Vec::with_capacity(DEPTH);
+        let mut cur = immortal_nil();
+        for _ in 0..DEPTH {
+            // Put the deep chain in slot 0 so slot 1 is still pending,
+            // forcing `cinch_mark_mt` past `MARK_STACK` onto `overflow`.
+            let sibling = ctor(CONS_O, &[immortal_nil(), immortal_nil()]);
+            let parent = ctor(CONS_O, &[cur, sibling]);
+            nodes.push(sibling);
+            nodes.push(parent);
+            cur = parent;
+        }
+        unsafe { cinch_mark_mt(cur) };
+        for &n in &nodes {
+            assert_eq!(rc_of(n), -1, "every node must be marked atomic");
+        }
+        let freed = freed_by(|| unsafe { cinch_drop_mt(cur) });
+        assert_eq!(freed.len(), DEPTH * 2);
+    }
+
+    #[test]
+    fn mark_mt_pointer_reversal_fallback_direct() {
+        const DEPTH: usize = 80;
+        let mut nodes = Vec::with_capacity(DEPTH + WIDE_MARK_STACK + 4);
+        let mut cur = immortal_nil();
+        for i in 0..DEPTH {
+            let n = if i % 10 == 0 {
+                // Include wide nodes (> NARROW_WORDS) to exercise `wide_slots`
+                let mut fields = vec![immortal_nil(); WIDE_MARK_STACK + 3];
+                fields[WIDE_MARK_STACK + 1] = cur;
+                let wide = unsafe {
+                    let p = block::allocate_ctor_desc(
+                        (WIDE_MARK_STACK + 3) * 8,
+                        {
+                            let mut d = vec![0u64; 3];
+                            d[block::DESC_TAG_WORD] = 0;
+                            d[block::DESC_WORDS_WORD] = (WIDE_MARK_STACK + 3) as u64;
+                            d[block::DESC_MASK_WORD] = (1u64 << (WIDE_MARK_STACK + 3)) - 1;
+                            Box::leak(d.into_boxed_slice()).as_ptr()
+                        },
+                        false,
+                    );
+                    for (slot, &val) in fields.iter().enumerate() {
+                        p.cast::<i64>().add(slot).write(val);
+                    }
+                    p as usize as i64
+                };
+                wide
+            } else {
+                let sib = ctor(CONS_O, &[immortal_nil(), immortal_nil()]);
+                nodes.push(sib);
+                ctor(CONS_O, &[cur, sib])
+            };
+            nodes.push(n);
+            cur = n;
+        }
+        let h = unsafe { claim(cur).expect("root must be claimable") };
+        unsafe { mark_mt_pointer_reversal(cur as usize as *mut u8, h) };
+        for &n in &nodes {
+            assert_eq!(rc_of(n), -1, "pointer-reversal fallback must mark all reachable nodes");
+        }
+        let freed = freed_by(|| unsafe { cinch_drop_mt(cur) });
+        assert_eq!(freed.len(), nodes.len());
     }
 }
