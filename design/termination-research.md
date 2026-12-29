@@ -423,6 +423,10 @@ the thirteen groups named `round6_` through `round18_`.
 
 ## Should divergence be an effect?
 
+The [effect refinement design](effect-refinements.md) develops this
+proposal into verification rules and an implementation plan. The
+experiments below record the behavior that motivated it.
+
 **Design proposal, pending implementation.** Give function types an
 inferred termination effect that has no handler. Keep it independent of the
 choice to suspend a computation. Preserve the existing source signatures
