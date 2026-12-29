@@ -247,6 +247,14 @@ pub unsafe fn allocate_shaped(size: usize, kind: u8, field: u32, zeroed: bool) -
     }
     let hdr = header(RC_FRESH, kind, field);
     let total = payload + HEADER_BYTES;
+    if !zeroed && matches!(kind, KIND_CTOR | KIND_CLOSURE | KIND_DICT) && crate::arena::is_active() {
+        let has_counted = unsafe { shaped_has_counted_slots(field, None) };
+        if let Some(p) = unsafe { crate::arena::serve_fast(total, HEADER_BYTES, has_counted) } {
+            unsafe { write_header(p, crate::arena::arena_header(kind, field)) };
+            crate::alloc_kinds::note_arena(kind, total);
+            return p;
+        }
+    }
     if !zeroed && total <= crate::small::MAX_SMALL {
         if let Some(base) = unsafe { crate::heap::alloc_block_fast_small(total, hdr) } {
             let p = unsafe { base.add(HEADER_BYTES) };

@@ -1199,6 +1199,7 @@ pub extern "C" fn cinch_exit_check(code: i64) -> i64 {
     if !crate::heap::leak_check() {
         return code;
     }
+    crate::arena::drain_chunk_pool();
     let (_, _, immortal, _) = crate::heap::block_stats();
     let live = crate::heap::live_blocks();
     let leaked = live.saturating_sub(immortal);

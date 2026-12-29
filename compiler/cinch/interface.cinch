@@ -92,6 +92,7 @@ import data/string as string
 import text/fnv (fnv64a, fnv64a-update)
 import text/json (digest-hex)
 import text/parse (Failed, Outcome, Parsed)
+import text/sha256 as sha256
 import text/show (int-to-string, nat-to-string)
 
 export iface-schema-version
@@ -411,7 +412,7 @@ prim json-word-unescaped: I64 -> I64 -> Bool
 -- the header): this is the digest the package identity uses, exposed where a
 -- consumer wants a cryptographic one.
 sha256-hex: Bytes -> String
-sha256-hex src = digest-hex (sha256-bytes src)
+sha256-hex src = digest-hex (sha256/sum src)
 
 -- ------------------------------------------------------------- json walk
 

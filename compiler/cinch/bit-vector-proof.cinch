@@ -1,7 +1,6 @@
 import algebra/semigroup
 import cinch/document (JArr, JArrEnd, JNum, JStr, Json, canonical-json)
 import data/bool (not)
-import data/bytes (sha256-bytes)
 import data/hash-map (HashMap, empty)
 -- Width-indexed modular words, bitblasted into a reduced ordered Boolean DAG.
 -- Keys are opaque, exact lexical AND carrier identities supplied by checked Core.
@@ -14,6 +13,7 @@ import data/machine (lt-i64)
 import data/nat (from-int, saturating-sub, to-int)
 import data/string (compare, concat-all, length, to-bytes)
 import text/json (digest-hex)
+import text/sha256 as sha256
 import text/show (nat-to-string)
 
 export BvExpr, BvVariable, BvConstant, BvNot, BvBinary, BvShift
@@ -215,7 +215,7 @@ share-expression expression = case expression of
   BvPoison width -> expression
   BvShared key inner cost value -> expression
   other -> case collect shared-size-budget [] expression of
-    Some (width, variables, remaining) -> BvShared (digest-hex (sha256-bytes (to-bytes (expression-key expression)))) variables (least 1099511627776 (saturating-sub shared-size-budget remaining)) expression
+    Some (width, variables, remaining) -> BvShared (digest-hex (sha256/sum (to-bytes (expression-key expression)))) variables (least 1099511627776 (saturating-sub shared-size-budget remaining)) expression
     None -> expression
 collect-pack: Nat -> list/List (String, Nat) -> Nat -> list/List BvExpr -> Option (Nat, list/List (String, Nat), Nat)
 collect-pack fuel variables lane values = case values of

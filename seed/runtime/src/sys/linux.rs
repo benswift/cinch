@@ -83,6 +83,7 @@ mod nr {
     pub(super) const IOCTL: i64 = 16;
     pub(super) const GETPID: i64 = 39;
     pub(super) const GETTID: i64 = 186;
+    pub(super) const FUTEX: i64 = 202;
     pub(super) const KILL: i64 = 62;
     pub(super) const RT_SIGSUSPEND: i64 = 130;
     pub(super) const EXIT_GROUP: i64 = 231;
@@ -110,6 +111,7 @@ mod nr {
     pub(super) const WRITE: i64 = 64;
     pub(super) const PPOLL: i64 = 73;
     pub(super) const EXIT_GROUP: i64 = 94;
+    pub(super) const FUTEX: i64 = 98;
     pub(super) const KILL: i64 = 129;
     pub(super) const RT_SIGSUSPEND: i64 = 133;
     pub(super) const GETPID: i64 = 172;
@@ -145,6 +147,7 @@ mod nr {
     pub(super) const KILL: i64 = 37;
     pub(super) const RT_SIGSUSPEND: i64 = 179;
     pub(super) const EXIT_GROUP: i64 = 252;
+    pub(super) const FUTEX: i64 = 240;
     pub(super) const INOTIFY_ADD_WATCH: i64 = 292;
     pub(super) const INOTIFY_RM_WATCH: i64 = 293;
     pub(super) const OPENAT: i64 = 295;
@@ -945,5 +948,66 @@ pub(crate) fn ppoll_fds(fds: &mut [super::PollFd], timeout_ms: Option<u64>) -> (
             0,
         )
     })
+}
+
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64",
+    target_arch = "x86"
+))]
+const FUTEX_WAIT_PRIVATE: i64 = 128;
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64",
+    target_arch = "x86"
+))]
+const FUTEX_WAKE_PRIVATE: i64 = 129;
+
+/// Sleep until `word` no longer equals `expected` or a wake arrives.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64",
+    target_arch = "x86"
+))]
+pub(crate) fn futex_wait(word: &std::sync::atomic::AtomicU32, expected: u32) {
+    let _ = unsafe {
+        syscall(
+            nr::FUTEX,
+            word as *const std::sync::atomic::AtomicU32 as i64,
+            FUTEX_WAIT_PRIVATE,
+            i64::from(expected),
+            0,
+            0,
+            0,
+        )
+    };
+}
+
+/// Wake up to `count` threads waiting on `word`.
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "aarch64",
+    target_arch = "riscv64",
+    target_arch = "loongarch64",
+    target_arch = "x86"
+))]
+pub(crate) fn futex_wake(word: &std::sync::atomic::AtomicU32, count: u32) {
+    let _ = unsafe {
+        syscall(
+            nr::FUTEX,
+            word as *const std::sync::atomic::AtomicU32 as i64,
+            FUTEX_WAKE_PRIVATE,
+            i64::from(count),
+            0,
+            0,
+            0,
+        )
+    };
 }
 
