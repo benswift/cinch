@@ -918,84 +918,83 @@ static bool scan_fragment(Scanner *s, TSLexer *lexer) {
   return false;
 }
 
-/* The balanced raw capture of a macro token tree (`name!(...)`); the
-   opening delimiter is consumed and `depth` starts at one. Comments are
-   trivia inside. */
+/* Take the next character if it's this one. */
+static bool take_if(Scanner *s, TSLexer *lexer, char wanted) {
+  if (peekc(s, lexer) != wanted) return false;
+  take(s, lexer, false);
+  return true;
+}
+
+/* The balanced raw capture of a macro token tree (`name!(...)`) or a
+   syntax island (`name!{...}`); the opening delimiter is consumed and
+   `depth` starts at one. Comments are trivia inside. An island can hold
+   any text, so only its braces count, as in seed/src/island.rs. */
 static bool scan_token_tree(Scanner *s, TSLexer *lexer, unsigned depth,
                             char close) {
   bool in_str = false;
   while (!at_eof(s, lexer)) {
     char c = peekc(s, lexer);
+    take(s, lexer, false);
     if (in_str) {
       if (c == '\\') {
-        take(s, lexer, false);
         if (!at_eof(s, lexer)) take(s, lexer, false);
       } else if (c == '"') {
         in_str = false;
-        take(s, lexer, false);
-      } else {
-        take(s, lexer, false);
       }
       continue;
+    }
+    if (c == '\'') {
+      /* Tick, one character, tick is a `Char`, so the brace in `'}'` closes
+         nothing. After any other tick, as in `'name` or the text of a page,
+         the character that follows counts as usual. */
+      if (take_if(s, lexer, '\\')) {
+        if (!at_eof(s, lexer)) take(s, lexer, false);
+        while (peekc(s, lexer) != '\'' && peekc(s, lexer) != '\n' &&
+               !at_eof(s, lexer))
+          take(s, lexer, false);
+        take_if(s, lexer, '\'');
+        continue;
+      }
+      if (at_eof(s, lexer)) break;
+      c = peekc(s, lexer);
+      take(s, lexer, false);
+      if (take_if(s, lexer, '\'')) continue;
     }
     if (c == '"') {
       in_str = true;
-      take(s, lexer, false);
-      continue;
-    }
-    if (c == '-') {
-      take(s, lexer, false);
-      if (peekc(s, lexer) == '-') {
-        while (peekc(s, lexer) != '\n' && !at_eof(s, lexer))
-          take(s, lexer, false);
-        continue;
-      }
-      continue;
-    }
-    if (c == '{') {
-      take(s, lexer, false);
-      if (peekc(s, lexer) == '-') {
+    } else if (c == '<' && take_if(s, lexer, '!') &&
+               take_if(s, lexer, '-') && take_if(s, lexer, '-')) {
+      /* A comment in markup ends at `-->`, not with the line. */
+      unsigned dashes = 0;
+      while (!at_eof(s, lexer)) {
+        char e = peekc(s, lexer);
         take(s, lexer, false);
-        unsigned d2 = 1;
-        while (d2 > 0 && !at_eof(s, lexer)) {
-          char e = peekc(s, lexer);
-          if (e == '{') {
-            take(s, lexer, false);
-            if (peekc(s, lexer) == '-') {
-              take(s, lexer, false);
-              d2++;
-            }
-          } else if (e == '-') {
-            take(s, lexer, false);
-            if (peekc(s, lexer) == '}') {
-              take(s, lexer, false);
-              d2--;
-            }
-          } else {
-            take(s, lexer, false);
-          }
-        }
-        continue;
+        if (e == '>' && dashes >= 2) break;
+        dashes = e == '-' ? dashes + 1 : 0;
       }
+    } else if (c == '-' && peekc(s, lexer) == '-') {
+      while (peekc(s, lexer) != '\n' && !at_eof(s, lexer))
+        take(s, lexer, false);
+    } else if (c == '{' && take_if(s, lexer, '-')) {
+      unsigned d2 = 1;
+      while (d2 > 0 && !at_eof(s, lexer)) {
+        char e = peekc(s, lexer);
+        take(s, lexer, false);
+        if (e == '{' && take_if(s, lexer, '-'))
+          d2++;
+        else if (e == '-' && take_if(s, lexer, '}'))
+          d2--;
+      }
+    } else if (c == '{' || (close != '}' && (c == '(' || c == '['))) {
       depth++;
-      continue;
-    }
-    if (c == '(' || c == '[') {
-      depth++;
-      take(s, lexer, false);
-      continue;
-    }
-    if (c == ')' || c == ']' || c == '}') {
+    } else if (c == '}' || (close != '}' && (c == ')' || c == ']'))) {
       depth--;
-      take(s, lexer, false);
       if (depth == 0) {
         if (c != close) return false;
         mark(s, lexer);
         return true;
       }
-      continue;
     }
-    take(s, lexer, false);
   }
   return false;
 }

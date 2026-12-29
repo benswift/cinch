@@ -237,7 +237,7 @@ tooling/check-real-files-parse.sh --surface
 - Forms that don't parse yet include:
   - declarations: `syntax`, `static`, `fact Name ...`, `use meta Name`, `opaque data %1`, `snapshot:`, `export name (..)`, `import mod (lib/x) as m` with module arguments, module paths such as `text/ALG` with a capitalised segment, and a `module` with no body
   - headers: binders in braces in a `signature` or an `instance`, attributes on clause patterns, comparisons beside a named constraint, operators as type arguments, and an explicit `{ ... }` body for an `instance` or a `resolve instance`
-  - terms: heredocs (a simple one can parse as an infix chain), `handler path/Effect`, `with (x via y) in e`, type arguments with an arrow in `@{ a = ... }`, infix expressions as map keys, and syntax islands whose text holds an unbalanced bracket
+  - terms: heredocs (a simple one can parse as an infix chain), `handler path/Effect`, `with (x via y) in e`, type arguments with an arrow in `@{ a = ... }`, infix expressions as map keys, and syntax islands whose text holds a single `"` or a `--`
   - `$(# fields ...)` in a record declaration, and `]` in the string of an attribute
   - an explicit `{` root after a `--` comment
   - reserved words in parentheses as names, such as `(in)`
