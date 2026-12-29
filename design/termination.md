@@ -40,6 +40,19 @@ The following medians are from a single Linux CPU in the development workspace. 
 
 Use `taskset -c CPU` on Linux to give both compilers the same single CPU. Measurements include post-parse checking for the module. The direct distributions overlap and shared-CPU timings varied substantially. These results establish a scale for the new cases. A claim about checker speedup would need isolated phase measurements, representative modules and adversarial mutual recursion. The cold 459-module Stage 3 rebuild also exceeded the repository CPU and RSS baselines. Its 1,315 CPU seconds and 2.46 GiB peak RSS include other compiler work. Keep those warnings visible until comparable builds explain the cost.
 
+For real code, use `--module compiler/cinch/parse.cinch --runs 7` with a single interface package containing both base and compiler dependencies. These measurements used the same prebuilt snapshot for both versions, with the entry module omitted. Each test compiled the same source with both binaries on one CPU.
+
+| Compiler module | Before, median ms | After, median ms |
+|---|---:|---:|
+| `core/sct` | 744 | 773 |
+| `parse` | 2,722 | 3,018 |
+| `anf/lower` | 1,279 | 1,305 |
+| `meta/eval` | 5,366 | 4,980 |
+| `temporal-mc` | 2,978 | 2,986 |
+| `runtime-ir/expr` | 13,768 | 15,275 |
+
+The largest median increases were about 11% for parsing code and runtime expression lowering. All six pairs had overlapping sample ranges. Profile those two inputs with separate timers for call collection, result inference and SCT closure before attributing the difference to any one pass.
+
 ## 1. What the existing checker already proves
 
 At a call from `f` to `g`, a size-change graph records which arguments of `g` are smaller than or equal to arguments of `f` in a well-founded order. Compose graphs along paths. Every idempotent graph from a function to itself in the composition closure must have a strict edge from some position to itself. This allows an equal-size step in a cycle when other steps force descent. The criterion decides the abstract graph problem. Its applicability to a program depends on **complete call coverage and valid edges**. [Lee, Jones and Ben-Amram, *The Size-Change Principle for Program Termination* (POPL 2001)](https://researchprofiles.ku.dk/en/publications/the-size-change-principle-for-program-termination/) · [Ben-Amram and Lee, *Ranking Functions for Size-Change Termination II*, Theorem 2.11](https://lmcs.episciences.org/1000/pdf#page=6)
