@@ -35,9 +35,31 @@ data Flow = {
   site: Span,
 }
 
+-- A partial application and a saturated one may have the same head.
+type Call = (String, Nat)
+type ByCall a = HashMap String (HashMap Nat a)
+
+find-call: forall a. Call -> ByCall a -> Option a
+find-call key index = case key of
+  (name, arity) -> case hash-map/lookup name index of
+    Some row -> hash-map/lookup arity row
+    None -> None
+
+put-call: forall a. Call -> a -> ByCall a -> ByCall a
+put-call key value index = case key of
+  (name, arity) ->
+    let row = case hash-map/lookup name index of Some found -> found; None -> empty
+    in hash-map/insert name (hash-map/insert arity value row) index
+
 data Context = {
-  summaries: List ((String, Nat), List Flow),
+  summaries: ByCall (List Flow),
   bindings: List (String, List Flow),
+}
+
+data Rules = {
+  programs: ByCall (List ir/Program),
+  consumers: ByCall (List Call),
+  active: List Call,
 }
 
 same: Direction -> Direction -> Bool
@@ -85,9 +107,9 @@ dependencies owner via program = dependencies-with (\_ _ -> []) owner via progra
 
 dependencies-with: (String -> Nat -> List ir/Program) -> String -> String -> ir/Program -> List RelEdge
 dependencies-with helpers owner via p =
-  let reached = discover helpers (calls p (ir/root p)) []
-      bodies = filter (\(_, ps) -> length-nat ps > 0) reached
-      summaries = settle bodies (map (\(k, _) -> (k, [])) bodies)
+  let rules = discover helpers (calls p (ir/root p)) (Rules empty empty [])
+      initial = foldl (\index k -> put-call k [] index) empty rules.active
+      summaries = settle rules rules.active initial
       reads = flows (Context summaries []) p (ir/root p)
   in map (to-edge owner via) (reverse (foldl include [] reads))
 
@@ -101,35 +123,59 @@ calls p i =
     ir/Read (ir/Global key) -> (key, length-nat args) : concat-map (calls p) args
     _ -> concat-map (calls p) (ir/children p i)
 
+register-reader: Call -> ByCall (List Call) -> Call -> ByCall (List Call)
+register-reader reader index callee =
+  let prior = case find-call callee index of Some xs -> xs; None -> []
+  in if elem reader prior then index else put-call callee (reader : prior) index
+
 #[diverges]
-discover:
-  (String -> Nat -> List ir/Program) -> List (String, Nat) ->
-  List ((String, Nat), List ir/Program) -> List ((String, Nat), List ir/Program)
-discover helpers pending known = case pending of
-  [] -> known
-  k : more -> case lookup k known of
-    Some _ -> discover helpers more known
+discover: (String -> Nat -> List ir/Program) -> List Call -> Rules -> Rules
+discover helpers pending rules = case pending of
+  [] -> rules
+  k : more -> case find-call k rules.programs of
+    Some _ -> discover helpers more rules
     None ->
       let (name, arity) = k
           bodies = helpers name arity
           extra = concat-map (\p -> calls p (ir/root p)) bodies
-      in discover helpers (extra <> more) ((k, bodies) : known)
+          readers = foldl (register-reader k) rules.consumers extra
+          active = case bodies of [] -> rules.active; _ -> k : rules.active
+          next = Rules (put-call k bodies rules.programs) readers active
+      in discover helpers (extra <> more) next
 
--- Grow all reachable summaries together. Each pass reads the previous
--- approximation. At most four directions per capture or formal can be added.
+data Pending = {
+  keys: List Call,
+  queued: ByCall (),
+}
+
+enqueue: Pending -> Call -> Pending
+enqueue pending k = case find-call k pending.queued of
+  Some _ -> pending
+  None -> Pending (k : pending.keys) (put-call k () pending.queued)
+
+-- Apt's chaotic iteration with synchronous batches. Read the previous
+-- round throughout a batch to preserve the first witness for diagnostics.
+-- Every changed cell wakes all its readers, including itself on a cycle.
+transfer: Rules -> Context -> (ByCall (List Flow), Pending) -> Call -> (ByCall (List Flow), Pending)
+transfer rules ctx state k = case (find-call k rules.programs, find-call k ctx.summaries) of
+  (Some bodies, Some prev) ->
+    let added = concat-map (\p -> flows ctx p (ir/root p)) bodies
+        next = foldl include prev added
+    in if length-nat next == length-nat prev then state else
+      let (known, pending) = state
+          readers = case find-call k rules.consumers of Some xs -> xs; None -> []
+      in (put-call k next known, foldl enqueue pending readers)
+  other -> state
+
+-- After the initial batch, another batch requires a new (formal, key,
+-- direction) fact. The bodies fix a finite set of keys and formals.
 #[diverges]
-settle:
-  List ((String, Nat), List ir/Program) -> List ((String, Nat), List Flow) ->
-  List ((String, Nat), List Flow)
-settle bodies known =
-  let ctx = Context known []
-      step = \(acc, changed) (k, ps) ->
-        let prev = case lookup k known of Some fs -> fs; None -> []
-            added = concat-map (\p -> flows ctx p (ir/root p)) ps
-            next = foldl include prev added
-        in ((k, next) : acc, changed || length-nat next > length-nat prev)
-      (next, changed) = foldl step ([], False) bodies
-  in if changed then settle bodies next else next
+settle: Rules -> List Call -> ByCall (List Flow) -> ByCall (List Flow)
+settle rules batch known = case batch of
+  [] -> known
+  _ : _ ->
+    let (next, pending) = foldl (transfer rules (Context known [])) (known, Pending [] empty) batch
+    in settle rules pending.keys next
 
 instantiate: String -> List (List Flow) -> Flow -> List Flow
 instantiate key actuals f = case f.formal of
@@ -138,12 +184,11 @@ instantiate key actuals f = case f.formal of
     Some reads -> map (through f.direction (key <> " -> " <> f.path)) reads
     None -> []
 
-#[diverges]
 helper: Context -> String -> List (List Flow) -> List Flow
 helper ctx key actuals =
   let strict = concat-map (map (through Strict "")) actuals
       apply = \summary -> strict <> concat-map (instantiate key actuals) summary
-  in case lookup (key, length-nat actuals) ctx.summaries of
+  in case find-call (key, length-nat actuals) ctx.summaries of
     Some summary -> apply summary
     None -> concat-map (\xs -> xs) actuals
 
