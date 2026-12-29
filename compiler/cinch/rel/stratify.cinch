@@ -15,6 +15,7 @@ import data/list (Cons, List, Nil, any, concat-map, elem, filter, foldl, length-
 import data/nat
 import data/option (None, Option, Some)
 import text/scan (join)
+import data/result (Err, Ok, Result)
 
 export dependencies, dependencies-with, stratify-graph, check-stratification
 
@@ -102,16 +103,33 @@ to-edge owner via f =
         Unknown -> EdgeNeg
   in RelEdge owner f.key pol (via <> " -> " <> f.path) f.site
 
-dependencies: String -> String -> ir/Program -> List RelEdge
-dependencies owner via program = dependencies-with (\_ _ -> []) owner via program
+read-edges: ByCall (List Flow) -> String -> String -> ir/Program -> List RelEdge
+read-edges summaries owner via p =
+  let reads = flows (Context summaries []) p (ir/root p)
+  in map (to-edge owner via) (reverse (foldl include [] reads))
 
-dependencies-with: (String -> Nat -> List ir/Program) -> String -> String -> ir/Program -> List RelEdge
+dependencies: String -> String -> ir/Program -> List RelEdge
+dependencies = read-edges empty
+
+-- Only a read node introduces a (formal, key) identity. Instantiation
+-- selects an existing actual or capture and can change only its direction.
+-- Allow each node all four directions in every active summary. Duplicate
+-- origins and unreachable cells merely make this upper bound less tight.
+capacity: Rules -> Nat
+capacity rules =
+  let count = \n k -> case find-call k rules.programs of
+        None -> n
+        Some bodies -> foldl (\total p -> total + ir/node-count p) n bodies
+  in 4 * length-nat rules.active * foldl count 0 rules.active
+
+dependencies-with: (String -> Nat -> List ir/Program) -> String -> String -> ir/Program -> Result Diagnostic (List RelEdge)
 dependencies-with helpers owner via p =
   let rules = discover helpers (calls p (ir/root p)) (Rules empty empty [])
       initial = foldl (\index k -> put-call k [] index) empty rules.active
-      summaries = settle rules rules.active initial
-      reads = flows (Context summaries []) p (ir/root p)
-  in map (to-edge owner via) (reverse (foldl include [] reads))
+  in case settle (capacity rules) rules rules.active initial of
+    Some summaries -> Ok (read-edges summaries owner via p)
+    None -> Err (Diagnostic "bootstrap.rel" (ir/site p (ir/root p))
+      "E-REL-CONVERGENCE: helper dependency analysis exceeded the size of its finite fact domain")
 
 -- Collect saturated helper calls once, even when many paths reach a
 -- shared definition. Partial applications cannot reuse a saturated summary.
@@ -167,15 +185,17 @@ transfer rules ctx state k = case (find-call k rules.programs, find-call k ctx.s
       in (put-call k next known, foldl enqueue pending readers)
   other -> state
 
--- After the initial batch, another batch requires a new (formal, key,
--- direction) fact. The bodies fix a finite set of keys and formals.
-#[diverges]
-settle: Rules -> List Call -> ByCall (List Flow) -> ByCall (List Flow)
-settle rules batch known = case batch of
-  [] -> known
+-- A nonempty next batch requires a previously absent fact. Each key
+-- occurs at most once in a batch, and include preserves all old facts.
+-- Always perform the last stability check, even at exact capacity.
+settle: Nat -> Rules -> List Call -> ByCall (List Flow) -> Option (ByCall (List Flow))
+settle remaining rules batch known = case batch of
+  [] -> Some known
   _ : _ ->
     let (next, pending) = foldl (transfer rules (Context known [])) (known, Pending [] empty) batch
-    in settle rules pending.keys next
+    in case pending.keys of
+      [] -> Some next
+      keys -> if remaining == 0 then None else settle (remaining - 1) rules keys next
 
 instantiate: String -> List (List Flow) -> Flow -> List Flow
 instantiate key actuals f = case f.formal of

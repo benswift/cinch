@@ -1418,14 +1418,18 @@ execute requested initial is-late-lint parse-insts prog store0 =
           TblCloseTotal _ e -> make "table/close-total" e
           TblEquivFromPairs e -> make "table/equiv-from-pairs" e
           _ -> None) tables
-      projection-edges = concat-map (\td -> case td.td-kind of
+      projection-edges = map (\td -> case td.td-kind of
         TblCloseTotal proj _ -> dependencies td.td-key "table/close-total" (elaborate (scope-for td.td-mod []) None proj)
-        _ -> []) tables
-      ins-edges = concat-map (\item -> dependencies item.target item.via item.program) (inserts <> sources)
-      rule-edges = concat-map (\lr ->
+        _ -> Ok []) tables
+      ins-edges = map (\item -> dependencies item.target item.via item.program) (inserts <> sources)
+      rule-edges = map (\lr ->
         dependencies lr.lri-head "meta rule" (elaborate (scope-for lr.lri-mod []) None lr.lri-body)) legacy-rules
-      q-edges = concat-map (\q -> dependencies q.qd-key "query" q.qd-program) qdefs
-      all-edges = ins-edges <> projection-edges <> rule-edges <> q-edges
+      q-analyses = map (\q -> dependencies q.qd-key "query" q.qd-program) qdefs
+      analyses = ins-edges <> projection-edges <> rule-edges <> q-analyses
+      dependency-errors = filter-map (\result -> case result of Err d -> Some d; Ok _ -> None) analyses
+      edges-of = \result -> case result of Ok edges -> edges; Err _ -> []
+      q-edges = concat-map edges-of q-analyses
+      all-edges = concat-map edges-of (ins-edges <> projection-edges <> rule-edges) <> q-edges
       meta-roots =
         map (\td -> td.td-key) tables
           <> map (\lr -> lr.lri-head) legacy-rules
@@ -1433,7 +1437,9 @@ execute requested initial is-late-lint parse-insts prog store0 =
       all-nodes = meta-roots <> q-keys
       sccs = stratify-graph all-nodes all-edges
       meta-only-sccs = filter (\scc -> any (\n -> not (elem n q-keys)) scc.scc-nodes) sccs
-      meta-strat-errs = check-stratification "E-META-STRATIFY" meta-only-sccs all-edges
+      meta-strat-errs = case dependency-errors of
+        [] -> check-stratification "E-META-STRATIFY" meta-only-sccs all-edges
+        _ -> dependency-errors
       reachable-meta = collect-reachable-meta-nodes (length-nat all-nodes + length-nat all-edges + 4) all-edges meta-roots []
       active-sccs = filter (\scc -> any (\n -> elem n reachable-meta) scc.scc-nodes) sccs
       solve = \nodes st pv -> run-scc-fixpoint ir/round-limit evaluator ms parse-insts nodes tables inserts sources legacy-rules qdefs st pv

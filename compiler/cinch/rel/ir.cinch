@@ -16,7 +16,7 @@ import text/lex/token (Span)
 export RowSchema (..), Key (..), field-key, key-name
 export expression-limit, round-limit, TableId (..), QueryId (..), BinderId (..), Reference (..)
 export Primitive (..), Operation (..), Program, Builder, empty-builder, emit, seal
-export operation, children, source, root, site, result-type, arity, barrier, primitive, evaluator-name, library-members
+export operation, children, source, root, node-count, site, result-type, arity, barrier, primitive, evaluator-name, library-members
 
 -- Both the demand memo and the outer table stratum must observe a stable
 -- round. Exhaustion in either solver invalidates the entire result.
@@ -254,6 +254,9 @@ seal: Option TypeExpr -> Expr -> (Builder, NodeId) -> Program
 seal sig expr pair = case pair of
   (Builder ops ranges pool origins sites, entry) ->
     Program (array/from-list (reverse ops)) (fcol-from-packed ranges) pool (array/from-list (reverse origins)) sites entry sig expr
+
+node-count: Program -> Nat
+node-count p = array/length p.ops
 
 root: Program -> NodeId
 root p = p.entry
