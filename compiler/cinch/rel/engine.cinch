@@ -1272,7 +1272,6 @@ build-rel-table-summaries mod-scopes all-sites inserts specs tables store =
         samples = map meta-val-render (take 4 vals)
     in RelTableSummary td.td-mod td.td-name td.td-key td.td-span (table-kind-display td.td-kind) rcount icount idx-lbls samples) tables
 
-#[diverges]
 collect-reachable-meta-nodes: Nat -> List RelEdge -> List String -> List String -> List String
 collect-reachable-meta-nodes fuel edges frontier visited =
   if fuel == 0 then visited
@@ -1282,7 +1281,7 @@ collect-reachable-meta-nodes fuel edges frontier visited =
       if elem n visited then collect-reachable-meta-nodes fuel edges rest visited
       else
         let deps = map (\e -> e.edge-dest) (filter (\e -> e.edge-from == n) edges)
-        in collect-reachable-meta-nodes (saturating-sub fuel 1) edges (deps <> rest) (n : visited)
+        in collect-reachable-meta-nodes (fuel - 1) edges (deps <> rest) (n : visited)
 
 run-rel-pipeline-with-report:
   MetaFnEnv ->

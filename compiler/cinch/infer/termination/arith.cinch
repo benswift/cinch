@@ -6,7 +6,7 @@ import cinch/core/grind/graph (grind-la-proves-fast, grind-la-proves-omega)
 import cinch/core/syntax (
   CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast,
   CDecision, CDischarge, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CIf, CInt, CLet, CLocal,
-  CMethod, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPolyElim, CPrimitive, CProofComb,
+  CMethod, CPAs, CPConstructor, CPField, CPInt, CPTuple, CPVar, CPolyElim, CPrimitive, CProofComb,
   CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualifiedUse, CRefine,
   CRefineProof, CRequire, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreGiven, CorePattern,
   CoreTerm, core-constructor-fields, core-data-constructors, core-data-name, core-data-params,
@@ -52,7 +52,7 @@ export arith-var, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs
 export parse-decreases-measures, eval-measure-at, measure-var-names, measures-var-names
 export type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts,
   scheme-binder-facts, scheme-binder-facts-positional, scheme-param-domains, scheme-param-positions
-export term-cond, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts,
+export term-cond, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, case-rest-facts,
   guard-measures-in-term
 export cond-branch-facts, has-diverge-effect
 
@@ -784,10 +784,18 @@ signed-bounds-for-short short =
   else if string-ends-with "-i64" short then Some (i64-min, 9223372036854775807)
   else None
 
+-- Reinterpretation preserves the mathematical integer precisely on
+-- the nonnegative half of I64. This includes the refined byte length.
+unsigned-view: Nat -> TermEnv -> CoreTerm -> Option Arithmetic
+unsigned-view fuel env arg = case term-arith fuel env arg of
+  Some x | prove-omega (env.te-hyps) (PCompare AtLeast x (AInteger 0)) -> Some x
+  other -> None
+
 prim-arith: Nat -> TermEnv -> String -> list/List CoreTerm -> Option Arithmetic
 prim-arith f env op arg-ts = case arg-ts of
   [a] ->
-    if op == "negate" then
+    if op == "wrapping-i64-to-u64" then unsigned-view f env a
+    else if op == "negate" then
       case term-arith f env a of
         Some x -> Some (AMinus (AInteger 0) x)
         None -> None
@@ -816,7 +824,8 @@ app-arith f env res-ty fn-name sp =
     [a] ->
       (case extract-len-var env fn-name a of
         Some av -> Some av
-        None -> if preserves-value fn-name then
+        None -> if defining-name fn-name == "prim/machine.wrapping-i64-to-u64" then unsigned-view f env a
+          else if preserves-value fn-name then
             term-arith f env a
           else if short == "inc" then (case term-arith f env a of Some x -> Some (APlus x (AInteger 1)); None -> None)
           else if short == "idx-next" then
@@ -842,7 +851,9 @@ app-arith f env res-ty fn-name sp =
           other -> None)
         Some "*" -> (case (term-arith f env a, term-arith f env b) of (Some x, Some y) -> mul-arith-const x y; other -> None)
         None ->
-          if short == "saturating-sub" || string-starts-with "saturating-sub-" short || string-starts-with "sub-sat-" short then
+          if defining-name fn-name == "data/nat.saturating-sub"
+            || string-starts-with "prim/machine.saturating-sub-" (defining-name fn-name)
+            || string-starts-with "data/machine.saturating-sub-" (defining-name fn-name) then
             (case (term-arith f env a, term-arith f env b) of
               (Some x, Some y) -> if prove-omega (env.te-hyps) (PCompare AtLeast x y) then Some (AMinus x y) else None
               other3 -> None)
@@ -1524,6 +1535,42 @@ scheme-binder-facts-positional: Scheme -> list/List (Nat, Arithmetic) -> TermEnv
 scheme-binder-facts-positional sc pos-ariths env =
   TermEnv (binder-links-positional (scheme-binder-positions 0 (scheme-body sc)) pos-ariths <> scheme-body-requirements (scheme-body sc) <> env.te-hyps) (env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)
 
+-- The immutable array primitive returns Some only for an in-range
+-- index. Keep the two operands together, including through let aliases.
+lookup-bound: TermEnv -> CoreTerm -> Option (Arithmetic, Arithmetic)
+lookup-bound env scrut =
+  let (ctx, head, args) = unwrap-app-env 12 env (resolve-let-guard 8 env scrut) in
+  case (head-name ctx head, args) of
+    (Some name, [array, index]) | head-is-base-len head && (name == "cinch.runtime.arrayGet" || defining-name name == "data/array.get") ->
+      (case (extract-len-var ctx "data/array.length" array, term-arith 12 ctx index) of
+        (Some size, Some at) -> Some (at, size)
+        other -> None)
+    other -> None
+
+lookup-facts: TermEnv -> CoreTerm -> CorePattern -> list/List Proposition
+lookup-facts env scrut pat = case pat of
+  CPConstructor _ _ symbol _ _ _ | defining-name symbol == "data/core.Some" ->
+    (case lookup-bound env scrut of
+      Some (at, size) -> [PCompare Less at size]
+      None -> [])
+  other -> []
+
+lookup-measures: TermEnv -> CoreTerm -> list/List Arithmetic
+lookup-measures env scrut = case lookup-bound env scrut of
+  Some (at, size) -> [AMinus size at]
+  None -> []
+
+-- Ordered matching excludes an integer literal only when the arm
+-- cannot fail a guard. Keep the proposition on the original local.
+case-rest-facts: TermEnv -> CoreTerm -> CorePattern -> CoreTerm -> TermEnv
+case-rest-facts env scrut pat body = case body of
+  CGuard _ _ _ _ -> env
+  other -> case (unwrap-wrappers scrut, pat) of
+    (CLocal _ _ id _ _, CPInt _ _ text) -> case parse-int-literal text of
+      Some n -> with-hyp (PCompare Unequal (arith-var id) (AInteger n)) env
+      None -> env
+    _ -> env
+
 case-arm-facts: TermEnv -> CoreTerm -> CorePattern -> TermEnv
 case-arm-facts env scrut pat =
   let (hs, vts) = pattern-facts-one-in env pat in
@@ -1539,10 +1586,11 @@ case-arm-facts env scrut pat =
           (case cond-opt of
             Some cp -> if ends-with-any cname ["True"] then [cp] else if ends-with-any cname ["False"] then [PNegate cp] else []
             None -> [])
+        (CLocal _ _ sid _ _, CPVar _ _ id _) -> [PCompare Equal (arith-var id) (arith-var sid)]
         (CLocal _ _ sid _ _, CPInt _ _ itxt) ->
           (case parse-int-literal itxt of Some iv -> [PCompare Equal (arith-var sid) (AInteger iv)]; None -> [])
         other -> [] in
-  TermEnv (wrap-link <> checked-step-fact env scrut pat <> extra <> hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)
+  TermEnv (wrap-link <> lookup-facts env scrut pat <> checked-step-fact env scrut pat <> extra <> hs <> env.te-hyps) (vts <> env.te-var-tys) (env.te-let-map) (env.te-nonneg) (env.te-givens) (env.te-helpers)
 
 -- | The base library's checked step on a carrier of known range
 -- (`checked-add-i64`, `checked-sub-u32`): which way it moves, the carrier's
@@ -1892,7 +1940,7 @@ guard-measures-in-term fuel env term =
       m0 <> guard-measures-in-term f env-t yes <> guard-measures-in-term f env-f no
     CCase _ _ scrut alts ->
       -- `case i < n of True -> ...` states a bound exactly as `if` does.
-      synth-from-cond 12 env scrut <> checked-step-measures env scrut <> cursor-measures env scrut <> guard-measures-in-term f env scrut <> guard-measures-alts f env scrut alts
+      synth-from-cond 12 env scrut <> checked-step-measures env scrut <> lookup-measures env scrut <> cursor-measures env scrut <> guard-measures-in-term f env scrut <> guard-measures-alts f env scrut alts
     CGuard _ _ cond body ->
       let m0 = synth-from-cond 12 env cond in
       let ht = cond-branch-facts 12 env cond True in
@@ -1932,7 +1980,7 @@ guard-measures-alts fuel env scrut alts =
   case alts of
     CAlternative _ pat body rest ->
       let env-arm = case-arm-facts env scrut pat in
-      guard-measures-in-term (fuel - 1) env-arm body <> guard-measures-alts (fuel - 1) env scrut rest
+      guard-measures-in-term (fuel - 1) env-arm body <> guard-measures-alts (fuel - 1) (case-rest-facts env scrut pat body) scrut rest
     other -> []
 
 guard-measures-list: Nat -> TermEnv -> list/List CoreTerm -> list/List Arithmetic

@@ -570,7 +570,6 @@ compare-ord x y = case x < y of
 -- run starts at an element and grows while `same` holds of that
 -- element and the next candidate, so `same` is the same-group test
 -- rather than an equality (`base`'s `groupBy`).
-#[diverges]
 group-by: forall a. (a -> a -> Bool) -> List a -> List (List a)
 group-by same xs = case xs of
   Nil -> Nil

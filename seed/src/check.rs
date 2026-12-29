@@ -22710,6 +22710,19 @@ impl Checker {
     /// site.
     pub(crate) fn termination_vocab(&self, module: &str, quals: &[ast::Name], name: &ast::Name, site: Option<ast::Span>) -> Option<&'static str> {
         let value = self.resolve_call_head(module, quals, name)?;
+        // Polymorphic array primitives enter the seed as TopFn units.
+        // Consult the checked intrinsic manifest, including for array
+        // modules outside the implicit prelude closure. A source module
+        // defining an ordinary function with this name confers no facts.
+        if value.module == "data/array" && matches!(value.name.as_str(), "get" | "length") {
+            let (_, entry) = self.module_foreign.iter().find(|(home, entry)|
+                home == &value.module && entry.symbol == value.name && entry.kind == "intrinsic")?;
+            return match entry.external.as_str() {
+                "cinch.runtime.arrayGet" => Some("data/array.get"),
+                "cinch.runtime.arrayLen" => Some("data/array.length"),
+                _ => None,
+            };
+        }
         let (canonical, home) = Self::termination_vocab_home(&value.name, &value.module)?;
         let declared_at_home = value.module == home
             || (!self.prelude_default.is_empty() && value.module == self.prelude_default);
@@ -23514,6 +23527,8 @@ impl Checker {
             ("data/bytes.len-i64", "data/bytes.len-i64"),
             ("data/string.length", "data/string.length"),
             ("data/list.length", "data/list.length"),
+            ("data/list.length-nat", "data/list.length-nat"),
+            ("prim/machine.wrapping-i64-to-u64", "wrapping-i64-to-u64"),
             ("data/nat.from-i64", "data/nat.from-i64"),
             ("data/nat.to-i64", "data/nat.to-i64"),
             ("data/nat.from-int", "data/nat.from-int"),

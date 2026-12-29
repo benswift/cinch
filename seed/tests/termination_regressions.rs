@@ -3450,3 +3450,68 @@ fn explicit_decreases_checks_calls_beyond_the_old_traversal_limit() {
     let diagnostic = common::source_frontend::check_sources(source, "Main.cinch").unwrap_err();
     assert!(diagnostic.contains("decrease"), "{diagnostic}");
 }
+
+#[test]
+fn structural_induction_on_returning_calls() {
+    let source = common::cinch_corpus::source("termination_regressions", "structural_span");
+    common::source_frontend::check_sources(source, "Main.cinch").unwrap();
+    for case in ["structural_span_weak", "structural_span_grow"] {
+        let source = common::cinch_corpus::source("termination_regressions", case);
+        let diagnostic = common::source_frontend::check_sources(source, "Main.cinch").unwrap_err();
+        assert!(diagnostic.contains("terminat"), "{case}: {diagnostic}");
+    }
+}
+
+#[test]
+fn structural_saved_lookup() {
+    check_termination_examples(&[("lookup_saved", true), ("lookup_rebound", false)]);
+}
+
+#[test]
+fn structural_length_and_step_refinements() {
+    check_termination_examples(&[
+        ("metric_prefix", true),
+        ("metric_empty_step", false),
+        ("metric_negative", false),
+        ("metric_list", true),
+        ("metric_grow", false),
+    ]);
+}
+
+#[test]
+fn structural_branch_witnesses() {
+    check_termination_examples(&[
+        ("lookup_bound", true),
+        ("lookup_failure", false),
+        ("lookup_repeat", false),
+        ("lookup_shadow", false),
+        ("lookup_changed", false),
+        ("saturated_path", true),
+        ("saturated_stuck", false),
+        ("saturated_zero", false),
+        ("saturated_shadow", false),
+        ("dispatch_base", true),
+        ("dispatch_argument", false),
+        ("dispatch_cycle", false),
+        ("dispatch_guard", false),
+        ("multiset_work", true),
+        ("multiset_parent", false),
+        ("multiset_tail", false),
+        ("metric_quotient", true),
+        ("metric_unit", false),
+        ("metric_zero", false),
+    ]);
+}
+
+fn check_termination_examples(examples: &[(&str, bool)]) {
+    for &(case, expected) in examples {
+        let source = common::cinch_corpus::source("termination_regressions", case);
+        let result = common::source_frontend::check_sources(source, "Main.cinch");
+        if expected {
+            result.unwrap_or_else(|e| panic!("{case}: {e}"));
+        } else {
+            let diagnostic = result.err().unwrap_or_else(|| panic!("{case}: expected rejection"));
+            assert!(diagnostic.contains("terminat"), "{case}: {diagnostic}");
+        }
+    }
+}

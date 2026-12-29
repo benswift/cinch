@@ -16331,7 +16331,17 @@ impl Checker {
                     // What the helper's result type says of the step is a
                     // fact in the arm; the measure it serves is the room
                     // left in the buffer.
-                    if let ast::Term::App(_, args, span) = scrut.as_ref() {
+                    // Follow just the alias spine. Cyclic lets propose
+                    // nothing. These candidates still need the resolved
+                    // branch facts at each call to establish descent.
+                    let mut probe = scrut.as_ref();
+                    let mut seen = HashSet::new();
+                    while let Some(name) = var_name(probe) {
+                        if !seen.insert(name) { break; }
+                        let Some(rhs) = let_map.get(name) else { break };
+                        probe = rhs;
+                    }
+                    if let ast::Term::App(_, args, span) = probe {
                         let handed: Vec<&ast::Term> =
                             args.iter().filter(|a| var_name(a).is_some_and(|n| params.contains(n))).collect();
                         for buffer in &handed {
@@ -16683,12 +16693,29 @@ impl Checker {
                     // bytes-len b`); the range that carrier gives it is a
                     // fact `cond_facts` states beside the guard reading it.
                     if args.len() == 1
-                        && matches!(name, "data/bytes.len" | "data/bytes.len-i64" | "data/list.length" | "data/string.length")
+                        && matches!(name, "data/bytes.len" | "data/bytes.len-i64" | "data/list.length" | "data/list.length-nat" | "data/string.length" | "data/array.length")
                     {
                         return Some(ITerm::App(
                             Box::new(ITerm::Fn("<builtin>.length".into())),
                             vec![term_to_iterm_with(&args[0], sides, steps, rd)?],
                         ));
+                    }
+                    // Reinterpreting a signed value as unsigned preserves it
+                    // only if it is nonnegative. Guards cannot incur a side
+                    // condition. The checked byte count already guarantees it.
+                    if name == "wrapping-i64-to-u64" && args.len() == 1 {
+                        let x = term_to_iterm_with(&args[0], sides, steps, rd)?;
+                        let length = flatten_term_app(&args[0]).is_some_and(|(path, argv)|
+                            argv.len() == 1 && rd.vocab(path) == Some("data/bytes.len-i64"));
+                        if !length {
+                            if !steps { return None; }
+                            sides.push(PTerm::Cmp(
+                                IdxCmp::Le,
+                                Box::new(ITerm::Num("0".into())),
+                                Box::new(x.clone()),
+                            ));
+                        }
+                        return Some(x);
                     }
                     // The value-preserving conversions are the identity on
                     // their operand: `nat-from-i64 x` is `x` under its own
@@ -17219,6 +17246,32 @@ impl Checker {
             relation_prop(name, arg_to_iterm(lhs, sides, rd)?, arg_to_iterm(rhs, sides, rd)?)
         }
 
+        // A successful lookup relates the original operands, independently
+        // of the returned element. A let stores the conditional proposition
+        // without asserting it. Only a matching Some arm can use it.
+        fn lookup_success(term: &ast::Term, rd: Rd<'_>, env: &DecEnv) -> Option<PTerm> {
+            if let ast::Term::Var(path) = term {
+                return if path.quals.is_empty() { env.lookup_bounds.get(&path.name.text).cloned() } else { None };
+            }
+            let (head, args) = flatten_term_app(term)?;
+            let [array, index] = args.as_slice() else { return None };
+            if rd.vocab(head)? != "data/array.get" { return None; }
+            let length = ITerm::App(
+                Box::new(ITerm::Fn("<builtin>.length".into())),
+                vec![term_to_iterm(array, rd)?],
+            );
+            Some(PTerm::Cmp(IdxCmp::Lt, Box::new(term_to_iterm(index, rd)?), Box::new(length)))
+        }
+
+        fn lookup_arm_fact(scrut: &ast::Term, pat: &ast::Pat, rd: Rd<'_>, env: &DecEnv) -> Option<PTerm> {
+            let ast::Pat::Con(con, subs, _) = pat else { return None };
+            if con.parts().last().copied() != Some("Some") { return None; }
+            let fact = lookup_success(scrut, rd, env)?;
+            let mut bound = Vec::new();
+            collect_pat_bound_vars(pat, &mut bound);
+            (subs.len() == 1 && !bound.iter().any(|name| pterm_mentions(&fact, name))).then_some(fact)
+        }
+
         /// `case checked-add-i64 a b of Some r -> ...`: in the `Some` arm
         /// the base library's checked step did not overflow, so `r` is the
         /// exact sum (or difference) of its operands. The operands are read
@@ -17742,6 +17795,7 @@ impl Checker {
             /// `let`-bound arithmetic aliases, innermost last: the step a
             /// bounded loop passes to its recursive call.
             local_eqs: Vec<(String, ITerm)>,
+            lookup_bounds: HashMap<String, PTerm>,
             /// The exactness conditions an alias's own reading assumes
             /// (`let j = wrapping-sub-u64 i 1` is `i - 1` only under
             /// `1 <= i`). They are obligations at the point the alias is used
@@ -17806,6 +17860,8 @@ impl Checker {
                 let seq = *shadow_seq;
                 *shadow_seq += 1;
                 let fresh = format!("$dec_outer#{name}#{seq}");
+                // Drop pending facts if the result or an operand changes scope.
+                self.lookup_bounds.retain(|key, fact| key != name && !pterm_mentions(fact, name));
                 if !self.mentions(name) {
                     return fresh;
                 }
@@ -18299,6 +18355,7 @@ impl Checker {
                 shadow_seq: &mut usize,
             ) -> Option<String> {
                 let rd = Rd { checker, module, locals: &env.bound_names, measure: false };
+                let lookup = lookup_success(rhs, rd, env);
                 let mut alias_sides = Vec::new();
                 let mut rhs_it = local_binding_iterm_sided(rd, rhs, &mut alias_sides);
                 let mut if_branch_info = if let ast::Term::If { cond, then, els, .. } = rhs {
@@ -18357,6 +18414,9 @@ impl Checker {
                     }
                 };
                 let fresh = env.shadow_var(bound_name, shadow_seq);
+                if let Some(fact) = lookup.filter(|fact| !pterm_mentions(fact, bound_name)) {
+                    env.lookup_bounds.insert(bound_name.to_owned(), fact);
+                }
                 let fresh_it = ITerm::Var(fresh.clone().into());
                 if let Some(it) = &mut rhs_it {
                     *it = it.subst(bound_name, &fresh_it);
@@ -18957,11 +19017,10 @@ impl Checker {
                             if let Some(sty) = &scrut_ty {
                                 record_pat_types(checker, module, &arm.pat, sty, &[], &mut alt_env);
                             }
-                            if let Some(exact) = checked_step_fact(
-                                scrut,
-                                &arm.pat,
-                                Rd { checker, module, locals: &env.bound_names, measure: false },
-                            ) {
+                            let rd = Rd { checker, module, locals: &env.bound_names, measure: false };
+                            if let Some(exact) = lookup_arm_fact(scrut, &arm.pat, rd, &env)
+                                .or_else(|| checked_step_fact(scrut, &arm.pat, rd))
+                            {
                                 alt_env.hyps.push(exact);
                             }
                             if let (Some(sn), None) = (scrut_name, &arm.guard) {
@@ -19521,6 +19580,7 @@ impl Checker {
                 measure_struct_vars: clause_struct_vars,
                 measure_iterms: clause_measure_iterms,
                 local_eqs: Vec::new(),
+                lookup_bounds: HashMap::new(),
                 alias_sides: Vec::new(),
                 // Every variable the head patterns bind is a local name: a
                 // helper call whose head is one of them is the *local* function
@@ -23750,6 +23810,31 @@ impl Checker {
         struct CtorCtx {
             destructured: Vec<CtorPattern>,
             constructed: HashMap<LocalId, InlineCtorInfo>,
+            terminal: Vec<(usize, usize)>,
+        }
+
+        // A self argument built with Cons fixes this formal's type to List.
+        // Match the popped binder and the remaining tail by identity. Every
+        // new element must be an actual field of that particular binder.
+        fn pending_descent(arg: &ECore, param: LocalId, ctors: &CtorCtx) -> bool {
+            ctors.destructured.iter().any(|(root, _, fields, _)| {
+                let [popped, tail] = fields.as_slice() else { return false };
+                if *root != Some(param) { return false }
+                let mut cursor = arg;
+                loop {
+                    let (head, args) = result_head(cursor);
+                    match (head, args.as_slice()) {
+                        (ECore::Ctor(gid, _), [x, xs]) if gid.symbol() == "data/core.Cons" => {
+                            let Some(child) = result_var(x) else { return false };
+                            if !ctors.destructured.iter().any(|(node, _, children, _)|
+                                *node == Some(*popped) && children.contains(&child)) { return false }
+                            cursor = xs;
+                        }
+                        (ECore::Var(v), []) => return v == tail,
+                        _ => return false,
+                    }
+                }
+            })
         }
 
         fn merge_origin_vec(dst: &mut Vec<(usize, SizeRel)>, col: usize, rel: SizeRel) {
@@ -23932,11 +24017,13 @@ impl Checker {
             let rhs = value_args[value_args.len() - 1];
             match head {
                 ECore::Prim(PrimOp::Nat(NatOp::Sub)) => Some(("-", lhs, rhs)),
-                ECore::Prim(PrimOp::Nat(NatOp::Div)) => Some(("/", lhs, rhs)),
+                ECore::Prim(PrimOp::Nat(NatOp::Div)) | ECore::Prim(PrimOp::Int(IntOp::Div)) => Some(("/", lhs, rhs)),
                 ECore::Prim(PrimOp::Nat(NatOp::Rem)) => Some(("%", lhs, rhs)),
                 ECore::Global(gid, _) => match gid.as_str() {
                     "data/nat.sub" => Some(("-", lhs, rhs)),
-                    "data/nat.div" => Some(("/", lhs, rhs)),
+                    "data/nat.saturating-sub" => Some(("saturating-sub", lhs, rhs)),
+                    // Truncation toward zero makes absolute value a natural rank.
+                    "data/nat.div" | "data/int.div" => Some(("/", lhs, rhs)),
                     "data/nat.rem" => Some(("%", lhs, rhs)),
                     _ => None,
                 },
@@ -23996,7 +24083,9 @@ impl Checker {
                 }
                 ECore::DictProj(dict, slot, _, _) => {
                     let unit = selected_concrete_method_unit(checker, dict, *slot)?;
-                    if !is_canonical_nat_method(unit.as_str()) {
+                    if !is_canonical_nat_method(unit.as_str())
+                        && !matches!(unit.as_str(), "data/int.Eq_Int.==" | "data/int.Eq_Int./=")
+                    {
                         return None;
                     }
                     let (method, _) = dict_proj_info(checker, dict, *slot)?;
@@ -24123,6 +24212,12 @@ impl Checker {
                     let (cur, flat) = flatten_app(e);
                     if let Some((op, lhs, rhs)) = nat_arith_op(checker, cur, &flat) {
                         match op {
+                            "saturating-sub" => {
+                                let base = term_origins(checker, lhs, origins, aliases, ctors, positive_vars, depth + 1);
+                                let positive = |x| ecore_int_literal(checker, x).is_some_and(|k| k > 0)
+                                    || ecore_var_root(x, aliases).is_some_and(|v| positive_vars.contains(&v));
+                                return if positive(lhs) && positive(rhs) { strictify_origins(&base) } else { base };
+                            }
                             "-" => {
                                 // `Data.Nat.nat-sub :: using (b <= a) => (a :: Nat) -> (b :: Nat) -> Nat`
                                 // Cinch's refinement checker already proves `b <= a`, so `a - b < a`
@@ -24852,13 +24947,28 @@ impl Checker {
                             } else {
                                 let mut graph = SizeGraph::new(0, 0, offset + params.len(), offset + params.len());
                                 for (dst_col, argument) in value_args[..params.len()].iter().enumerate() {
+                                    if matches!(result_term(argument), ECore::App(..))
+                                        && pending_descent(argument, params[dst_col], ctors)
+                                    {
+                                        graph.add_edge(offset + dst_col, offset + dst_col, SizeRel::Lt);
+                                    }
                                     for (src_col, rel) in
                                         term_origins(checker, argument, origins, aliases, ctors, positive_vars, 0)
                                     {
                                         graph.add_edge(src_col, offset + dst_col, rel);
                                     }
                                 }
-                                self_graphs.push(graph);
+                                // The argument walk below remains mandatory even for a
+                                // constructor that dispatches directly to a base arm.
+                                let terminal = ctors.terminal.iter().any(|&(col, tag)| {
+                                    let (head, args) = result_head(value_args[col]);
+                                    let ECore::Ctor(gid, _) = head else { return false };
+                                    let Some((m, n)) = gid.parts() else { return false };
+                                    let Some(value) = checker.qualified.get(&(m.to_owned(), n.to_owned())) else { return false };
+                                    matches!(&value.kind, ValueKind::Ctor { tag: t, runtime_arity, .. }
+                                        if *t == tag && *runtime_arity == args.len())
+                                });
+                                if !terminal { self_graphs.push(graph); }
                             }
                             for argument in arguments {
                                 walk(checker, argument, id, origins, aliases, ctors, positive_vars, params, group, offset, None, in_cancel_scope, self_graphs, peer_calls, bad);
@@ -25163,6 +25273,30 @@ impl Checker {
         for (col, &param) in params.iter().enumerate() {
             init_origins.insert(param, vec![(offset + col, SizeRel::Le)]);
         }
+        let mut context = CtorCtx::default();
+        let mut dispatch = result_term(body);
+        let mut aliases = Aliases::new();
+        while let ECore::Let(local, rhs, rest) = dispatch {
+            let Some(v) = result_var(rhs) else { break };
+            aliases.insert(*local, resolve_alias(v, &aliases));
+            dispatch = result_term(rest);
+        }
+        if let ECore::Case { scrut, alts } = dispatch {
+            if let Some(col) = result_var(scrut).and_then(|v| params.iter().position(|&x| x == resolve_alias(v, &aliases))) {
+                let mut seen = HashSet::new();
+                for arm in alts {
+                    let CPat::Con { tag, .. } = arm.pat else { break };
+                    if !seen.insert(tag) { continue }
+                    let mut recursive = false;
+                    ecore_walk(&arm.body, &mut |node| {
+                        if matches!(node, ESeen::Node(ECore::Global(..) | ECore::DictProj(..) | ECore::MkClos { .. } | ECore::Jump { .. })) {
+                            recursive = true;
+                        }
+                    });
+                    if !recursive { context.terminal.push((col, tag)) }
+                }
+            }
+        }
         let init_pos = PositiveVars::new();
         let mut self_graphs = Vec::new();
         let mut peer_calls = Vec::new();
@@ -25172,7 +25306,7 @@ impl Checker {
             graph_key,
             &init_origins,
             &Aliases::new(),
-            &CtorCtx::default(),
+            &context,
             &init_pos,
             params,
             group,
@@ -25468,9 +25602,8 @@ impl Checker {
         self.structural_results.remove(&id);
         if !is_diverges && prim.is_none() && ctor.is_none() && meta.pure && !meta.prim_body {
             if hoisted.is_empty() && !param_ids.is_empty() {
-                let locals = param_ids.iter().enumerate().map(|(i, v)| (*v, (i, false))).collect();
                 if let Some(summary @ (ResultFacts::Fields(..) | ResultFacts::Elements(Some(_)))) =
-                    self.result_facts(&body, &locals)
+                    self.infer_result(&id, &param_ids, &body)
                 {
                     self.structural_results.insert(id.clone(), (param_ids.len(), summary));
                 }

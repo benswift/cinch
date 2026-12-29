@@ -390,16 +390,14 @@ is-neg-pol p = case p of
   EdgePos -> False
 
 -- BFS/DFS shortest path inside `comp` from `start` to `goal` to print an exact cycle trace.
-#[diverges]
 find-scc-path: Nat -> List String -> List RelEdge -> String -> String -> List String -> Option (List (String, String, String))
 find-scc-path fuel comp edges cur goal visited =
   if fuel == 0 then None
   else if cur == goal then Some []
   else
     let out-edges = filter (\e -> e.edge-from == cur && elem e.edge-dest comp && not (elem e.edge-dest visited)) edges
-    in try-path-edges (saturating-sub fuel 1) comp edges out-edges goal (cur : visited)
+    in try-path-edges (fuel - 1) comp edges out-edges goal (cur : visited)
 
-#[diverges]
 try-path-edges: Nat -> List String -> List RelEdge -> List RelEdge -> String -> List String -> Option (List (String, String, String))
 try-path-edges fuel comp edges candidates goal visited = case candidates of
   [] -> None
