@@ -80,8 +80,9 @@ import cinch/infer/proof (imported-carrier-kinds)
 import cinch/infer/singleton (obligation-text)
 import cinch/infer/temporal (
   check-bodies, check-global-core, check-global-core-retaining, collect-usage,
-  complete-runtime-data, finish-bindings, has-imported-method-body, instance-exports,
-  module-has-jpl-profile, source-check-declarations, source-complete-native, source-module-families
+  complete-runtime-data, complete-runtime-data-parallel, finish-bindings, has-imported-method-body,
+  instance-exports, module-has-jpl-profile, source-check-declarations, source-complete-native,
+  source-module-families
 )
 import cinch/infer/termination (
   check-termination-and-redundant-diverges, check-termination-and-redundant-diverges-set,
@@ -641,7 +642,7 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
   let initialized = case store-errors admitted of [] -> check-eager-values ordinary-core admitted; other -> admitted in
   let (declared-data, declared-store) = (run.run-data, initialized) in
   let (runtime-data, by-name, sd) = case store-errors declared-store of
-        [] -> complete-runtime-data nominals ds classes linked-kinds declared-data declared-store
+        [] -> complete-runtime-data-parallel (tuning.workers > 1) nominals ds classes linked-kinds declared-data declared-store
         other -> (declared-data, (\_ -> None), declared-store) in
   let (usage, usage-store) = case store-errors sd of [] -> collect-usage (projected-usage nominals) distinct read-usage ds (\name -> context-kind name linked-kinds) sd; other -> ([], sd) in
   let (datas, raw-layout-store) = case store-errors usage-store of

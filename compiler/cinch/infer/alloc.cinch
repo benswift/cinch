@@ -136,7 +136,7 @@ import cinch/infer/type-conv (
 )
 
 export DataGraph (..), add-families, bind-value-parameters, cache-body-context,
-  check-native-binding-contracts, checked-data, checked-data-declaration,
+  check-native-binding-contracts, checked-data, checked-data-declaration, checked-data-parallel,
   checked-export-declarations, checked-member-annotation, class-member-names,
   closed-conditional-scheme, collect-source-classes, conditional-precondition, data-graph,
   env-body-bindings, expand-default-clauses, extend-external-families, families-of,
@@ -1538,8 +1538,51 @@ checked-data-declaration classes kinds env all d st = case d of
           else (Some (MkCoreData s name (kind-arrow qs) qs []), checked))
     else (None, st)
   other -> (None, st)
+is-checked-data-decl: Decl -> Bool
+is-checked-data-decl d = case d of
+  DData _ _ _ _ -> True
+  DDataFamily _ _ _ -> True
+  DExternal _ _ category _ metadata ->
+    category == "type" && (case field "kind" metadata of JStr variety -> variety == "data" || variety == "record" || variety == "codata"; _ -> False)
+  _ -> False
+
+pre-check-data-decl: list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> list/List Decl -> Store -> Nat -> Nat -> Nat -> Nat -> Decl -> Option (Option CoreData)
+pre-check-data-decl classes kinds env all base-st base-next base-prom-len base-num-len base-orig-len d =
+  case checked-data-declaration classes kinds env all d base-st of
+    (found, s1) ->
+      if pre-elab-store-clean base-next base-prom-len base-num-len base-orig-len s1 then Some found
+      else None
+
+checked-data-pre: list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> list/List Decl -> Nat -> list/List Decl -> list/List (Option (Option CoreData)) -> list/List CoreData -> Store -> (list/List CoreData, Store)
+checked-data-pre classes kinds env all base-prom-len ds pres backwards st = case (ds, pres) of
+  ([], _) -> append-data-instance-ctors all env (reverse backwards) st
+  (d : rest, Some found : more-pres) | length-nat (st.promoted) == base-prom-len ->
+    checked-data-pre classes kinds env all base-prom-len rest more-pres (case found of None -> backwards; Some typed -> typed : backwards) st
+  (d : rest, _ : more-pres) ->
+    case checked-data-declaration classes kinds env all d st of
+      (found, ss) -> checked-data-pre classes kinds env all base-prom-len rest more-pres (case found of None -> backwards; Some typed -> typed : backwards) ss
+  (d : rest, []) -> checked-data-all classes kinds env all ds backwards st
+
+checked-data-parallel: Bool -> list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> list/List Decl -> list/List CoreData -> Store -> (list/List CoreData, Store)
+checked-data-parallel parallel classes kinds env ds backwards st =
+  if parallel then
+    let data-decls = list/filter is-checked-data-decl ds in
+    if length-nat data-decls < 12 then
+      checked-data-all classes kinds env ds ds backwards st
+    else
+      let base-st = store-clear-errors st
+          base-next = st.next
+          base-prom-len = length-nat (st.promoted)
+          base-num-len = length-nat (st.numbers)
+          base-orig-len = length-nat (st.intrinsic-origins)
+          chunks = chunk-decl-items 6 6 data-decls [] []
+          parts = parMap (\batch -> map (pre-check-data-decl classes kinds env ds base-st base-next base-prom-len base-num-len base-orig-len) batch) chunks
+          pre = flatten-pre-chunks parts []
+      in checked-data-pre classes kinds env ds base-prom-len data-decls pre backwards st
+  else checked-data-all classes kinds env ds ds backwards st
+
 checked-data: list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> list/List Decl -> list/List CoreData -> Store -> (list/List CoreData, Store)
-checked-data classes kinds env ds backwards st = checked-data-all classes kinds env ds ds backwards st
+checked-data = checked-data-parallel False
 checked-data-all: list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> list/List Decl -> list/List Decl -> list/List CoreData -> Store -> (list/List CoreData, Store)
 checked-data-all classes kinds env all ds backwards st = case ds of
   [] -> append-data-instance-ctors all env (reverse backwards) st
