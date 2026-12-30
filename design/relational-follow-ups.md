@@ -115,7 +115,22 @@ On x86-64, Clang 20.1.8 at `-O2` retained these numbers of write-side storage-ki
 
 **Writability and uniqueness answer different questions.** `bytes/set` returns `Unit` and other names for the buffer observe the write. Detaching a local copy would lose the edit. Changing the backing in place could invalidate immutable views of mapped package data. [`with-mut`](../packages/stdlib/data/mutable/bytes.cinch) has a different contract. It returns the resulting buffer, so it can reuse unique heap storage or copy shared or read-only storage once on entry. The [snapshot test](../seed/tests/cinch/safe_bytes/writable_storage_snapshot.cinch) checks that the original still contains its old bytes after two edits to the copy.
 
-[Lean arrays](https://lean-lang.org/doc/reference/latest/Basic-Types/Arrays/) likewise return an updated value, and [Rust’s `Cow::to_mut`](https://doc.rust-lang.org/std/borrow/enum.Cow.html#method.to_mut) updates a handle through an exclusive reference. [Go’s compiler](https://go.dev/src/cmd/compile/internal/escape/escape.go#L362) shows a complementary way to avoid the initial copy. It can share a string's bytes when analysis proves the conversion result is never mutated. Applying that to Cinch would require following aliases through aggregates and calls and ruling out observable changes in identity. An unknown use would still need a private copy.
+[Lean arrays](https://lean-lang.org/doc/reference/latest/Basic-Types/Arrays/) likewise return an updated value, and [Rust’s `Cow::to_mut`](https://doc.rust-lang.org/std/borrow/enum.Cow.html#method.to_mut) updates a handle through an exclusive reference.
+
+### When can we skip the initial copy?
+
+[Go’s escape analysis](https://go.dev/src/cmd/compile/internal/escape/escape.go#L362) lets a conversion from a string to a byte slice share storage when the result cannot be mutated. Cinch's [local analysis](../compiler/cinch/runtime-ir/bytes-escape.cinch) checks the uses of a buffer in the residual Core that the backend is about to lower. It follows direct aliases by binder identity, including through nested scopes. Every branch must be safe.
+
+A fully applied byte read consumes its argument without retaining it or exposing its address. This covers length, indexing, fixed-width loads, content comparison and the source of a range copy. Each argument is checked independently. In `bytes/copy-range b b 0 1 1`, the destination still requires a private buffer. Returning the buffer, putting it in an aggregate, capturing it, using it in a partial application or passing it to an unknown function also keeps the copy. A function can write through a borrowed argument even when its effect row is empty.
+
+The [tests](../seed/tests/cinch/safe_bytes/constant_bytes_escape.cinch) exercise two ways to share storage.
+
+* A constant `bytes/from-u8s` initializer or a list literal typed as `Bytes` can use the same immutable data-section layout as an index. A literal passed directly to a known reader needs no further analysis.
+* For a local `to-bytes` binding the compiler checks the library's string layout, evaluates the string once and retains its backing before releasing the wrapper. Even a temporary string stays valid through the last read. A write through an alias still requires a copy, so the string cannot change.
+
+On x86-64, compiling the same fixture against the same library with Clang 20.1.8 at `-O2` reduced calls to `cinch_bytes_from_data` from nine to four and calls to `data/string.to-bytes` from three to one compared with `757d6b239`. The runtime allocation counter fell from 29 blocks to 20. The remaining copies include the destination of an overlapping copy, a returned buffer and a string conversion passed to a mutator.
+
+The proof is local to these uses. There is no runtime ownership test, pointer-identity assumption or new public way to extract string storage. The [copy-on-write fixture](../seed/tests/cinch/cow_sequences/run_mut_and_bytes_with_mut_are_pure_and_leak_free.cinch) separately checks that editing a shared snapshot preserves its predecessor and returns the previous byte.
 
 ### How the planner and encoder preserve meaning
 

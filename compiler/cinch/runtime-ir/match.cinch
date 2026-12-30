@@ -27,6 +27,7 @@ import cinch/runtime-ir/alloc (
   match-fields-for, match-parameters-for, match-pattern-with-tag, request-demand,
   runtime-source-inline, specialize-local
 )
+import cinch/runtime-ir/bytes-escape (emit-binding)
 import cinch/runtime-ir/array (
   all-clause-patterns-irrefutable, allocate-knots, args-have-frame-borrowed, clear-knots,
   cpr-agg-type, cpr-borrow-mask, cpr-plan, csr-borrow-mask, function-is-multiversion,
@@ -177,7 +178,7 @@ guarded-expression hooks definitions locals w failed term = case term of
 guarded-let: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> String -> Span -> Nat -> Scheme -> CoreTerm -> CoreTerm -> (Writer, String)
 guarded-let hooks definitions locals w failed sp id sc rhs body = case scheme-params sc of
   [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
-    (case hooks.hook-expr definitions locals w rhs of
+    (case (emit-binding hooks) definitions locals w id rhs body of
       (bound, value) ->
         let bound-locals = (Local id (scheme-body sc) value) : locals
             release = count-op False (scheme-body sc) value

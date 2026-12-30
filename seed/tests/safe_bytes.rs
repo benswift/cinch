@@ -5,9 +5,9 @@
 //! result carries its range and a write's value must prove it. A
 //! buffer's length never changes, so facts over `bytes/len b` survive
 //! writes to `b`, and `bytes/new n` gives `bytes/len out == n` to the
-//! name it is bound to. A string literal's read-only backing exists only
-//! inside a `String`: every conversion out copies into a fresh heap
-//! buffer, so a write to it cannot be written.
+//! name it is bound to. A conversion out of a `String` must act like an
+//! independent copy. The compiler may share the backing when it can
+//! account for all uses and prove that none mutates or exposes it.
 
 mod common;
 
@@ -145,6 +145,52 @@ fn writable_storage_snapshot() {
     expect_run("writable_storage_snapshot", src, 0);
 }
 
+fn ir_body<'a>(ir: &'a str, name: &str) -> &'a str {
+    ir.split("define ")
+        .find(|f| f.lines().next().unwrap_or("").contains(name))
+        .and_then(|f| f.split_once("\n}"))
+        .unwrap_or_else(|| panic!("missing definition of {name}"))
+        .0
+}
+
+#[test]
+fn constant_bytes_escape() {
+    let source = common::cinch_corpus::source("safe_bytes", "constant_bytes_escape");
+    let closures = common::cinch_corpus::source("safe_bytes", "constant_bytes_escape_2");
+    expect_run("constant_bytes_escape", source, 0);
+    expect_run("constant_bytes_escape_2", closures, 0);
+    if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
+        let ir = common::source_frontend::emit_ir(source).unwrap();
+        let body = |name: &str| ir_body(&ir, &format!(".Main.{name}"));
+        let copies = |name: &str| body(name).matches("call i64 @cinch_bytes_from_data(").count();
+        for name in ["read", "same"] {
+            assert_eq!(copies(name), 0, "{name}");
+            assert!(body(name).contains("robytes"), "{name}");
+        }
+        assert!(body("copied").contains("robytes"), "copy source");
+        for name in ["copied", "observe", "overlap", "returned"] {
+            assert_eq!(copies(name), 1, "{name}");
+        }
+
+        // Library calls use LLVM's hex-escaped object symbol spelling.
+        let conversion: String = b"data/string.to-bytes"
+            .iter()
+            .map(|b| format!("\\{b:02X}"))
+            .collect();
+        let converts = |name: &str| {
+            body(name).contains(&conversion) || body(name).contains("data/string.to-bytes")
+        };
+        assert!(!converts("first") && !converts("inspect"));
+        assert!(converts("change"), "a write through a callee requires an independent copy");
+
+        let captured = common::source_frontend::emit_ir(closures).unwrap();
+        assert!(
+            ir_body(&captured, ".Main.matcher").contains("call i64 @cinch_bytes_from_data("),
+            "a partially applied reader can retain its argument"
+        );
+    }
+}
+
 #[test]
 fn writable_storage_evidence() {
     let src = common::cinch_corpus::source("safe_bytes", "writable_storage_evidence");
@@ -152,12 +198,7 @@ fn writable_storage_evidence() {
     // Private worker selection belongs to the self-hosted backend.
     if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
         let ir = common::source_frontend::emit_ir(src).unwrap();
-        let body = |name: &str| {
-            ir.split("define ")
-                .find(|f| f.lines().next().unwrap_or("").contains(name))
-                .and_then(|f| f.split_once("\n}"))
-                .unwrap_or_else(|| panic!("missing definition of {name}")).0
-        };
+        let body = |name: &str| ir_body(&ir, name);
         let stores = |name: &str| {
             body(name).lines()
                 .filter(|s| s.contains("call ") && s.contains("cinch.runtime.bytesSet"))
@@ -181,9 +222,8 @@ fn writable_storage_evidence() {
 
 /// A string literal's backing is a read-only data-section buffer, and a
 /// `String` is not a `Bytes`: a write to a literal does not typecheck,
-/// the representation constructor is not exported, and the one
-/// conversion out copies, so writing the copy leaves the literal as it
-/// was.
+/// the representation constructor is private, and writing a converted
+/// buffer must leave the literal unchanged.
 #[test]
 fn a_literal_buffer_cannot_be_written() {
     expect_err(

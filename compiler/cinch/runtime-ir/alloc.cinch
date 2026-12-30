@@ -88,7 +88,7 @@ import data/list (all, any, filter-map, length-nat, map, reverse)
 import data/list as list
 import data/nat as nat
 import data/option (is-some)
-import data/machine (le-u64, lt-u64, wrapping-sub-u64)
+import data/machine (le-u64, lt-u64, wrapping-i64-to-u8, wrapping-sub-u64)
 import data/string (compare, from-u64, join, to-bytes)
 import data/string as string
 import prim/machine (ge-i64, lt-i64)
@@ -108,7 +108,7 @@ export ExprHooks (..), named-allocation, allocate, allocate-typed, allocate-type
   self-values-used, shaped-allocation, simple-word-let, specialize-local, static-closure-with,
   store-typed-slots, binary-literal, string-literal, string-pattern, symbol-literal, try-rodata-call
 
-export trace-site, register-site, finish-call-sites
+export trace-site, register-site, finish-call-sites, can-emit-rodata, static-byte-initializer, unwrap-rodata-term
 data ExprHooks = ExprHooks {
   hook-expr: list/List CoreDefinition -> list/List Local -> Writer -> CoreTerm -> (Writer, String),
   hook-exprs: list/List CoreDefinition -> list/List Local -> Writer -> list/List CoreTerm -> (Writer, list/List String),
@@ -1567,7 +1567,7 @@ extract-core-list-loop term acc =
 extract-core-list-items: CoreTerm -> Option (list/List CoreTerm)
 extract-core-list-items term = extract-core-list-loop term []
 
-parse-u8-digits: Bytes -> Nat -> Nat -> Option Nat
+parse-u8-digits: Bytes -> Nat -> Nat -> Option U8
 parse-u8-digits bs idx acc =
   if idx < bytes/len bs then
     let b = get bs idx in
@@ -1575,9 +1575,9 @@ parse-u8-digits bs idx acc =
       let next = acc * 10 + (b - 48) in
       if next <= 255 then parse-u8-digits bs (idx + 1) next else None
     else None
-  else Some acc
+  else if acc <= 255 then Some (wrapping-i64-to-u8 (nat/to-i64 acc)) else None
 
-extract-const-u8: CoreTerm -> Option Nat
+extract-const-u8: CoreTerm -> Option U8
 extract-const-u8 term = case inline-rodata-lets [] term of
   CInt _ _ text ->
     let bs = to-bytes text in
@@ -1585,40 +1585,17 @@ extract-const-u8 term = case inline-rodata-lets [] term of
   other -> None
 
 #[diverges]
-extract-const-u8s-loop: list/List CoreTerm -> list/List Nat -> Option (list/List Nat)
+extract-const-u8s-loop: list/List CoreTerm -> list/List U8 -> Option (list/List U8)
 extract-const-u8s-loop items acc = case items of
   [] -> Some (reverse acc)
   first : rest -> case extract-const-u8 first of
     Some b -> extract-const-u8s-loop rest (b : acc)
     None -> None
 
-extract-const-u8-list: CoreTerm -> Option (list/List Nat)
+extract-const-u8-list: CoreTerm -> Option (list/List U8)
 extract-const-u8-list term = case extract-core-list-items term of
   Some items -> extract-const-u8s-loop items []
   None -> None
-
-rodata-hex-nibble: Nat -> String
-rodata-hex-nibble d =
-  if d == 0 then "0"
-  else if d == 1 then "1"
-  else if d == 2 then "2"
-  else if d == 3 then "3"
-  else if d == 4 then "4"
-  else if d == 5 then "5"
-  else if d == 6 then "6"
-  else if d == 7 then "7"
-  else if d == 8 then "8"
-  else if d == 9 then "9"
-  else if d == 10 then "A"
-  else if d == 11 then "B"
-  else if d == 12 then "C"
-  else if d == 13 then "D"
-  else if d == 14 then "E"
-  else "F"
-
-hex-escape-u8s: list/List Nat -> String
-hex-escape-u8s u8s =
-  cat (map (\b -> cat ["\\", rodata-hex-nibble (nat/div b 16), rodata-hex-nibble (nat/rem b 16)]) u8s)
 
 #[diverges]
 is-rodata-const-term: Writer -> CoreTerm -> Bool
@@ -1736,14 +1713,30 @@ set-rodata-const-scope flag w =
   if flag then record-imm-bound "#in-rodata" 1 1 w
   else record-imm-bound "#in-rodata" 0 0 w
 
--- Only internal binary literals (the table index slab) are static Bytes.
--- For public Bytes constructors the constant is just the initial data.
-fresh-bytes: Writer -> list/List Nat -> (Writer, String)
+-- Use the same literal decoder as the fresh allocation path. The caller
+-- must establish that no observable use needs writable storage.
+static-byte-initializer: Writer -> CoreTerm -> Option CoreTerm
+static-byte-initializer w term = case unwrap-rodata-term term of
+  CApply sp ty fn xs | named ty "Bytes" && can-emit-rodata w ->
+    let candidate = case fn of
+          CUse _ _ (GlobalSymbol symbol) _ _ ->
+            let name = display-global-name symbol in
+            name == "data/bytes.from-u8s" || name == "data/bytes.FromList_Bytes.from-list"
+          CMethod _ _ _ _ 0 _ [CEInstance _ _ factory _ _] ->
+            display-global-name factory == "data/bytes.FromList_Bytes"
+          _ -> False
+    in if not candidate then None else (case extract-const-u8-list xs of
+      Some values -> Some (CBytes sp ty (data-array/from-list values))
+      None -> None)
+  _ -> None
+
+-- Without a use proof only the initial data may be static.
+fresh-bytes: Writer -> list/List U8 -> (Writer, String)
 fresh-bytes w u8s =
   let (one, storage) = fresh-scoped w "bytes.init"
       size = nat-to-string (length-nat u8s)
       declared = global-parts one [storage, " = private unnamed_addr constant [", size,
-        " x i8] c\"", hex-escape-u8s u8s, "\", align 8"]
+        " x i8] c\"", llvm-bytes (bytes/from-u8s u8s), "\", align 8"]
   in call declared "@cinch_bytes_from_data" [cat ["ptrtoint (ptr ", storage, " to i64)"], size]
 
 binary-literal: Writer -> Array U8 -> (Writer, String)

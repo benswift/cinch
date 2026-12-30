@@ -32,6 +32,7 @@ import cinch/runtime-ir/alloc (
   inline-nat-mul, materialize-value-ptr, read-slot, request-demand, scalar-worker-shift,
   shaped-allocation
 )
+import cinch/runtime-ir/bytes-escape (byte-arguments)
 import cinch/runtime-ir/array (
   array-binder-field, array-drop-arguments, array-drop-classes, array-element-class, array-list-abi,
   atomic-runtime-extern, builtin-inline-attr, builtin-result-attr, bytes-access-worker,
@@ -587,10 +588,11 @@ saturated-builtin w name borrowed values =
   in (known, result)
 
 builtin-call: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List String -> list/List CoreTerm -> (Writer, String)
-builtin-call hooks definitions locals w sp name actuals givens args =
+builtin-call hooks definitions locals w sp name actuals givens operands =
   let classes = builtin-classes name
       count = length-nat classes
       supplied = length-nat givens
+      args = if supplied == 0 then byte-arguments w name operands else operands
   in if supplied > count then unsupported w sp "builtin context exceeds its checked ABI arity"
   else if supplied == 0 && count >= 1 && length-nat args >= count then
     (case builtin-borrow-mask name count of

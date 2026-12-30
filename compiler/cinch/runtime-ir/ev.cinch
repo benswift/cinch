@@ -27,6 +27,7 @@ import cinch/runtime-ir/alloc (
   concrete-ctor-descriptor, demand-worker, fresh-scoped, fuse-scoped-call, materialize-value-ptr,
   request-demand, store-typed-slots, trace-site
 )
+import cinch/runtime-ir/bytes-escape (try-share-binding)
 import cinch/runtime-ir/array (
   capture-pairs, capture-types, capture-values, ev-apply-words, ev-unpack-args, pattern-types,
   program-consumed-params, rec-needs-closure, take-types, value-param-llvms, value-sret-info
@@ -827,6 +828,12 @@ borrowed-alias-ok w id alias-word body =
 
 emit-let: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 emit-let hooks definitions locals w sp id ty rhs body =
+  case (try-share-binding hooks) definitions locals w id rhs body of
+    Some (ready, value) -> (eval-let-body-live hooks) definitions locals ready id ty value False body
+    None -> (ordinary-let hooks) definitions locals w sp id ty rhs body
+
+ordinary-let: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
+ordinary-let hooks definitions locals w sp id ty rhs body =
   if ev-in-ev-function locals && term-can-yield rhs && not (contained-handler rhs) then
     (ev-let-yielding False hooks) definitions locals w sp id ty rhs body
   else if not (term-uses-id id body) then
