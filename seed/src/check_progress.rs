@@ -4,7 +4,7 @@
 #[derive(Clone, Default)]
 struct RequestPath {
     pending: bool,
-    active: Vec<GlobalId>,
+    children: HashMap<LocalId, (LocalId, TaskCompletion)>,
     observed: HashSet<LocalId>,
 }
 
@@ -25,48 +25,122 @@ struct Progress<'a> {
     closures: HashMap<LocalId, &'a ECore>,
 }
 
+#[derive(Clone, Copy)]
+enum TaskCompletion {
+    Unknown,
+    Finishes,
+    Fails,
+}
+
+fn closed_task_value(t: &ECore) -> bool {
+    match action_term(t) {
+        ECore::Int(_) | ECore::ConstBig { .. } | ECore::Bool(_) | ECore::Unit | ECore::Ctor(..) => {
+            true
+        }
+        ECore::App(f, args) => closed_task_value(f) && args.iter().all(closed_task_value),
+        _ => false,
+    }
+}
+
+fn task_completion(t: &ECore) -> TaskCompletion {
+    let t = match action_term(t) {
+        ECore::App(f, args)
+            if matches!(action_term(f), ECore::Prim(PrimOp::Delay)) && args.len() == 1 =>
+        {
+            action_term(&args[0])
+        }
+        other => other,
+    };
+    let ECore::Lam { body, .. } = t else {
+        return TaskCompletion::Unknown;
+    };
+    if !closed_task_value(body) {
+        return TaskCompletion::Unknown;
+    }
+    match result_head(action_term(body)) {
+        (ECore::Ctor(g, _), args) if g.as_str() == "data/core.Err" && args.len() == 1 => {
+            TaskCompletion::Fails
+        }
+        _ => TaskCompletion::Finishes,
+    }
+}
+
+// A parent's request alone does not cancel the members of a join.
+// The runtime forwards cancellation only after one of them fails.
+fn join_completes(args: &[ECore], path: &RequestPath, n: usize) -> bool {
+    let Some((scope, handles)) = args.split_first() else {
+        return false;
+    };
+    let ECore::Var(scope) = action_term(scope) else {
+        return false;
+    };
+    let mut all_done = true;
+    let mut failure = false;
+    for arg in handles {
+        let ECore::Var(id) = action_term(arg) else {
+            return false;
+        };
+        let Some((owner, completion)) = path.children.get(id) else {
+            return false;
+        };
+        if owner != scope {
+            return false;
+        }
+        match completion {
+            TaskCompletion::Fails => failure = true,
+            TaskCompletion::Finishes => {}
+            TaskCompletion::Unknown => all_done = false,
+        }
+    }
+    handles.len() == n && (failure || all_done)
+}
+
+fn spawned_child(rhs: &ECore) -> Option<(LocalId, &ECore)> {
+    let (head, args) = result_head(action_term(rhs));
+    if let (ECore::Prim(PrimOp::Conc(crate::core::ConcOp::Spawn)), [scope, task]) =
+        (head, args.as_slice())
+    {
+        if let ECore::Var(scope) = action_term(scope) {
+            return Some((*scope, *task));
+        }
+    }
+    None
+}
+
 impl Progress<'_> {
-    fn blocked_call(&self, id: &GlobalId, path: &RequestPath) -> bool {
-        let local = self.members.get(id);
-        if local.is_none() && !self.may.contains(id.as_str()) {
-            return self.waits.contains(id.as_str());
+    fn reference(&self, id: &GlobalId, calls: &mut Vec<GlobalId>) -> bool {
+        if self.members.contains_key(id) || self.may.contains(id.as_str()) {
+            calls.push(*id);
+            false
+        } else {
+            self.waits.contains(id.as_str())
         }
-        if path.active.contains(id) {
-            return path.pending;
-        }
-        let Some(term) = local
-            .copied()
-            .or_else(|| self.checker.effect_bodies.get(id.as_str()).map(|d| &d.term))
-        else {
-            return true;
-        };
-        let mut next = RequestPath {
-            pending: path.pending,
-            active: path.active.clone(),
-            observed: HashSet::new(),
-        };
-        next.active.push(id.clone());
-        self.blocked(term, &next)
-            || (!path.pending
-                && self.blocked(
-                    term,
-                    &RequestPath {
-                        pending: true,
-                        active: vec![id.clone()],
-                        observed: HashSet::new(),
-                    },
-                ))
     }
 
+    // Collect only direct dependencies. The reachability walk below
+    // expands a shared helper once, even in a diamond-shaped call graph.
     #[crate::grows_stack]
-    fn blocked(&self, t: &ECore, path: &RequestPath) -> bool {
+    fn blocked(&self, t: &ECore, path: &RequestPath, calls: &mut Vec<GlobalId>) -> bool {
         use crate::core::ConcOp;
-        let visit = |v| self.blocked(v, path);
+        let mut visit = |v| self.blocked(v, path, calls);
         match action_term(t) {
-            ECore::Let(id, rhs, body) if path.pending && reads_request(rhs, path) => {
+            ECore::Let(id, rhs, body) => {
+                if visit(rhs) {
+                    return true;
+                }
+                let child = spawned_child(rhs);
+                let read = path.pending && reads_request(rhs, path);
+                if child.is_none() && !read {
+                    return visit(body);
+                }
                 let mut next = path.clone();
-                next.observed.insert(*id);
-                visit(rhs) || self.blocked(body, &next)
+                if let Some((scope, task)) = child {
+                    next.children.insert(*id, (scope, task_completion(task)));
+                }
+                if read {
+                    next.observed.insert(*id);
+                }
+                self.blocked(body, &next, calls)
             }
             ECore::If(test, yes, no) => {
                 visit(test)
@@ -79,18 +153,37 @@ impl Progress<'_> {
                         .iter()
                         .any(|a| !matches!(&a.pat, CPat::Con { tag: 0, .. }) && visit(&a.body))
             }
-            ECore::Global(id, _) => self.blocked_call(id, path),
-            ECore::MkClos { fn_id, env } => self.blocked_call(fn_id, path) || env.iter().any(visit),
-            ECore::Var(id) => self
-                .closures
-                .get(id)
-                .is_some_and(|definition| match definition {
-                    ECore::MkClos { fn_id, .. } => self.blocked_call(fn_id, path),
-                    value => visit(value),
-                }),
+            ECore::Global(id, _) => self.reference(id, calls),
+            ECore::MkClos { fn_id, env } => env.iter().any(visit) || self.reference(fn_id, calls),
+            ECore::Var(id) => match self.closures.get(id) {
+                Some(ECore::MkClos { fn_id, .. }) => self.reference(fn_id, calls),
+                Some(value) => visit(value),
+                None => false,
+            },
+            ECore::App(f, args)
+                if matches!(action_term(f), ECore::Prim(PrimOp::Conc(ConcOp::JoinN(_)))) =>
+            {
+                let ECore::Prim(PrimOp::Conc(ConcOp::JoinN(n))) = action_term(f) else {
+                    return true;
+                };
+                !join_completes(args, path, *n)
+            }
+            // The blocking hook and the work run on dedicated threads.
+            // Neither can rely on a poll of the waiting caller's request.
+            ECore::App(f, args)
+                if matches!(
+                    action_term(f),
+                    ECore::Prim(PrimOp::Conc(ConcOp::RunBlockingWithCancel))
+                ) =>
+            {
+                let mut offload = Vec::new();
+                args.iter()
+                    .any(|arg| self.blocked(arg, &RequestPath::default(), &mut offload))
+                    || !offload.is_empty()
+            }
             ECore::Foreign(_)
+            | ECore::HandleEvidence { .. }
             | ECore::Prim(PrimOp::Conc(ConcOp::RunBlocking | ConcOp::JoinN(_))) => true,
-            ECore::HandleEvidence { .. } if !path.active.is_empty() => true,
             other => {
                 let mut blocked = false;
                 ecore_each_child(other, &mut |child| blocked = blocked || visit(child));
@@ -99,15 +192,72 @@ impl Progress<'_> {
         }
     }
 
+    // A pending back edge is fatal. Normal edges are separate entries,
+    // because delivery can follow any poll that previously read false.
+    #[crate::grows_stack]
+    fn pending_cycle(
+        &self,
+        id: GlobalId,
+        active: &mut HashSet<GlobalId>,
+        done: &mut HashSet<GlobalId>,
+        entries: &mut Vec<GlobalId>,
+    ) -> bool {
+        if done.contains(&id) {
+            return false;
+        }
+        if !active.insert(id) {
+            return true;
+        }
+        let Some(term) = self
+            .members
+            .get(&id)
+            .copied()
+            .or_else(|| self.checker.effect_bodies.get(id.as_str()).map(|d| &d.term))
+        else {
+            return true;
+        };
+        let mut pending = Vec::new();
+        if self.blocked(
+            term,
+            &RequestPath {
+                pending: true,
+                ..Default::default()
+            },
+            &mut pending,
+        ) || self.blocked(term, &RequestPath::default(), entries)
+            || pending
+                .into_iter()
+                .any(|next| self.pending_cycle(next, active, done, entries))
+        {
+            return true;
+        }
+        active.remove(&id);
+        done.insert(id);
+        false
+    }
+
     fn task(&self, t: &ECore) -> bool {
-        self.blocked(t, &RequestPath::default())
+        let mut entries = Vec::new();
+        if self.blocked(t, &RequestPath::default(), &mut entries)
             || self.blocked(
                 t,
                 &RequestPath {
                     pending: true,
                     ..Default::default()
                 },
+                &mut entries,
             )
+        {
+            return true;
+        }
+        let mut active = HashSet::new();
+        let mut done = HashSet::new();
+        while let Some(id) = entries.pop() {
+            if self.pending_cycle(id, &mut active, &mut done, &mut entries) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -155,13 +305,9 @@ impl Checker {
                     let ESeen::Node(t) = node else { return };
                     match t {
                         ECore::Let(id, rhs, _) => {
-                            let (head, args) = result_head(action_term(rhs));
-                            if let (ECore::Prim(PrimOp::Conc(ConcOp::Spawn)), [scope, _]) =
-                                (head, args.as_slice())
-                            {
-                                if let ECore::Var(scope) = action_term(scope) {
-                                    children.insert(*id, *scope);
-                                }
+                            let (head, _) = result_head(action_term(rhs));
+                            if let Some((scope, _)) = spawned_child(rhs) {
+                                children.insert(*id, scope);
                             }
                             // A closure created before the launch executes
                             // in the child. Never carry the parent's poll
@@ -216,15 +362,18 @@ impl Checker {
             return Ok(());
         }
         // A descent proof says nothing about wakeup of a foreign wait.
-        loop {
-            let before = progress.waits.len();
-            for (_, caller, callees) in &edges {
-                if callees.iter().any(|c| progress.waits.contains(c)) {
-                    progress.waits.insert(caller.clone());
-                }
+        let mut callers = HashMap::<&str, Vec<&str>>::new();
+        for (_, caller, callees) in &edges {
+            for callee in callees {
+                callers.entry(callee).or_default().push(caller);
             }
-            if progress.waits.len() == before {
-                break;
+        }
+        let mut pending: Vec<_> = progress.waits.iter().cloned().collect();
+        while let Some(callee) = pending.pop() {
+            for &caller in callers.get(callee.as_str()).into_iter().flatten() {
+                if progress.waits.insert(caller.to_owned()) {
+                    pending.push(caller.to_owned());
+                }
             }
         }
         let bad = launches
@@ -232,7 +381,7 @@ impl Checker {
             .filter_map(|(name, term)| progress.task(term).then_some(name));
         if let Some(name) = bad.min() {
             return Err(Error::plain(format!(
-                "E-TASK-SHUTDOWN: cannot prove task shutdown in cancellable scope in `{name}`. A pending request may reach a cycle or an unverified wait. Return or finish cleanup when this task's poll-cancel returns true. Discarding the result only yields control."
+                "E-TASK-SHUTDOWN: cannot prove task shutdown in cancellable scope in `{name}`. A pending request may reach a cycle, blocking call or join without a completion witness. Return or finish cleanup when this task's poll-cancel returns true. Discarding the result only yields control."
             )));
         }
         Ok(())
