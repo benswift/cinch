@@ -97,7 +97,25 @@ The compiler can store the initial bytes in a private constant and copy them wit
 
 For an index, [`prim/rel`](../packages/stdlib/prim/rel.cinch) keeps the table constructors private. Clients can project the rows and probe the index without obtaining its backing buffer. Trying to [extract and edit that buffer](../seed/tests/cinch/cinch_datalog/sealed_index_bytes.cinch) fails during name resolution, even if the eventual write would occur in another function.
 
-As a backstop, the self-hosted compiler rejects an immortal result from a folded mutable constructor and a known static destination at a byte write. For `copy-range`, only the destination needs this check. Once a pointer arrives through an opaque parameter, lowering may no longer know its storage class. The runtime check remains in place.
+As a backstop, the self-hosted compiler rejects an immortal result from a folded mutable constructor and a known static destination at a byte write. For `copy-range`, only the destination needs this check. A zero-length copy can return without touching its destination, so a successful copy alone cannot prove writability.
+
+### What can a write through an opaque pointer prove?
+
+A scalar store that returns normally establishes that its destination was a writable heap buffer. The buffer keeps that storage kind for its lifetime, even as the reference count changes. The [self-hosted backend](../compiler/cinch/runtime-ir/prim.cinch) remembers the evidence for the exact SSA operand in that basic block. It also knows the results of `bytes/new`, the private copy of a constant initializer and `bytesEnsureUnique` are writable. A private worker then skips the storage-kind check while keeping bounds, byte range and ownership handling intact.
+
+In the [regression test](../seed/tests/cinch/safe_bytes/writable_storage_evidence.cinch), the writes to `a, a, b, a` need checks on the first `a` and the first `b`. Neither tells us whether the arguments alias. At a control-flow join the compiler forgets the evidence, because an arm that skipped the first write may reach the second. A callee with an opaque parameter still needs its own check. An opaque read-only destination retains the runtime's `ReadOnly` fault.
+
+On x86-64, Clang 20.1.8 at `-O2` retained these numbers of write-side storage-kind checks in the fixture, comparing the previous compiler (`33974c5a7`) with block-local evidence. These are counts in optimized LLVM IR. They do not measure elapsed time.
+
+| Stores | Before | With evidence |
+| --- | ---: | ---: |
+| Two writes to the same fresh allocation | 2 | 0 |
+| Four writes through two opaque arguments | 4 | 2 |
+| One conditional write followed by an unconditional write | 2 | 2 |
+
+**Writability and uniqueness answer different questions.** `bytes/set` returns `Unit` and other names for the buffer observe the write. Detaching a local copy would lose the edit. Changing the backing in place could invalidate immutable views of mapped package data. [`with-mut`](../packages/stdlib/data/mutable/bytes.cinch) has a different contract. It returns the resulting buffer, so it can reuse unique heap storage or copy shared or read-only storage once on entry. The [snapshot test](../seed/tests/cinch/safe_bytes/writable_storage_snapshot.cinch) checks that the original still contains its old bytes after two edits to the copy.
+
+[Lean arrays](https://lean-lang.org/doc/reference/latest/Basic-Types/Arrays/) likewise return an updated value, and [Rust’s `Cow::to_mut`](https://doc.rust-lang.org/std/borrow/enum.Cow.html#method.to_mut) updates a handle through an exclusive reference. [Go’s compiler](https://go.dev/src/cmd/compile/internal/escape/escape.go#L362) shows a complementary way to avoid the initial copy. It can share a string's bytes when analysis proves the conversion result is never mutated. Applying that to Cinch would require following aliases through aggregates and calls and ruling out observable changes in identity. An unknown use would still need a private copy.
 
 ### How the planner and encoder preserve meaning
 

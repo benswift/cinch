@@ -65,7 +65,7 @@ import cinch/runtime-ir/plan (
   display-global-name, entry, erased-decision-fields, field-owner, fresh, fresh-serial,
   global-parts, head, imm-word-bound, immediate-literal, insn-parts, insn2, insn3, insn5, insn6,
   inttoptr-word, is-val-class, is-value-type, line, line-label, list-null, local, named, number,
-  pattern-type, program-wasm, program-wasm32, raw-integer, record-imm-bound, refuse, row-guarded,
+  pattern-type, program-wasm, program-wasm32, raw-integer, record-imm-bound, record-writable-bytes, refuse, row-guarded,
   runtime-source-set-trace, runtime-source-slots, scheme-supported, source-scheme-classes, symbol,
   term-can-yield, term-uses-ev, type-arg-list, type-value-size-align, value-llvm, wide-scalar,
   wide-type, word-class, word-type, worker-definition, worker-linkage, writer-program
@@ -1797,7 +1797,7 @@ try-rodata-call hooks definitions locals w sp name actuals givens args =
         Some u8s -> case fresh-bytes w u8s of
           (ready, buffer) | immortal-word buffer ->
             Some (unsupported ready sp "mutable Bytes constructor returned read-only storage")
-          result -> Some result
+          (ready, buffer) -> Some (record-writable-bytes ready buffer, buffer)
         None -> None
       other -> None)
   else if (dname == "data/array.from-list" || name == "data/array.from-list" || dname == "cinch.runtime.arrayFromList" || name == "cinch.runtime.arrayFromList") then

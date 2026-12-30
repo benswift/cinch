@@ -35,7 +35,7 @@ import cinch/runtime-ir/alloc (
 import cinch/runtime-ir/array (
   array-binder-field, array-drop-arguments, array-drop-classes, array-element-class, array-list-abi,
   atomic-runtime-extern, builtin-inline-attr, builtin-result-attr, bytes-access-worker,
-  bytes-access-worker-ex, count-call, description-word, float-compare-word, length-word,
+  bytes-access-worker-ex, bytes-access-with-storage, count-call, description-word, float-compare-word, length-word,
   mvar-drop-arguments, mvar-runtime-mode, mvar-runtime-operation, pair-classes, par-entry,
   pattern-types, platform-arguments, platform-drops, prelude-declared-intrinsic,
   prelude-declared-use, primitive-arguments, primitive-worker-isa, result-binder-fields,
@@ -70,11 +70,11 @@ import cinch/runtime-ir/ownership (
 import cinch/runtime-ir/parallel-join (join-words)
 import cinch/runtime-ir/region-mut (lower-inline-run-mut)
 import cinch/runtime-ir/plan (
-  Writer, argument-words, arguments, array-symbol, base, call, cat, constructor, data-declaration,
+  Writer, argument-words, arguments, array-symbol, base, bytes-writable, call, cat, constructor, data-declaration, demand-key,
   decimal-bytes, definition-context, definition-parameters, fresh, global, global-parts, insn-parts,
   insn2, insn3, insn4, insn5, insn6, is-val-class, is-value-type, join, line, line-label,
   list-non-empty, named, number, program-arch, program-wasm, program-word-bits, proof-stage-arities,
-  raw-integer, refuse, specialized-name, symbol, type-value-size-align, value-llvm, value-llvms,
+  raw-integer, record-writable-bytes, refuse, specialized-name, symbol, type-value-size-align, value-llvm, value-llvms,
   value-parameters, wide-scalar, wide-type, word-class, worker-definition, worker-linkage,
   worker-open, writer-program
 )
@@ -94,7 +94,7 @@ import text/scan (string-split-on, string-starts-with)
 import text/show (nat-to-string)
 
 export allocate-constructor-fields, array-call, array-worker, builtin-borrow-worker, builtin-call,
-  builtin-worker, flatten-unpacked-terms, foreign-worker, fuse-array-case, memo-scope, mvar-call,
+  builtin-worker, writable-bytes-worker, flatten-unpacked-terms, foreign-worker, fuse-array-case, memo-scope, mvar-call,
   mvar-worker, primitive, primitive-intrinsic-worker, store-value-fields
 
 array-class-actuals: Nat -> list/List UType -> list/List UType
@@ -566,6 +566,26 @@ readonly-bytes-write name values = case values of
   dst : _ -> bytes-write-intrinsic name && immortal-word dst
   [] -> False
 
+-- A successful scalar store has checked the exact destination. Reuse
+-- that fact only after the call returns, never for a partial application
+-- or for the source of a copy. No proof is passed in the runtime ABI.
+saturated-builtin: Writer -> String -> Bool -> list/List String -> (Writer, String)
+saturated-builtin w name borrowed values =
+  let ordinary = if borrowed then BuiltinBorrowDemand name else BuiltinDemand name
+      store = bytes-write-intrinsic name && fast-bytes-builtin name
+      demand = case values of
+        dst : _ | store && bytes-writable w dst -> WritableBytesDemand name borrowed
+        _ -> ordinary
+      ready = request-demand demand w
+      (done, result) = typed-call ready (builtin-result-llvm name) (symbol (demand-key demand)) (builtin-arguments name values)
+      known = case (demand, values) of
+        (WritableBytesDemand _ _, _) -> done
+        (_, dst : _) | store -> record-writable-bytes done dst
+        _ | name == "cinch.runtime.bytesNew" || name == "cinch.runtime.bytesEnsureUnique" ->
+          record-writable-bytes done result
+        _ -> done
+  in (known, result)
+
 builtin-call: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List String -> list/List CoreTerm -> (Writer, String)
 builtin-call hooks definitions locals w sp name actuals givens args =
   let classes = builtin-classes name
@@ -575,31 +595,44 @@ builtin-call hooks definitions locals w sp name actuals givens args =
   else if supplied == 0 && count >= 1 && length-nat args >= count then
     (case builtin-borrow-mask name count of
       Some mask | any-borrowed-local locals (take-terms count args) mask ->
-        let prepared = request-demand (BuiltinBorrowDemand name) w in
-        (case (eval-borrow-args hooks) definitions locals prepared (take-terms count args) mask of
+        (case (eval-borrow-args hooks) definitions locals w (take-terms count args) mask of
           (ready, values, post-drops) | readonly-bytes-write name values ->
             unsupported ready sp (cat [name, " cannot write to a read-only Bytes destination"])
-          (ready, values, post-drops) -> case typed-call ready (builtin-result-llvm name) (symbol (cat [name, "#borrow"])) (builtin-arguments name values) of
+          (ready, values, post-drops) -> case saturated-builtin ready name True values of
             (called, result) -> hooks.hook-apply-terms definitions locals (drop-locals post-drops called) result (drop-terms count args))
       other -> (builtin-call-owned hooks) definitions locals w sp name classes count supplied givens args)
   else (builtin-call-owned hooks) definitions locals w sp name classes count supplied givens args
 builtin-call-owned: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List Nat -> Nat -> Nat -> list/List String -> list/List CoreTerm -> (Writer, String)
 builtin-call-owned hooks definitions locals w sp name classes count supplied givens args =
   if supplied > count then unsupported w sp "builtin context exceeds its checked ABI arity" else
-  let prepared = request-demand (BuiltinDemand name) w
-      missing = count - supplied
-  in (case hooks.hook-exprs definitions locals prepared (take-terms missing args) of
+  let missing = count - supplied
+  in (case hooks.hook-exprs definitions locals w (take-terms missing args) of
     (ready, values) -> let all = givens <> values in
       if readonly-bytes-write name all then unsupported ready sp (cat [name, " cannot write to a read-only Bytes destination"])
-      else if length-nat all < length-nat classes then closure-with sp name classes (builtin-result-class name) (builtin-saved-tys classes all) all ready else
-        (case typed-call ready (builtin-result-llvm name) (symbol name) (builtin-arguments name all) of
+      else if length-nat all < length-nat classes then closure-with sp name classes (builtin-result-class name) (builtin-saved-tys classes all) all (request-demand (BuiltinDemand name) ready) else
+        (case saturated-builtin ready name False all of
           (done, result) -> hooks.hook-apply-terms definitions locals done result (drop-terms missing args)))
--- | Inline fast path for decoding a tagged immediate Nat to i64 (odd word >> 1), falling back to cinch_nat_to_len.
+-- Private workers use the same signature and RC convention as the
+-- checked operation. Only the buffer-kind test can be elided.
+private-builtin-entry: String -> Demand -> Writer -> Writer
+private-builtin-entry name demand w =
+  let classes = builtin-classes name
+      args = typed-arguments (builtin-arguments name (value-parameters (length-nat classes) 0))
+  in line (line w (cat ["define private ", builtin-result-attr name, builtin-result-llvm name,
+    " ", symbol (demand-key demand), "(", join args, ") alwaysinline", worker-open w])) "entry:"
+
+writable-bytes-worker: String -> Bool -> Writer -> Writer
+writable-bytes-worker name borrowed w =
+  let started = private-builtin-entry name (WritableBytesDemand name borrowed) w in
+  case fast-bytes-intrinsic name of
+    Some (_, operation) | bytes-write-intrinsic name ->
+      let (done, value) = bytes-access-with-storage True started operation (bool/not borrowed) in
+      line (insn4 done "  ret " (builtin-result-llvm name) " " value) "}"
+    _ -> refuse started (Span 0 0 1 1) "expected a scalar Bytes write"
+
 builtin-borrow-worker: String -> Writer -> Writer
 builtin-borrow-worker name w =
-  let classes = builtin-classes name in
-  let bname = cat [name, "#borrow"] in
-  let started = line (line w (cat ["define private ", builtin-result-attr name, builtin-result-llvm name, " ", symbol bname, "(", join (typed-arguments (builtin-arguments name (value-parameters (length-nat classes) 0))), ") alwaysinline", worker-open w])) "entry:" in
+  let started = private-builtin-entry name (BuiltinBorrowDemand name) w in
   let lowered = (if fast-bytes-builtin name then (case fast-bytes-intrinsic name of
       Some (scheme, operation) -> bytes-access-worker-ex started operation False
       None -> unsupported started (Span 0 0 1 1) "checked borrowed Bytes worker has no operation")

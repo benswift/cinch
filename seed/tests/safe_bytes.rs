@@ -132,11 +132,6 @@ fn a_copy_range_is_proven() {
 
 // --------------------------------------------------------------- literals
 
-/// A string literal's backing is a read-only data-section buffer, and a
-/// `String` is not a `Bytes`: a write to a literal does not typecheck,
-/// the representation constructor is not exported, and the one
-/// conversion out copies, so writing the copy leaves the literal as it
-/// was.
 #[test]
 fn fresh_bytes_from_constant_lists() {
     for case in ["fresh_bytes_from_constant_lists", "fresh_bytes_from_constant_lists_2"] {
@@ -144,6 +139,51 @@ fn fresh_bytes_from_constant_lists() {
     }
 }
 
+#[test]
+fn writable_storage_snapshot() {
+    let src = common::cinch_corpus::source("safe_bytes", "writable_storage_snapshot");
+    expect_run("writable_storage_snapshot", src, 0);
+}
+
+#[test]
+fn writable_storage_evidence() {
+    let src = common::cinch_corpus::source("safe_bytes", "writable_storage_evidence");
+    expect_run("writable_storage_evidence", src, 0);
+    // Private worker selection belongs to the self-hosted backend.
+    if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
+        let ir = common::source_frontend::emit_ir(src).unwrap();
+        let body = |name: &str| {
+            ir.split("define ")
+                .find(|f| f.lines().next().unwrap_or("").contains(name))
+                .and_then(|f| f.split_once("\n}"))
+                .unwrap_or_else(|| panic!("missing definition of {name}")).0
+        };
+        let stores = |name: &str| {
+            body(name).lines()
+                .filter(|s| s.contains("call ") && s.contains("cinch.runtime.bytesSet"))
+                .map(|s| s.contains("writable"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(stores("cinch.typed.main\""), [true, true], "fresh allocation");
+        assert_eq!(stores(".Main.edit\""), [false, true, false, true], "reuse across store types only for the same argument");
+        assert_eq!(stores(".Main.choose\""), [false, false], "a branch need not execute");
+        let proven = body("cinch.runtime.bytesSet#borrow.writable\"");
+        let checked = body("cinch.runtime.bytesSet#borrow\"");
+        let reads_header = |worker: &str| {
+            worker.lines().any(|line| line.contains("getelementptr") && line.ends_with("i64 -8"))
+        };
+        assert!(reads_header(checked), "missing header check: {checked}");
+        assert!(!reads_header(proven), "redundant header check: {proven}");
+        assert!(proven.contains("icmp ule i64") && proven.contains(", 255"), "{proven}");
+        assert!(proven.contains("icmp ult i64") && proven.contains("store i8"), "{proven}");
+    }
+}
+
+/// A string literal's backing is a read-only data-section buffer, and a
+/// `String` is not a `Bytes`: a write to a literal does not typecheck,
+/// the representation constructor is not exported, and the one
+/// conversion out copies, so writing the copy leaves the literal as it
+/// was.
 #[test]
 fn a_literal_buffer_cannot_be_written() {
     expect_err(

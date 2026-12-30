@@ -24,7 +24,7 @@ export ArrayDemand, MVarDemand, BuiltinDemand, SymbolEquality, MemoWorker
 export ExternalDemand, ExternalWordDemand, ExternalPackedDemand, ExternalDictDemand, ForeignDemand,
   ForeignNullFault
 export PrimitiveIntrinsicDemand, PrimitiveUseDemand
-export CprDemand, CprWwDemand, CsrDemand, WwDemand, BorrowDemand, BuiltinBorrowDemand
+export CprDemand, CprWwDemand, CsrDemand, WwDemand, BorrowDemand, BuiltinBorrowDemand, WritableBytesDemand
 export EvDemand, EvDispatchDemand, EvCatchDispatchDemand, ArenaHelperDemand, MemcpyDemand,
   MemsetDemand
 export MethodVersion (..), MethodSlot (..), FunctionHints (..)
@@ -106,6 +106,7 @@ data Demand
   | WwDemand: String -> list/List Nat -> Demand
   | BorrowDemand: String -> list/List Nat -> Demand
   | BuiltinBorrowDemand: String -> Demand
+  | WritableBytesDemand: String -> Bool -> Demand
   | EvDemand: String -> list/List Nat -> list/List UType -> Demand
   | EvDispatchDemand: String -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> UType -> UType -> CoreTerm -> Demand
   | EvCatchDispatchDemand: String -> Nat -> Nat -> Demand

@@ -50,7 +50,7 @@ import cinch/runtime-ir/plan (
   writer-program
 )
 import cinch/runtime-ir/prim (
-  array-worker, builtin-borrow-worker, builtin-worker, foreign-worker, mvar-worker,
+  array-worker, builtin-borrow-worker, builtin-worker, writable-bytes-worker, foreign-worker, mvar-worker,
   primitive-intrinsic-worker
 )
 import cinch/runtime-ir/tail (
@@ -357,6 +357,7 @@ dispatch-demand-with-source definitions demand claimed = case demand of
   WwDemand name classes -> ww-worker definitions name classes claimed
   BorrowDemand name classes -> borrow-worker definitions name classes claimed
   BuiltinBorrowDemand name -> builtin-borrow-worker name claimed
+  WritableBytesDemand name borrowed -> writable-bytes-worker name borrowed claimed
   EvDemand name classes actuals -> ev-worker definitions name classes actuals claimed
   EvDispatchDemand name bounds rigids label out-ty operations -> ev-dispatch-worker label name bounds rigids out-ty operations claimed
   EvCatchDispatchDemand name err-code ok-code -> ev-catch-dispatch-worker name err-code ok-code claimed
