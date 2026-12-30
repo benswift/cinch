@@ -1686,6 +1686,12 @@ pub unsafe extern "C" fn cinch_device_upload_raw(
 /// Upload a packed Cinch `Array a` into a resident device buffer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_device_upload_array(ctx_id: i64, arr: i64) -> i64 {
+    if crate::rc::is_pin_pool_handle(ctx_id) {
+        return unsafe { crate::rc::pin_array_elements(ctx_id, arr) };
+    }
+    if crate::rc::is_pin_protect_handle(ctx_id) {
+        return unsafe { crate::rc::protect_array_elements(ctx_id, arr) };
+    }
     let n = unsafe { arrays::cinch_array_len(arr) } as usize;
     let f = unsafe { arrays::format(arr) };
     let bytes = n.saturating_mul(arrays::elem_width(f));

@@ -368,7 +368,7 @@ parse-whole-file tuning default-name name src lex-src interfaces =
 parse-file-body: CompileTuning -> String -> List LToken -> TokenTable -> Bytes -> HashMap String Module -> Ps (List Module)
 parse-file-body tuning name toks table src indexed =
   let ordinary = \() -> parse-modules 0 (len src + 1) name toks src (BodyScopes indexed hash-map/empty) [] in
-  if len src < 65536 || tuning.workers == 1 then ordinary ()
+  if len src < 32768 || tuning.workers == 1 then ordinary ()
   else case parse-simple-groups table src tuning.workers (indexed-module-scope-fixes name indexed []) of
     None -> ordinary ()
     Some (ds, eof) -> case finish-module-block False name toks src ds [eof] of

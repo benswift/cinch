@@ -334,7 +334,7 @@ pub fn stats() -> (u64, u64, u64, u64) {
 /// pointed-to arena, which is the mechanism's cost while it operates.
 #[inline(always)]
 pub(crate) fn current() -> *mut Arena {
-    if ENTERED.load(Relaxed) == 0 {
+    if ENTERED.0.load(Relaxed) == 0 {
         return std::ptr::null_mut();
     }
     CURRENT.with(Cell::get)
@@ -357,15 +357,28 @@ thread_local! {
 #[inline]
 pub(crate) fn replace_current(arena: *mut Arena) -> *mut Arena {
     let previous = CURRENT.with(|c| c.replace(arena));
+    let active = !arena.is_null();
     if let Some(h) = crate::small::local() {
-        h.in_arena.set(!arena.is_null());
+        h.in_arena.set(active);
+        crate::small::tls_fast_heap_set(if active {
+            std::ptr::null_mut()
+        } else {
+            h as *const crate::small::Heap as *mut crate::small::Heap
+        });
+    } else if active {
+        crate::small::tls_fast_heap_set(std::ptr::null_mut());
     }
     previous
 }
 
+/// Cache-line-aligned count of entered arenas across the process so hot
+/// `is_active()` / `current()` reads do not share a line with arena stats.
+#[repr(align(64))]
+struct AlignedUsize(AtomicUsize);
+
 /// The arenas entered across the process, so a thread can skip the
 /// thread-local read while no thread has one.
-static ENTERED: AtomicUsize = AtomicUsize::new(0);
+static ENTERED: AlignedUsize = AlignedUsize(AtomicUsize::new(0));
 
 /// Make `arena` the calling thread's current arena (null leaves), and
 /// keep [`ENTERED`] exact.
@@ -374,12 +387,12 @@ fn enter(arena: *mut Arena) {
     let previous = replace_current(arena);
     match (previous.is_null(), arena.is_null()) {
         (true, false) => {
-            if ENTERED.fetch_add(1, AcqRel) == 0 {
+            if ENTERED.0.fetch_add(1, AcqRel) == 0 {
                 crate::small::sync_fast_sole_heap();
             }
         }
         (false, true) => {
-            if ENTERED.fetch_sub(1, AcqRel) == 1 {
+            if ENTERED.0.fetch_sub(1, AcqRel) == 1 {
                 crate::small::sync_fast_sole_heap();
             }
         }
@@ -390,14 +403,14 @@ fn enter(arena: *mut Arena) {
 /// Fast relaxed check for whether any arena is currently active in the process.
 #[inline(always)]
 pub(crate) fn is_active() -> bool {
-    ENTERED.load(Relaxed) != 0
+    ENTERED.0.load(Relaxed) != 0
 }
 
 /// Return the calling thread's current arena if it is safe to attach worker
 /// sub-arenas to it (non-escape and unbounded budget).
 #[inline]
 pub(crate) fn shareable_parent() -> *mut Arena {
-    if ENTERED.load(Relaxed) == 0 {
+    if ENTERED.0.load(Relaxed) == 0 {
         return std::ptr::null_mut();
     }
     let cur = current();
@@ -445,7 +458,7 @@ unsafe fn mark_mt_arena_counted(arena: &mut Arena) {
 /// counted once so workers reading those leaves cannot race on plain RCs.
 /// Each served block is scanned at most once per arena lifetime.
 pub(crate) unsafe fn mark_mt_all_active() {
-    if ENTERED.load(Relaxed) == 0 || !crate::rc::reclaiming() {
+    if ENTERED.0.load(Relaxed) == 0 || !crate::rc::reclaiming() {
         return;
     }
     let mut ptr = current();
@@ -484,7 +497,7 @@ pub(crate) unsafe fn mark_mt_all_active() {
 /// already-evacuated cells) in `O(chunks)` range comparisons, and binary-searches
 /// the matching chunk's sorted `grants` slice in `O(log K)`.
 pub(crate) fn owns_ptr(p: *const u8) -> Option<usize> {
-    if ENTERED.load(Relaxed) == 0 {
+    if ENTERED.0.load(Relaxed) == 0 {
         return None;
     }
     let target = p as usize;
@@ -685,7 +698,7 @@ pub(crate) unsafe fn serve(total: usize, prefix: usize, has_counted: bool) -> Op
 /// Returns `None` if this thread has no active arena.
 #[inline(always)]
 pub(crate) unsafe fn serve_fast(total: usize, prefix: usize, has_counted: bool) -> Option<*mut u8> {
-    if ENTERED.load(Relaxed) == 0 {
+    if ENTERED.0.load(Relaxed) == 0 {
         return None;
     }
     unsafe { serve(total, prefix, has_counted) }

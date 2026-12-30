@@ -17,25 +17,26 @@ import cinch/type/pretty (
 )
 import cinch/type/reduction (has-family-subterm, reduce-tree)
 import cinch/type/syntax (
-  ArrowUsage, BufferLength, Cell, ErrorLog, FamilyIndex, KEffect, KFun, KProp, KRegion, KRow, KType,
-  KValue, Kind, QCons, QEnd, Quant, Quants, ReplaceBound, ReplaceMeta,
-  ReplaceRigid, Store, StoreError, TypeFamilyRule, TypeFamilyRuleSet, TypeSubstitution, UApp, UArg,
-  UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead,
-  UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList, UIndexMath,
-  UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi,
-  UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff,
-  UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot,
-  UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals,
-  URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow,
-  UVia, UsageMany, WordToNat, add-error, append-effects, borrow-constructor-kind, both-index-terms,
-  carrier-tree, comparison-literals-at, computational-arrow, contains-id, core-list-type,
-  diagnostic-type-application, distinct-former-ids, effect-head, escapes, find-cell,
-  find-cell-solution, former-kind, former-scope, former-spine, former-substitution,
-  former-witnesses, has-forall, has-refine-former-head, index-measure-name, index-of-type,
-  index-promotable-carrier, index-result-carrier, integer-carrier, integer-literal-valid,
-  is-promoted-fn-head, is-promoted-value-type, joined-row-tails, kind-escapes, kind-is-ground,
-  largest-id, later-kind, lookup-family, lookup-nullary-family, mapped, math-index, math-operation,
-  mathematical-carrier, merge-ids, natural-carrier, natural-subtraction-defined, normalize-index,
+  ArrowUsage, BufferLength, Cell, CellBound, CellNotFound, CellOpen, ErrorLog, FamilyIndex,
+  KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, QCons, QEnd, Quant, Quants,
+  ReplaceBound, ReplaceMeta, ReplaceRigid, Store, StoreError, TypeFamilyRule, TypeFamilyRuleSet,
+  TypeSubstitution, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff,
+  UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget,
+  UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural,
+  UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite,
+  UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero,
+  UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive,
+  UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma,
+  UTuple, UType, UUsageArrow, UVia, UsageMany, WordToNat, add-error, app-con-needs-reduce,
+  append-effects, borrow-constructor-kind, both-index-terms, carrier-tree, comparison-literals-at,
+  computational-arrow, contains-id, core-list-type, diagnostic-type-application,
+  distinct-former-ids, effect-head, escapes, find-cell, former-kind, former-scope, former-spine,
+  former-substitution, former-witnesses, has-forall, has-nullary-family, has-refine-former-head,
+  index-measure-name, index-of-type, index-promotable-carrier, index-result-carrier,
+  integer-carrier, integer-literal-valid, is-promoted-fn-head, is-promoted-value-type,
+  joined-row-tails, kind-escapes, kind-is-ground, largest-id, later-kind, lookup-cell-status,
+  lookup-family, lookup-nullary-family, mapped, math-index, math-operation, mathematical-carrier,
+  merge-ids, natural-carrier, natural-subtraction-defined, normalize-index,
   normalize-promoted-index, number-literal-valid, pair-all-ids, pair-free-bound, parse-arrow-usage,
   promotable-carrier, promote-nat-comparison-term, promoted-ctor-name, put-cell, quants-length,
   quants-list, quants-of, read-former-ids, readable-identities, refinement-pi, rename-quants,
@@ -294,74 +295,77 @@ refinement-view ty = if has-refine-former-head ty then
       if length-nat ids == length-nat args then substitute (former-substitution ids args) body else ty
     other -> ty)
   else ty
-needs-normalize: Bool -> Store -> UType -> Bool
-needs-normalize has-fams st ty = case ty of
+needs-normalize: FamilyIndex -> Store -> UType -> Bool
+needs-normalize fmap st ty = case ty of
   UPropLit _ -> False
-  UCompare _ left right -> needs-normalize has-fams st left || needs-normalize has-fams st right
-  UPropAnd left right -> needs-normalize has-fams st left || needs-normalize has-fams st right
-  UPropImplies left right -> needs-normalize has-fams st left || needs-normalize has-fams st right
-  UPropIff left right -> needs-normalize has-fams st left || needs-normalize has-fams st right
-  UPropForall name dom body -> needs-normalize has-fams st dom || needs-normalize has-fams st body
-  UPropExists name dom body -> needs-normalize has-fams st dom || needs-normalize has-fams st body
-  UPropApp name args -> needs-normalize has-fams st args
-  UPropOr left right -> needs-normalize has-fams st left || needs-normalize has-fams st right
-  UPropNot body -> needs-normalize has-fams st body
-  UPropNonZero body -> needs-normalize has-fams st body
-  UPropNotNull body -> needs-normalize has-fams st body
-  UPropAscii body -> needs-normalize has-fams st body
-  UPropOrdered body -> needs-normalize has-fams st body
-  UPropNotNaN body -> needs-normalize has-fams st body
-  UPropFinite body -> needs-normalize has-fams st body
-  UPropPositive body -> needs-normalize has-fams st body
-  UPropNonNegative body -> needs-normalize has-fams st body
+  UCompare _ left right -> needs-normalize fmap st left || needs-normalize fmap st right
+  UPropAnd left right -> needs-normalize fmap st left || needs-normalize fmap st right
+  UPropImplies left right -> needs-normalize fmap st left || needs-normalize fmap st right
+  UPropIff left right -> needs-normalize fmap st left || needs-normalize fmap st right
+  UPropForall name dom body -> needs-normalize fmap st dom || needs-normalize fmap st body
+  UPropExists name dom body -> needs-normalize fmap st dom || needs-normalize fmap st body
+  UPropApp name args -> needs-normalize fmap st args
+  UPropOr left right -> needs-normalize fmap st left || needs-normalize fmap st right
+  UPropNot body -> needs-normalize fmap st body
+  UPropNonZero body -> needs-normalize fmap st body
+  UPropNotNull body -> needs-normalize fmap st body
+  UPropAscii body -> needs-normalize fmap st body
+  UPropOrdered body -> needs-normalize fmap st body
+  UPropNotNaN body -> needs-normalize fmap st body
+  UPropFinite body -> needs-normalize fmap st body
+  UPropPositive body -> needs-normalize fmap st body
+  UPropNonNegative body -> needs-normalize fmap st body
   UPropNonZeroPending _ -> True
-  URequire predicates body -> needs-normalize has-fams st predicates || needs-normalize has-fams st body
-  URefine _ _ carrier predicate -> needs-normalize has-fams st carrier || needs-normalize has-fams st predicate
-  UIndexForget value -> needs-normalize has-fams st value
-  UIndexByteLength value -> needs-normalize has-fams st value
-  UIndexMeasure _ value -> needs-normalize has-fams st value
-  UIndexStringLength value -> needs-normalize has-fams st value
-  UIndexBorrowRead value -> needs-normalize has-fams st value
-  UIndexConstructor _ arrow input -> needs-normalize has-fams st arrow || needs-normalize has-fams st input
-  UIndexList element fields -> needs-normalize has-fams st element || needs-normalize has-fams st fields
-  UIndexTuple element fields -> needs-normalize has-fams st element || needs-normalize has-fams st fields
-  UIndexCall _ args -> needs-normalize has-fams st args
-  UIndexStructural function actuals args -> True
+  URequire predicates body -> needs-normalize fmap st predicates || needs-normalize fmap st body
+  URefine _ _ carrier predicate -> needs-normalize fmap st carrier || needs-normalize fmap st predicate
+  UIndexForget value -> needs-normalize fmap st value
+  UIndexByteLength value -> needs-normalize fmap st value
+  UIndexMeasure _ value -> needs-normalize fmap st value
+  UIndexStringLength value -> needs-normalize fmap st value
+  UIndexBorrowRead value -> needs-normalize fmap st value
+  UIndexConstructor _ arrow input -> needs-normalize fmap st arrow || needs-normalize fmap st input
+  UIndexList element fields -> needs-normalize fmap st element || needs-normalize fmap st fields
+  UIndexTuple element fields -> needs-normalize fmap st element || needs-normalize fmap st fields
+  UIndexCall _ args -> needs-normalize fmap st args
+  UIndexStructural _ actuals args -> needs-normalize fmap st actuals || needs-normalize fmap st args
   UIndexPromote _ -> True
   UIndexMath _ _ _ -> True
-  UMeta id k -> case find-cell id st of
-    Some (Cell _ _ _ (Some _)) -> True
-    Some (Cell _ _ kind None) -> not (kind-is-ground kind && kind-equal k kind)
-    None -> not (kind-is-ground k)
-  UCon _ k -> has-fams || not (kind-is-ground k)
+  UMeta id k -> case lookup-cell-status id st of
+    CellBound _ -> True
+    CellOpen kind -> not (kind-is-ground kind && kind-equal k kind)
+    CellNotFound -> not (kind-is-ground k)
+  UCon name k -> not (kind-is-ground k) || has-nullary-family name fmap
   UBound _ _ k -> not (kind-is-ground k)
   URigid _ _ _ k -> not (kind-is-ground k)
   UIndex _ _ -> True
-  UPi _ _ domain row result -> needs-normalize has-fams st domain || needs-normalize has-fams st row || needs-normalize has-fams st result
-  UApp f x ->
-    has-fams
-    || (case f of UApp (UCon name (KFun KType (KFun KType KType))) _ -> same-tag name "(->)"; other -> False)
-    || is-promoted-fn-head f
-    || needs-normalize has-fams st f
-    || needs-normalize has-fams st x
-  UFun a b -> needs-normalize has-fams st a || needs-normalize has-fams st b
-  UFunEff a row b -> needs-normalize has-fams st a || needs-normalize has-fams st row || needs-normalize has-fams st b
-  UUsageArrow _ arrow -> needs-normalize has-fams st arrow
-  UProofFun a row b -> needs-normalize has-fams st a || needs-normalize has-fams st row || needs-normalize has-fams st b
+  UPi _ _ domain row result -> needs-normalize fmap st domain || needs-normalize fmap st row || needs-normalize fmap st result
+  UApp f x -> needs-normalize-app fmap st f 1 || needs-normalize fmap st x
+  UFun a b -> needs-normalize fmap st a || needs-normalize fmap st b
+  UFunEff a row b -> needs-normalize fmap st a || needs-normalize fmap st row || needs-normalize fmap st b
+  UUsageArrow _ arrow -> needs-normalize fmap st arrow
+  UProofFun a row b -> needs-normalize fmap st a || needs-normalize fmap st row || needs-normalize fmap st b
   URow UEnd -> False
-  URow (UArg label UEnd) -> needs-normalize has-fams st label
+  URow (UArg label UEnd) -> needs-normalize fmap st label
   URow _ -> True
   URowJoin _ _ -> True
-  UTuple xs -> needs-normalize has-fams st xs
-  USigma _ _ domain body -> needs-normalize has-fams st domain || needs-normalize has-fams st body
-  UForall _ body -> needs-normalize has-fams st body
-  UQual _ _ -> True -- A solved carrier can occur only in a requirement.
-  UArg x rest -> needs-normalize has-fams st x || needs-normalize has-fams st rest
+  UTuple xs -> needs-normalize fmap st xs
+  USigma _ _ domain body -> needs-normalize fmap st domain || needs-normalize fmap st body
+  UForall _ body -> needs-normalize fmap st body
+  UQual qs body -> needs-normalize-uquals fmap st qs || needs-normalize fmap st body
+  UVia inner _ -> needs-normalize fmap st inner
+  UArg x rest -> needs-normalize fmap st x || needs-normalize fmap st rest
   other -> False
+needs-normalize-app: FamilyIndex -> Store -> UType -> Nat -> Bool
+needs-normalize-app fmap st ty depth = case ty of
+  UApp f x -> needs-normalize-app fmap st f (depth + 1) || needs-normalize fmap st x
+  UCon name k -> app-con-needs-reduce fmap name k depth
+  other -> needs-normalize fmap st other
+needs-normalize-uquals: FamilyIndex -> Store -> UQuals -> Bool
+needs-normalize-uquals fmap st qs = case qs of
+  UQEnd -> False
+  UQCons _ t r -> needs-normalize fmap st t || needs-normalize-uquals fmap st r
 normalize: Store -> UType -> UType
-normalize st ty =
-  let has-fams = case st.type-families of [] -> False; other -> True in
-  if needs-normalize has-fams st ty then normalize-with 64 st ty else ty
+normalize st ty = if needs-normalize st.type-family-map st ty then normalize-with 64 st ty else ty
 #[diverges]
 normalize-with: Nat -> Store -> UType -> UType
 normalize-with fuel st ty = case ty of
@@ -398,20 +402,14 @@ normalize-with fuel st ty = case ty of
   UIndexStructural function actuals args -> UIndexStructural function (normalize-with fuel st actuals) (normalize-with fuel st args)
   UIndexPromote value -> normalize-promoted-index (normalize-with fuel st value)
   UIndexMath op left right -> make-index-math op (normalize-with fuel st left) (normalize-with fuel st right)
-  UMeta id k -> case find-cell-solution id st of
-    Some (Some solved) -> normalize-with fuel st solved
-    Some None -> case find-cell id st of
-      Some (Cell _ _ kind _) ->
-        if kind-is-ground kind then (if kind-equal k kind then ty else UMeta id kind)
-        else case normalize-kind st kind of
-          KValue carrier -> UIndex carrier (IMeta id)
-          other -> UMeta id other
-      None -> ty
-    None ->
+  UMeta id k -> case lookup-cell-status id st of
+    CellBound solved -> normalize-with fuel st solved
+    CellOpen kind ->
+      if kind-is-ground kind then (if kind-equal k kind then ty else UMeta id kind)
+      else case normalize-kind st kind of KValue carrier -> UIndex carrier (IMeta id); other -> UMeta id other
+    CellNotFound ->
       if kind-is-ground k then ty
-      else case normalize-kind st k of
-        KValue carrier -> UIndex carrier (IMeta id)
-        other -> UMeta id other
+      else case normalize-kind st k of KValue carrier -> UIndex carrier (IMeta id); other -> UMeta id other
   UCon name k ->
     case st.type-families of
       [] -> if kind-is-ground k then ty else normalized-variable st ty

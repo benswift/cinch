@@ -14,13 +14,14 @@ import cinch/anf/lower (lower-core-defs-to-anf)
 import cinch/anf/opt (anf-compact-slab, anf-optimize-slab)
 import cinch/anf/slab (
   AnfDefRow, AnfNodeId, AnfSlab, AnfSummary, DefId, LocalDefFacts, anf-gflag-method,
-  anf-hflag-allocates, anf-hflag-is-ev, anf-hflag-is-spawn, anf-node-id-raw, anf-slab-a,
-  anf-slab-def, anf-slab-def-count, anf-slab-flags, anf-slab-node-count, anf-slab-span,
-  anf-slab-tag, anf-slab-type, anf-summary-def-facts, anf-summary-uses-concurrency,
-  anf-summary-uses-par, anf-summary-uses-view-proxies, anf-tag-app, anf-tag-ctor, anf-tag-global,
-  anf-tag-local, anf-tag-prim, lfact-allocates, lfact-has-bench-boundary-err,
-  lfact-has-tail-self-call, lfact-has-test-boundary-err, lfact-has-val-ops, lfact-has-wide,
-  lfact-uses-concurrency, lfact-uses-ev, lfact-uses-par, lfact-uses-view-proxies, unpack-def-arity
+  anf-header-flags, anf-header-tag, anf-hflag-allocates, anf-hflag-is-ev, anf-hflag-is-spawn,
+  anf-node-id-raw, anf-slab-a, anf-slab-def, anf-slab-def-count, anf-slab-header-word,
+  anf-slab-node-count, anf-slab-span, anf-slab-tag, anf-slab-type, anf-summary-def-facts,
+  anf-summary-uses-concurrency, anf-summary-uses-par, anf-summary-uses-view-proxies, anf-tag-app,
+  anf-tag-ctor, anf-tag-global, anf-tag-local, anf-tag-prim, lfact-allocates,
+  lfact-has-bench-boundary-err, lfact-has-tail-self-call, lfact-has-test-boundary-err,
+  lfact-has-val-ops, lfact-has-wide, lfact-uses-concurrency, lfact-uses-ev, lfact-uses-par,
+  lfact-uses-view-proxies, unpack-def-arity
 )
 import cinch/core/ops (CoreDefinition)
 import cinch/export-type (export-global)
@@ -77,13 +78,53 @@ data NodeScanAcc = {
   nsa-bench-errs: List Diagnostic,
 }
 
+scan-def-nodes-fast: U32 -> U32 -> AnfSlab -> SymPool -> TypePool -> U32 -> U32 -> U16 -> U64 -> U32 -> (U16, U64, U32)
+scan-def-nodes-fast cur-raw lim-raw slab syms tpool self-sym root-raw f0 pmask0 tail0 =
+  if cur-raw < lim-raw then
+    let
+      cur = AnfNodeId cur-raw
+      hw = anf-slab-header-word slab cur
+      tag = anf-header-tag hw
+      hflags = anf-header-flags hw
+      tid = anf-slab-type slab cur
+      f1 = if (hflags & anf-hflag-is-spawn) /= 0 then (f0 | lfact-uses-concurrency) else f0
+      f2 = if (hflags & anf-hflag-is-ev) /= 0 then (f1 | lfact-uses-ev) else f1
+      f3 = if (hflags & anf-hflag-allocates) /= 0 then (f2 | lfact-allocates) else f2
+      f4 = if type-pool-rep-hint tpool tid == trep-wide then (f3 | lfact-has-wide) else f3
+      is-global-use = tag == anf-tag-global && (hflags & anf-gflag-method) == 0
+      is-ref = is-global-use || tag == anf-tag-ctor
+      is-prim = tag == anf-tag-prim
+      is-local = tag == anf-tag-local
+      is-root-app = cur-raw == root-raw && tag == anf-tag-app
+      a = if is-ref || is-prim || is-local || is-root-app then anf-slab-a slab cur else 0
+      pmask1 =
+        if is-local && a < 64 then
+          (pmask0 | (((1: U64) << a)))
+        else pmask0
+      sflags = if is-ref || is-prim then sym-pool-flags-u32 syms a else 0
+      f5 = if (sflags & sflag-concurrency) /= 0 then (f4 | lfact-uses-concurrency) else f4
+      f6 = if is-prim && (sflags & sflag-view-proxy) /= 0 then (f5 | lfact-uses-view-proxies) else f5
+      f6p = if is-prim && (sflags & sflag-par) /= 0 then (f6 | lfact-uses-par) else f6
+      f6v = if is-prim && (sflags & sflag-val-op) /= 0 then (f6p | lfact-has-val-ops) else f6p
+      tail1 =
+        if is-root-app then
+          let fn-nid = AnfNodeId a
+          in if anf-slab-tag slab fn-nid == anf-tag-global && anf-slab-a slab fn-nid == self-sym then
+            wrapping-add-u32 tail0 1
+          else tail0
+        else tail0
+      f7 = if (0: U32) < tail1 then (f6v | lfact-has-tail-self-call) else f6v
+    in scan-def-nodes-fast (wrapping-add-u32 cur-raw 1) lim-raw slab syms tpool self-sym root-raw f7 pmask1 tail1
+  else (f0, pmask0, tail0)
+
 scan-def-nodes: U32 -> U32 -> AnfSlab -> SymPool -> TypePool -> U32 -> AnfNodeId -> Bool -> DenseBitSet -> Bool -> Bool -> DenseBitSet -> Bool -> NodeScanAcc -> NodeScanAcc
 scan-def-nodes cur-raw lim-raw slab syms tpool self-sym root-nid has-tests test-syms caller-is-test has-benches bench-syms caller-allows-bench acc =
   if cur-raw < lim-raw then
     let
       cur = AnfNodeId cur-raw
-      tag = anf-slab-tag slab cur
-      hflags = anf-slab-flags slab cur
+      hw = anf-slab-header-word slab cur
+      tag = anf-header-tag hw
+      hflags = anf-header-flags hw
       tid = anf-slab-type slab cur
       a = anf-slab-a slab cur
       f0 = acc.nsa-flags
@@ -191,35 +232,59 @@ scan-all-defs cur-raw lim-raw slab syms tpool has-tests test-syms has-benches be
                 if drow.adef-root-node < total-nodes then wrapping-add-u32 drow.adef-root-node 1
                 else total-nodes
               self-sym = drow.adef-name-sym
-              caller-is-test = has-sym-in-set has-tests test-syms self-sym
-              caller-allows-bench = caller-is-test || has-sym-in-set has-benches bench-syms self-sym
-              init-node-acc = NodeScanAcc {
-                nsa-flags = 0,
-                nsa-param-mask = 0,
-                nsa-tail-self = 0,
-                nsa-test-errs = terrs,
-                nsa-bench-errs = berrs,
-              }
-              scanned =
-                if start-raw <= end-excl then
-                  scan-def-nodes start-raw end-excl slab syms tpool self-sym (AnfNodeId drow.adef-root-node) has-tests test-syms caller-is-test has-benches bench-syms caller-allows-bench init-node-acc
-                else init-node-acc
-              row = LocalDefFacts {
-                lfact-flags = scanned.nsa-flags,
-                lfact-arity = unpack-def-arity drow,
-                lfact-tail-count = scanned.nsa-tail-self,
-                lfact-param-mask = scanned.nsa-param-mask,
-              }
-              (facts-col1, _) = cbuild-push facts-col row
-              next = SummaryLoopAcc {
-                sla-facts = facts-col1,
-                sla-prog-flags = (pflags | scanned.nsa-flags),
-                sla-test-count = tcnt,
-                sla-bench-count = bcnt,
-                sla-test-errs = scanned.nsa-test-errs,
-                sla-bench-errs = scanned.nsa-bench-errs,
-              }
-            in scan-all-defs (wrapping-add-u32 cur-raw 1) lim-raw slab syms tpool has-tests test-syms has-benches bench-syms next
+            in if has-tests || has-benches then
+              let
+                caller-is-test = has-sym-in-set has-tests test-syms self-sym
+                caller-allows-bench = caller-is-test || has-sym-in-set has-benches bench-syms self-sym
+                init-node-acc = NodeScanAcc {
+                  nsa-flags = 0,
+                  nsa-param-mask = 0,
+                  nsa-tail-self = 0,
+                  nsa-test-errs = terrs,
+                  nsa-bench-errs = berrs,
+                }
+                scanned =
+                  if start-raw <= end-excl then
+                    scan-def-nodes start-raw end-excl slab syms tpool self-sym (AnfNodeId drow.adef-root-node) has-tests test-syms caller-is-test has-benches bench-syms caller-allows-bench init-node-acc
+                  else init-node-acc
+                row = LocalDefFacts {
+                  lfact-flags = scanned.nsa-flags,
+                  lfact-arity = unpack-def-arity drow,
+                  lfact-tail-count = scanned.nsa-tail-self,
+                  lfact-param-mask = scanned.nsa-param-mask,
+                }
+                (facts-col1, _) = cbuild-push facts-col row
+                next = SummaryLoopAcc {
+                  sla-facts = facts-col1,
+                  sla-prog-flags = (pflags | scanned.nsa-flags),
+                  sla-test-count = tcnt,
+                  sla-bench-count = bcnt,
+                  sla-test-errs = scanned.nsa-test-errs,
+                  sla-bench-errs = scanned.nsa-bench-errs,
+                }
+              in scan-all-defs (wrapping-add-u32 cur-raw 1) lim-raw slab syms tpool has-tests test-syms has-benches bench-syms next
+            else
+              let
+                (dflags, pmask, tail-self) =
+                  if start-raw <= end-excl then
+                    scan-def-nodes-fast start-raw end-excl slab syms tpool self-sym drow.adef-root-node 0 0 0
+                  else (0, 0, 0)
+                row = LocalDefFacts {
+                  lfact-flags = dflags,
+                  lfact-arity = unpack-def-arity drow,
+                  lfact-tail-count = tail-self,
+                  lfact-param-mask = pmask,
+                }
+                (facts-col1, _) = cbuild-push facts-col row
+                next = SummaryLoopAcc {
+                  sla-facts = facts-col1,
+                  sla-prog-flags = (pflags | dflags),
+                  sla-test-count = tcnt,
+                  sla-bench-count = bcnt,
+                  sla-test-errs = terrs,
+                  sla-bench-errs = berrs,
+                }
+              in scan-all-defs (wrapping-add-u32 cur-raw 1) lim-raw slab syms tpool has-tests test-syms has-benches bench-syms next
   else acc
 
 list-len-u32: forall a. List a -> U32 -> U32
@@ -324,13 +389,14 @@ scan-isa-nodes cur lim slab syms masks acc =
   if cur < lim then
     let
       nid = AnfNodeId cur
-      tag = anf-slab-tag slab nid
-      hflags = anf-slab-flags slab nid
+      hw = anf-slab-header-word slab nid
+      tag = anf-header-tag hw
+      hflags = anf-header-flags hw
       is-use = (tag == anf-tag-global && (hflags & anf-gflag-method) == 0) || tag == anf-tag-ctor
       acc1 =
         if is-use then
           let nm = sym-pool-resolve-u32 syms (anf-slab-a slab nid)
-          in case hash-map/lookup nm masks of
+          in case hash-map/lookup-str nm masks of
             Some m -> isa-union-nat acc m
             None -> acc
         else acc
@@ -352,12 +418,12 @@ propagate-isa-defs cur lim slab syms prev acc changed =
         else
           let
             nm = sym-pool-resolve-u32 syms drow.adef-name-sym
-            old = (case hash-map/lookup nm acc of Some v -> v; None -> 0)
+            old = (case hash-map/lookup-str nm acc of Some v -> v; None -> 0)
             comb = isa-union-nat old m
           in if comb == old then
             propagate-isa-defs (wrapping-add-u32 cur 1) lim slab syms prev acc changed
           else
-            propagate-isa-defs (wrapping-add-u32 cur 1) lim slab syms prev (hash-map/insert nm comb acc) True
+            propagate-isa-defs (wrapping-add-u32 cur 1) lim slab syms prev (hash-map/insert-str nm comb acc) True
   else (acc, changed)
 
 propagate-isa-rounds-anf: U32 -> U32 -> AnfSlab -> SymPool -> HashMap String Nat -> HashMap String Nat

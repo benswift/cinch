@@ -715,6 +715,7 @@ struct Teardown;
 
 impl Drop for Teardown {
     fn drop(&mut self) {
+        tls_fast_heap_set(null_mut());
         let h = CURRENT.with(|c| c.replace(GONE as *mut Heap));
         if HOT.sole_thread.load(Relaxed) == crate::sys::thread_word() {
             // A later thread may be given this thread's word.
@@ -776,16 +777,181 @@ static STARTED_THREADS: AtomicUsize = AtomicUsize::new(0);
 #[unsafe(no_mangle)]
 pub static CINCH_FAST_SOLE_DISABLED: AtomicU8 = AtomicU8::new(0);
 
-/// Exported sole-thread heap pointer for generated code's inline allocator
-/// fast path (`@cinch.typed.alloc.ctor.{8,16,24}`, v2 with `Tally.credit`
-/// accounting at offset 544, per-page freelist pop at offset 0, and inline
-/// bump-pointer `bump < end` allocation at offsets 8/16 — see Chris Wellons,
-/// "Arena allocator tips and tricks", and Travis Downs / Paul Khuong on hot
-/// single-cache-line page headers). Non-null ONLY while the process is
-/// single-threaded in `BATCHED` mode with no active allocation hooks,
+/// Exported sole-thread heap pointer for legacy Stage 0 / N-1 seed generated
+/// code (`@cinch.typed.alloc.ctor.{8,16,24}`). Non-null ONLY while the process
+/// is single-threaded in `BATCHED` mode with no active arena, allocation hooks,
 /// explicit heap limit, leak check, RC debug, or alloc stats.
 #[unsafe(no_mangle)]
 pub static CINCH_FAST_SOLE_HEAP_V2: AtomicPtr<Heap> = AtomicPtr::new(null_mut());
+
+/// Global fast-path gate (`1` = allowed, `0` = slow path) read by generated
+/// `@cinch.typed.alloc.*` helpers alongside per-thread `CINCH_TLS_FAST_HEAP`.
+/// Stays `1` across multi-threaded `parMap` execution on all cores; drops to
+/// `0` whenever `SLOW_ALLOC_HOOKS != 0`, `MODE != BATCHED`, or diagnostic modes
+/// (`CINCH_ALLOC_STATS`, `CINCH_LEAK_CHECK`, `CINCH_RC_DEBUG`, explicit
+/// `CINCH_HEAP_LIMIT`) are active.
+#[unsafe(no_mangle)]
+pub static CINCH_FAST_ALLOC_ENABLED: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64"))
+))]
+const HAS_TLS_FAST_HEAP: bool = true;
+
+#[cfg(not(any(
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+    all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64"))
+)))]
+const HAS_TLS_FAST_HEAP: bool = false;
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+core::arch::global_asm!(
+    ".section .tbss,\"awT\",@nobits",
+    ".globl CINCH_TLS_FAST_HEAP",
+    ".p2align 3",
+    ".type CINCH_TLS_FAST_HEAP, @object",
+    ".size CINCH_TLS_FAST_HEAP, 8",
+    "CINCH_TLS_FAST_HEAP:",
+    ".zero 8",
+    ".previous",
+);
+
+#[cfg(all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64")))]
+core::arch::global_asm!(
+    ".tbss _CINCH_TLS_FAST_HEAP$tlv$init, 8, 3",
+    ".section __DATA,__thread_vars,thread_local_variables",
+    ".globl _CINCH_TLS_FAST_HEAP",
+    "_CINCH_TLS_FAST_HEAP:",
+    ".quad __tlv_bootstrap",
+    ".quad 0",
+    ".quad _CINCH_TLS_FAST_HEAP$tlv$init",
+    ".section __TEXT,__text,regular,pure_instructions",
+);
+
+/// Write the calling thread's `CINCH_TLS_FAST_HEAP` slot (pointing at this
+/// thread's [`Heap`], or null while in an arena or tearing down).
+#[inline(always)]
+pub(crate) fn tls_fast_heap_set(p: *mut Heap) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    unsafe {
+        core::arch::asm!(
+            "mov {off}, qword ptr [rip + CINCH_TLS_FAST_HEAP@GOTTPOFF]",
+            "mov qword ptr fs:[{off}], {val}",
+            off = out(reg) _,
+            val = in(reg) p,
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    unsafe {
+        core::arch::asm!(
+            "adrp {off}, :gottprel:CINCH_TLS_FAST_HEAP",
+            "ldr {off}, [{off}, :gottprel_lo12:CINCH_TLS_FAST_HEAP]",
+            "mrs {tp}, tpidr_el0",
+            "str {val}, [{tp}, {off}]",
+            off = out(reg) _,
+            tp = out(reg) _,
+            val = in(reg) p,
+            options(nostack, preserves_flags),
+        );
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    unsafe {
+        let slot: *mut *mut Heap;
+        core::arch::asm!(
+            "adrp x0, _CINCH_TLS_FAST_HEAP@TLVPPAGE",
+            "ldr x0, [x0, _CINCH_TLS_FAST_HEAP@TLVPPAGEOFF]",
+            "ldr x8, [x0]",
+            "blr x8",
+            out("x0") slot,
+            clobber_abi("C"),
+        );
+        slot.write(p);
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    unsafe {
+        let slot: *mut *mut Heap;
+        core::arch::asm!(
+            "mov rax, qword ptr [rip + _CINCH_TLS_FAST_HEAP@TLVP]",
+            "call qword ptr [rax]",
+            out("rax") slot,
+            clobber_abi("C"),
+        );
+        slot.write(p);
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64"))
+    )))]
+    {
+        let _ = p;
+    }
+}
+
+/// Read the calling thread's `CINCH_TLS_FAST_HEAP` slot (for unit tests).
+#[cfg(test)]
+#[inline(always)]
+pub(crate) fn tls_fast_heap_get() -> *mut Heap {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    unsafe {
+        let out: *mut Heap;
+        core::arch::asm!(
+            "mov {off}, qword ptr [rip + CINCH_TLS_FAST_HEAP@GOTTPOFF]",
+            "mov {out}, qword ptr fs:[{off}]",
+            off = out(reg) _,
+            out = out(reg) out,
+            options(readonly, nostack, preserves_flags),
+        );
+        return out;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    unsafe {
+        let out: *mut Heap;
+        core::arch::asm!(
+            "adrp {off}, :gottprel:CINCH_TLS_FAST_HEAP",
+            "ldr {off}, [{off}, :gottprel_lo12:CINCH_TLS_FAST_HEAP]",
+            "mrs {tp}, tpidr_el0",
+            "ldr {out}, [{tp}, {off}]",
+            off = out(reg) _,
+            tp = out(reg) _,
+            out = out(reg) out,
+            options(readonly, nostack, preserves_flags),
+        );
+        return out;
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    unsafe {
+        let slot: *mut *mut Heap;
+        core::arch::asm!(
+            "adrp x0, _CINCH_TLS_FAST_HEAP@TLVPPAGE",
+            "ldr x0, [x0, _CINCH_TLS_FAST_HEAP@TLVPPAGEOFF]",
+            "ldr x8, [x0]",
+            "blr x8",
+            out("x0") slot,
+            clobber_abi("C"),
+        );
+        return slot.read();
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    unsafe {
+        let slot: *mut *mut Heap;
+        core::arch::asm!(
+            "mov rax, qword ptr [rip + _CINCH_TLS_FAST_HEAP@TLVP]",
+            "call qword ptr [rax]",
+            out("rax") slot,
+            clobber_abi("C"),
+        );
+        return slot.read();
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", any(target_arch = "aarch64", target_arch = "x86_64"))
+    )))]
+    {
+        null_mut()
+    }
+}
 
 /// Permanently disable [`CINCH_FAST_SOLE_HEAP_V2`] before spawning any
 /// second thread or entering generated code from a foreign OS thread.
@@ -801,9 +967,11 @@ pub extern "C" fn cinch_enter_multithreaded() {
     disable_fast_sole();
 }
 
-/// Synchronize [`CINCH_FAST_SOLE_HEAP_V2`] with the current sole-thread and
-/// slow-hook state.
+/// Synchronize [`CINCH_FAST_SOLE_HEAP_V2`] and [`CINCH_FAST_ALLOC_ENABLED`]
+/// with the current sole-thread and slow-hook state.
 pub(crate) fn sync_fast_sole_heap() {
+    let tls_ok = HAS_TLS_FAST_HEAP && crate::heap::tls_inline_alloc_allowed();
+    CINCH_FAST_ALLOC_ENABLED.store(u8::from(tls_ok), Release);
     let st = HOT.sole_thread.load(Acquire);
     if CINCH_FAST_SOLE_DISABLED.load(Acquire) == 0
         && STARTED_THREADS.load(Acquire) <= 1
@@ -903,7 +1071,13 @@ fn start() -> Option<&'static Heap> {
         h = create();
     }
     CURRENT.with(|c| c.set(if h.is_null() { GONE as *mut Heap } else { h }));
-    (!h.is_null()).then(|| unsafe { &*h })
+    if !h.is_null() {
+        tls_fast_heap_set(h);
+        sync_fast_sole_heap();
+        Some(unsafe { &*h })
+    } else {
+        None
+    }
 }
 
 /// A new heap, registered in [`HEAPS`]; null when the system refuses it.
@@ -1353,5 +1527,45 @@ mod tests {
             CINCH_FAST_SOLE_HEAP_V2.load(Acquire).is_null(),
             "sync_fast_sole_heap must never re-enable CINCH_FAST_SOLE_HEAP_V2 once disabled"
         );
+    }
+
+    #[test]
+    fn tls_fast_heap_is_per_thread_and_clears_locally_on_arena_entry() {
+        if !HAS_TLS_FAST_HEAP {
+            return;
+        }
+        let main_h = local().expect("main thread heap") as *const Heap as *mut Heap;
+        let main_h_addr = main_h as usize;
+        assert_eq!(tls_fast_heap_get(), main_h);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let b2 = barrier.clone();
+        let worker = std::thread::spawn(move || {
+            let worker_h = local().expect("worker thread heap") as *const Heap as *mut Heap;
+            assert_eq!(tls_fast_heap_get(), worker_h);
+            assert_ne!(worker_h as usize, main_h_addr);
+            // Wait while main enters a phase arena: worker's TLS fast heap MUST stay intact!
+            b2.wait();
+            assert_eq!(
+                tls_fast_heap_get(),
+                worker_h,
+                "another thread entering an arena must not clear this thread's CINCH_TLS_FAST_HEAP"
+            );
+            b2.wait();
+            // Entering a phase arena on the worker clears ONLY the worker's TLS slot,
+            // and leaving restores it cleanly.
+            let arena = unsafe { crate::arena::cinch_arena_enter_phase(4096) };
+            assert!(tls_fast_heap_get().is_null());
+            unsafe { crate::arena::cinch_arena_exit_phase(arena) };
+            assert_eq!(tls_fast_heap_get(), worker_h);
+        });
+
+        let main_arena = unsafe { crate::arena::cinch_arena_enter_phase(4096) };
+        assert!(tls_fast_heap_get().is_null());
+        barrier.wait();
+        barrier.wait();
+        unsafe { crate::arena::cinch_arena_exit_phase(main_arena) };
+        assert_eq!(tls_fast_heap_get(), main_h);
+        worker.join().expect("worker thread must succeed");
     }
 }

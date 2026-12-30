@@ -305,6 +305,19 @@ impl Deque {
 // Participants
 // ---------------------------------------------------------------------------
 
+/// Cache-line padded wrapper isolating hot contended atomics on their own
+/// 64-byte line.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// One participant: a deque and the means to put its thread to sleep.
 /// Participants are never freed: a thread that exits releases its
 /// participant (empty) for the next thread to adopt, so there are never
@@ -313,12 +326,13 @@ pub(crate) struct Participant {
     deque: Deque,
     /// Stable slot index; `< FAST_SLEEPER_SLOTS` uses lock-free `SLEEPING_MASK` + futex.
     slot: usize,
-    /// Futex parking word (`PARK_AWAKE`, `PARK_SLEEPING`, `PARK_NOTIFIED`).
-    park_state: AtomicU32,
     /// The registry link, written once before the participant is listed.
     next: AtomicPtr<Participant>,
     /// Whether a live thread owns this participant.
     owned: AtomicBool,
+    /// Futex parking word (`PARK_AWAKE`, `PARK_SLEEPING`, `PARK_NOTIFIED`),
+    /// isolated on its own cache line from read-mostly `slot`/`next`.
+    park_state: CachePadded<AtomicU32>,
     /// Fallback signal state when `!HAS_FUTEX || slot >= FAST_SLEEPER_SLOTS`.
     signaled: Mutex<bool>,
     wake: Condvar,
@@ -346,8 +360,8 @@ impl Participant {
                 )
             ))]
             {
-                if self.park_state.swap(PARK_NOTIFIED, Release) == PARK_SLEEPING {
-                    crate::sys::futex_wake(&self.park_state, 1);
+                if self.park_state.0.swap(PARK_NOTIFIED, Release) == PARK_SLEEPING {
+                    crate::sys::futex_wake(&self.park_state.0, 1);
                 }
                 return;
             }
@@ -371,14 +385,14 @@ impl Participant {
             ))]
             {
                 loop {
-                    if self.park_state.compare_exchange(PARK_NOTIFIED, PARK_AWAKE, AcqRel, Acquire).is_ok() {
+                    if self.park_state.0.compare_exchange(PARK_NOTIFIED, PARK_AWAKE, AcqRel, Acquire).is_ok() {
                         return;
                     }
-                    if self.park_state.compare_exchange(PARK_AWAKE, PARK_SLEEPING, AcqRel, Acquire).is_ok() {
-                        crate::sys::futex_wait(&self.park_state, PARK_SLEEPING);
+                    if self.park_state.0.compare_exchange(PARK_AWAKE, PARK_SLEEPING, AcqRel, Acquire).is_ok() {
+                        crate::sys::futex_wait(&self.park_state.0, PARK_SLEEPING);
                     }
                     // If woken or notified, loop to consume `PARK_NOTIFIED`.
-                    let _ = self.park_state.compare_exchange(PARK_SLEEPING, PARK_AWAKE, AcqRel, Acquire);
+                    let _ = self.park_state.0.compare_exchange(PARK_SLEEPING, PARK_AWAKE, AcqRel, Acquire);
                 }
             }
         }
@@ -417,9 +431,9 @@ fn adopt() -> &'static Participant {
     let new = Box::into_raw(Box::new(Participant {
         deque: Deque::new(),
         slot,
-        park_state: AtomicU32::new(PARK_AWAKE),
         next: AtomicPtr::new(null_mut()),
         owned: AtomicBool::new(true),
+        park_state: CachePadded(AtomicU32::new(PARK_AWAKE)),
         signaled: Mutex::new(false),
         wake: Condvar::new(),
     }));
@@ -523,34 +537,34 @@ struct Pool {
     spawn: Mutex<()>,
     /// Participants looking for work: active workers between jobs and
     /// joiners that may help. Publication compares it with `queued`.
-    idle: AtomicUsize,
+    idle: CachePadded<AtomicUsize>,
     /// Jobs published and not yet taken. Incremented before the push and
     /// decremented after the take, so it never undercounts the deques.
-    queued: AtomicUsize,
+    queued: CachePadded<AtomicUsize>,
     /// How many participants [`Pool::sleepers`] lists.
-    sleeping: AtomicUsize,
+    sleeping: CachePadded<AtomicUsize>,
     /// Participants asleep that a publication should wake. The lock also
     /// guards retirement waits.
     sleepers: Mutex<Vec<&'static Participant>>,
     retired: Condvar,
-    published: AtomicU64,
-    stolen: AtomicU64,
-    helped: AtomicU64,
-    slept: AtomicU64,
+    published: CachePadded<AtomicU64>,
+    stolen: CachePadded<AtomicU64>,
+    helped: CachePadded<AtomicU64>,
+    slept: CachePadded<AtomicU64>,
 }
 
 static POOL: Pool = Pool {
     started: AtomicUsize::new(0),
     spawn: Mutex::new(()),
-    idle: AtomicUsize::new(0),
-    queued: AtomicUsize::new(0),
-    sleeping: AtomicUsize::new(0),
+    idle: CachePadded(AtomicUsize::new(0)),
+    queued: CachePadded(AtomicUsize::new(0)),
+    sleeping: CachePadded(AtomicUsize::new(0)),
     sleepers: Mutex::new(Vec::new()),
     retired: Condvar::new(),
-    published: AtomicU64::new(0),
-    stolen: AtomicU64::new(0),
-    helped: AtomicU64::new(0),
-    slept: AtomicU64::new(0),
+    published: CachePadded(AtomicU64::new(0)),
+    stolen: CachePadded(AtomicU64::new(0)),
+    helped: CachePadded(AtomicU64::new(0)),
+    slept: CachePadded(AtomicU64::new(0)),
 };
 
 /// Process-wide pool counters, for tests and diagnostics.
@@ -1253,11 +1267,11 @@ unsafe fn run_range(me: &'static Participant, ctx: &RangeCtx, lo: usize, hi: usi
         LocalClosure { buf: [0; 2 + LOCAL_CLOSURE_MAX_WORDS], active: false }
     };
     while i < end {
-        let shared = lo != 0 || made != 0;
-        let sleeper_waiting = SLEEPING_MASK.0.load(Relaxed) != 0;
         if end - i >= 2
             && made < MAX_SPLITS
-            && ((short && shared) || sleeper_waiting || (me.deque.is_empty() && wants_work()))
+            && ((short && (lo != 0 || made != 0))
+                || SLEEPING_MASK.0.load(Relaxed) != 0
+                || (me.deque.is_empty() && wants_work()))
             && me.deque.has_room()
         {
             let mid = i + (end - i) / 2;

@@ -6,7 +6,7 @@ import cinch/builtin (
   unbox-declarations, vector-declaration
 )
 import cinch/contracts (
-  declaration-references, imported-class-references, interface-declarations,
+  declaration-references, decls-mention-name, imported-class-references, interface-declarations,
   interface-fixity-header, kernel-references, materialize-externals, overload-references,
   public-global, reference-index, reference-index-from, referenced
 )
@@ -1619,7 +1619,7 @@ finish-resolution reuse-visible p sp modules sources prepared resolution headers
         let
           needs-represent =
             not (referenced "b.Represent" all-reference-set || referenced "b.represent-to" all-reference-set || referenced "b.represent-from" all-reference-set)
-            && referenced "b.Represent" (reference-index (declaration-references body))
+            && decls-mention-name "b.Represent" body
           final-body = if needs-represent then represent-class-declaration : body else body
           retained = case (prepared, errors) of
             (Some package, []) -> True

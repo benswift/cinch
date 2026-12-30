@@ -49,7 +49,7 @@ import text/lex/token (Span)
 import text/show (Show, int-to-string, show)
 
 export plain-core-normal-form, unify-without-index-levels, unify-without-index-levels-in,
-  TypeReduction, prepare-reduction, reduce-prepared, has-type-family
+  TypeReduction, prepare-reduction, reduce-prepared, has-type-family, reduction-store
 export Eq_Kind, MkQualifiedScheme, MkScheme, Monoid_ErrorLog, Requirement (..), Scheme,
   Semigroup_ErrorLog, Show_Kind, Show_UType, abstract-metas, add-diagnostics, add-promoted-fn,
   append-intrinsic-origins, append-proof-goals, arrow-shape, closure-parts, closure-arrow, qualified-closure, borrow-region-conflict, borrow-regions,
@@ -243,7 +243,10 @@ with-type-families fams st = case st of
   Store label next level cells errors numbers in-law depth old proms epoch origins fam-map -> Store label next level cells errors numbers in-law depth fams proms epoch origins (index-families fams)
 with-promoted: list/List PromotedFn -> Store -> Store
 with-promoted proms st = case st of
-  Store label next level cells errors numbers in-law depth fams old epoch origins fam-map -> Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map
+  Store label next level cells errors numbers in-law depth fams old epoch origins fam-map ->
+    case proms of
+      [] -> (case old of [] -> st; _ -> Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map)
+      _ -> Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map
 add-promoted-fn: PromotedFn -> Store -> Store
 add-promoted-fn fn st = case st of
   Store label next level cells errors numbers in-law depth fams proms epoch origins fam-map -> Store label next level cells errors numbers in-law depth fams (fn : proms) epoch origins fam-map
@@ -344,6 +347,11 @@ has-type-family reduction name = case reduction of
   ReduceWith st -> case lookup-family name st.type-family-map of
     Some _ -> True
     None -> False
+
+reduction-store: TypeReduction -> Option Store
+reduction-store reduction = case reduction of
+  NoReduction -> None
+  ReduceWith st -> Some st
 
 reduce-type-families: list/List TypeFamilyRuleSet -> UType -> UType
 reduce-type-families fams ty = reduce-types fams [] ty

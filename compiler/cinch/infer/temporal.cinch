@@ -116,14 +116,16 @@ import cinch/infer/bisim (index-record-scopes)
 import cinch/infer/body (
   NominalIndex, RuntimeTable, add-binding, check-imported-refinements, class-kinds, clause-index,
   collect-body-contracts, collect-family-metadata, collect-nominal-kinds, context-add-total,
-  context-native-transitions, context-with-native-transitions, imported-runtime-class-kinds,
-  interface-tables, json-rows, native-transition-instance, source-instance-nominals,
-  source-native-transition-contracts, typed-class
+  context-add-total-indexed, context-native-transitions, context-with-native-transitions,
+  imported-runtime-class-kinds, index-total-observations, interface-tables, json-rows,
+  native-transition-instance, source-instance-nominals, source-native-transition-contracts,
+  typed-class
 )
 import cinch/infer/context (
-  ByteObservation, CheckedBodiesObservation, RecordIndex, RecordShape, TotalObservation,
-  TypeContext, checked-class-type, context-kind, context-records, context-total-observation,
-  context-type-families, env-proof-core-scope, field, root-name, runtime-constructors-complete
+  ByteObservation, CheckedBodiesObservation, RecordIndex, RecordScope, RecordShape,
+  TotalObservation, TypeContext, checked-class-type, context-aliases, context-kind,
+  context-records, context-total-observation, context-type-families, env-proof-core-scope, field,
+  root-name, runtime-constructors-complete
 )
 import cinch/infer/convert (attach-env-repr-graph, build-repr-graph)
 import cinch/infer/expr (check)
@@ -319,18 +321,19 @@ source-check-declarations tuning imports classes families all declarations prepa
       let base = source-plan-base plan in
       let kinds = retain-quotation-sources body-declarations (run.run-kinds) in
       let graph = data-graph all in
-      let (values, registered) = register-with-verify-parallel (tuning.workers > 1) vcfg graph rows classes kinds base (run.run-bindings) (run.run-store) in
-      let (ordinary, imported) = register-implicit-instances-parallel (tuning.workers > 1) transitions classes kinds base values None registered in
+      let par = tuning.workers /= 1 in
+      let (values, registered) = register-with-verify-parallel par vcfg graph rows classes kinds base (run.run-bindings) (run.run-store) in
+      let (ordinary, imported) = register-implicit-instances-parallel par transitions classes kinds base values None registered in
       let (conditional, conditional-store) = register-conditional-instances transitions rows classes kinds base ordinary imported in
       let bv = MkBvContext (tuning.word-size) spec-defs (collect-spec-record-defs (tuning.word-size) kinds all) (tuning.proof-cache) in
       let (bindings, body-store) = cache-body-context (bv : conditional) conditional-store in
       let contract-index = index-native-contracts all hash-map/empty in
       let validated = source-header-contracts-indexed classes kinds bindings all contract-index base body-store in
-      let coherent = check-instance-coherence-parallel (tuning.workers > 1) (env-instances bindings <> conditional-heads bindings hash-map/empty) validated in
+      let coherent = check-instance-coherence-parallel par (env-instances bindings <> conditional-heads bindings hash-map/empty) validated in
       let (effects, effect-store) = checked-effects kinds bindings base coherent in
       let body-clauses = clause-index body-declarations in
       let linked = context-with-bisim-env bindings body-clauses (context-with-effects effects kinds) in
-      let (datas, checked) = checked-data-parallel (tuning.workers > 1) classes linked bindings base [] effect-store in
+      let (datas, checked) = checked-data-parallel par classes linked bindings base [] effect-store in
       let all-data = datas <> run.run-data in
       let bindings1 = attach-env-repr-graph (build-repr-graph all all-data bindings) bindings in
       let data-sources = case datas of [] -> run.run-sources; first : rest -> with-core-source-declarations all-data (run.run-sources) in
@@ -834,7 +837,7 @@ check-global-core-retaining tuning kinds bindings instances datas definitions us
   let headers = kinds.kind-declarations
       globals = instance-globals instances (global-bindings st bindings empty-global-declarations)
       lemmas = backed-proof-lemmas definitions (env-proof-lemmas bindings)
-  in case close-typing-context-with-indexes-tuned (tuning.workers > 1) (tuning.target-profile) headers globals (kinds.effects) datas definitions usage of
+  in case close-typing-context-with-indexes-tuned (tuning.workers /= 1) (tuning.target-profile) headers globals (kinds.effects) datas definitions usage of
     Some closed | core-proof-schemes-backed definitions lemmas ->
       let typed = with-typing-rules (context-type-families kinds) (context-promoted-fns kinds) lemmas closed
           checked = check-instance-globals typed instances (check-core-closed-tuned tuning typed definitions st)
@@ -1248,30 +1251,107 @@ register-group-source-proofs all-decls classes kinds families proofs env st =
 
 -- Kind skeletons make forward type names visible. Body-dependent header
 -- contracts are converted only when their actual prerequisite groups finish.
+has-unannotated-params: list/List TypeParam -> Bool
+has-unannotated-params ps = case ps of
+  [] -> False
+  TypeParam _ _ None _ : _ -> True
+  _ : rest -> has-unannotated-params rest
+
+has-unannotated-data: list/List Decl -> Bool
+has-unannotated-data ds = case ds of
+  [] -> False
+  DData _ _ ps _ : rest -> has-unannotated-params ps || has-unannotated-data rest
+  _ : rest -> has-unannotated-data rest
+
+params-kind-presence-same: list/List TypeParam -> list/List TypeParam -> Bool
+params-kind-presence-same a b = case (a, b) of
+  ([], []) -> True
+  (TypeParam _ _ ka _ : ra, TypeParam _ _ kb _ : rb) ->
+    (case (ka, kb) of (None, None) -> True; (Some _, Some _) -> True; _ -> False) && params-kind-presence-same ra rb
+  _ -> False
+
+decls-data-params-unchanged: list/List Decl -> list/List Decl -> Bool
+decls-data-params-unchanged before after = case (before, after) of
+  ([], []) -> True
+  (DData _ _ pa _ : ra, DData _ _ pb _ : rb) -> params-kind-presence-same pa pb && decls-data-params-unchanged ra rb
+  (_ : ra, _ : rb) -> decls-data-params-unchanged ra rb
+  _ -> False
+
+partition-base-decls: list/List Decl -> list/List Decl -> list/List Decl -> list/List Decl -> list/List Decl -> list/List Decl -> (list/List Decl, list/List Decl, list/List Decl, list/List Decl, list/List Decl)
+partition-base-decls ds insts refines clss fams imps = case ds of
+  [] -> (reverse insts, reverse refines, reverse clss, reverse fams, reverse imps)
+  d : rest -> case d of
+    DExternal _ _ _ _ _ -> partition-base-decls rest insts refines clss fams (d : imps)
+    DInterface _ _ _ _ -> partition-base-decls rest insts refines clss fams (d : imps)
+    DInstance _ _ _ _ _ _ -> partition-base-decls rest (d : insts) refines clss fams imps
+    DRefine _ _ _ _ _ -> partition-base-decls rest insts (d : refines) clss fams imps
+    DClass _ _ _ _ -> partition-base-decls rest insts refines (d : clss) fams imps
+    DForeign _ _ _ _ _ _ -> partition-base-decls rest insts refines clss (d : fams) imps
+    DSig _ _ _ -> partition-base-decls rest insts refines clss (d : fams) imps
+    DData _ _ _ _ -> partition-base-decls rest insts refines clss (d : fams) imps
+    DTypeFamily _ _ _ _ _ _ -> partition-base-decls rest insts refines clss (d : fams) imps
+    DTypeInstance _ _ _ _ -> partition-base-decls rest insts refines clss (d : fams) imps
+    DDataFamily _ _ _ -> partition-base-decls rest insts refines clss (d : fams) imps
+    DDataInstance _ _ _ _ -> partition-base-decls rest insts refines clss (d : fams) imps
+    DFun _ _ _ -> partition-base-decls rest insts refines clss (d : fams) imps
+    _ -> partition-base-decls rest insts refines clss fams imps
+
+with-prepared-record-scopes: list/List RecordScope -> TypeContext -> TypeContext
+with-prepared-record-scopes scopes context = case context of
+  TypeContext handling kinds (aliases, refinements, parsed, foreign-rows, RecordIndex records _) active observers effects classes payloads fams ->
+    TypeContext handling kinds (aliases, refinements, parsed, foreign-rows, RecordIndex records (Some scopes)) active observers effects classes payloads fams
+
 prepare-source-declarations-with: list/List Decl -> ElaborationImports -> Bool -> list/List (String, Kind) -> list/List Decl -> TypeContext -> Store -> (list/List Decl, Result String SourceDeclarationPlan, list/List (String, Kind), TypeContext, Store)
 prepare-source-declarations-with authority imports initial prior-classes unkinded base-kinds contracts =
   let (interfaces, rows, ordered-classes, nominals, total-instances) = case imports of
         ElaborationImports admitted signatures syntax ordered families (nominal-rows, distinct) reader (seed, instances) -> (admitted, signatures, ordered, nominal-rows, instances) in
   let transitions = context-native-transitions base-kinds in
-  let (preliminary-kinds, preliminary-store) = collect-kinds-with authority unkinded base-kinds contracts in
-  let (ds, source-kinds, source-store) = refine-phantom-data-kinds (phantom-signature-groups unkinded hash-map/empty) unkinded base-kinds preliminary-kinds contracts preliminary-store in
-  let plan = source-declaration-plan ds in
+  let use-par = length-nat unkinded >= 32 in
+  let need-phantom = has-unannotated-data unkinded in
+  let ((preliminary-kinds, preliminary-store), (phantom-groups, pre-plan)) =
+        if use-par then
+          parBoth
+            (\() -> collect-kinds-with authority unkinded base-kinds contracts)
+            (\() -> (if need-phantom then phantom-signature-groups unkinded hash-map/empty else hash-map/empty,
+                     source-declaration-plan unkinded))
+        else
+          (collect-kinds-with authority unkinded base-kinds contracts,
+           (if need-phantom then phantom-signature-groups unkinded hash-map/empty else hash-map/empty,
+            source-declaration-plan unkinded)) in
+  let (ds, source-kinds, source-store) =
+        if need-phantom then
+          refine-phantom-data-kinds phantom-groups unkinded base-kinds preliminary-kinds contracts preliminary-store
+        else (unkinded, preliminary-kinds, preliminary-store) in
+  let plan = if bool/not need-phantom || decls-data-params-unchanged unkinded ds then pre-plan else source-declaration-plan ds in
   let (base, planned-store) = case plan of
         Ok scheduled -> (source-plan-base scheduled, source-store)
         Err message -> ([], add-error zero message source-store)
   in
-  let (instance-kinds, instance-store) = source-instance-nominals base rows source-kinds planned-store in
-  let (nominal-kinds, nominal-store) = collect-nominal-kinds nominals base instance-kinds instance-store in
+  let (base-instances, base-refines, base-classes, base-family, base-imports) = partition-base-decls base [] [] [] [] [] in
+  let (instance-kinds, instance-store) = source-instance-nominals base-instances rows source-kinds planned-store in
+  let (nominal-kinds, nominal-store) = collect-nominal-kinds nominals base-imports instance-kinds instance-store in
   let (runtime-kinds, runtime-store) = if initial then imported-runtime-class-kinds ordered-classes nominal-kinds nominal-store else (nominal-kinds, nominal-store) in
-  let (family-kinds, family-store) = collect-family-metadata base runtime-kinds runtime-store in
+  let (family-kinds, family-store) = collect-family-metadata base-family runtime-kinds runtime-store in
   let imported-classes = if initial then ("b.Io", KFun KRegion KType) : ("Copy", KFun KType KType) : ("Kernel", KFun KType KType) : ("Boxed", KFun KType KType) : ("Share", KFun KType KType) : ("Nonempty", KFun KType KType) : ("Direct", KFun KRow KType) : ("Concurrent", KFun KRow KType) : ("ParSafe", KFun KRow KType) : ("Runtime", KFun KRegion KType) : ("Apart", KFun KType (KFun KType KType)) : ("ReprInto", KFun KType (KFun KType KType)) : class-kinds ordered-classes family-kinds hash-map/empty [] else prior-classes in
-  let classes = source-class-kinds ds family-kinds imported-classes in
-  let aliases-checked = validate-refinements family-kinds base family-store in
-  let (class-kinds, class-store) = collect-source-classes base classes family-kinds aliases-checked in
   let admitted-bodies = case interfaces of Ok checked -> Some checked; Err message -> None in
-  let (import-kinds, import-body-store) = collect-body-contracts transitions admitted-bodies base classes class-kinds class-store in
-  let (method-kinds, method-store) = collect-imported-total-methods transitions interfaces total-instances base rows classes import-kinds import-body-store in
-  (ds, plan, classes, prepare-record-scopes method-kinds, with-families-and-promoted (context-type-families method-kinds) (context-promoted-fns method-kinds) method-store)
+  let (record-scopes, (classes, import-kinds, import-body-store)) =
+        if use-par then
+          parBoth
+            (\() -> index-record-scopes (context-aliases family-kinds) (context-records family-kinds))
+            (\() ->
+              let cls = source-class-kinds ds family-kinds imported-classes
+                  aliases-checked = validate-refinements family-kinds base-refines family-store
+                  (class-kinds, class-store) = collect-source-classes base-classes cls family-kinds aliases-checked
+                  (ik, ist) = collect-body-contracts transitions admitted-bodies base-imports cls class-kinds class-store
+              in (cls, ik, ist))
+        else
+          let cls = source-class-kinds ds family-kinds imported-classes
+              aliases-checked = validate-refinements family-kinds base-refines family-store
+              (class-kinds, class-store) = collect-source-classes base-classes cls family-kinds aliases-checked
+              (ik, ist) = collect-body-contracts transitions admitted-bodies base-imports cls class-kinds class-store
+          in (index-record-scopes (context-aliases family-kinds) (context-records family-kinds), (cls, ik, ist)) in
+  let (method-kinds, method-store) = collect-imported-total-methods transitions interfaces total-instances base-imports rows classes import-kinds import-body-store in
+  (ds, plan, classes, with-prepared-record-scopes record-scopes method-kinds, with-families-and-promoted (context-type-families method-kinds) (context-promoted-fns method-kinds) method-store)
 prepare-source-header-metadata: ElaborationImports -> list/List (String, Kind) -> list/List Decl -> TypeContext -> Store -> (TypeContext, Store)
 prepare-source-header-metadata imports classes headers kinds st = case headers of
   [] -> (kinds, st)
@@ -1522,63 +1602,136 @@ total-imported-method-binding: (Nat -> Scheme -> Option BodyBinding) -> CoreClas
 total-imported-method-binding bind description factory member = case specialize-method description factory member of
   Some sc -> bind (class-method-slot member) sc
   None -> None
-total-imported-methods: (Nat -> Scheme -> Option BodyBinding) -> CoreClass -> Scheme -> list/List CoreClassMethod -> TypeContext -> Store -> (TypeContext, Store)
-total-imported-methods bind description factory members kinds st = case members of
-  [] -> (kinds, st)
+total-imported-methods-indexed: (Nat -> Scheme -> Option BodyBinding) -> CoreClass -> Scheme -> list/List CoreClassMethod -> TypeContext -> HashMap String BodyBinding -> Store -> (TypeContext, HashMap String BodyBinding, Store)
+total-imported-methods-indexed bind description factory members kinds seen st = case members of
+  [] -> (kinds, seen, st)
   member : rest -> case total-imported-method-binding bind description factory member of
-    Some binding -> (case context-add-total zero binding kinds st of (more, checked) -> total-imported-methods bind description factory rest more checked)
-    None -> total-imported-methods bind description factory rest kinds st
+    Some binding -> case context-add-total-indexed zero binding kinds seen st of
+      (more, next-seen, checked) -> total-imported-methods-indexed bind description factory rest more next-seen checked
+    None -> total-imported-methods-indexed bind description factory rest kinds seen st
 has-imported-method-body: InterfaceSet -> Json -> Bool
 has-imported-method-body interfaces methods = case methods of
   JArr (JStr native) rest -> interface-set-has-body native interfaces || has-imported-method-body interfaces rest
   other -> False
 instance-exports: Json -> Json
 instance-exports metadata = field "instances" (field "exports" metadata)
-total-imported-instances: HashMap String Json -> InterfaceSet -> ImportedClasses -> list/List (String, Kind) -> (String -> Option (Nat -> Scheme -> Option BodyBinding)) -> Bool -> Json -> TypeContext -> Store -> (TypeContext, Store)
-total-imported-instances transitions interfaces descriptions classes binder prepared instances kinds st = case instances of
-  JArr row rest -> if native-transition-instance transitions row || (bool/not prepared && bool/not (has-imported-method-body interfaces (field "methods" row))) then
-    total-imported-instances transitions interfaces descriptions classes binder prepared rest kinds st
-    else let (factory, checked) = imported-scheme zero classes kinds (TUnmodeled zero "missing total method factory") row (empty-store "closed imported method") in
-    (case (store-errors checked, scheme-params factory, scheme-requirements factory, field "id" row, root-name (scheme-body factory)) of
-      ([], [], [], JStr native, Some owner) -> (case typed-class zero owner descriptions classes kinds checked of
-        (Some description, complete) -> (case store-errors complete of
-          [] -> (case binder native of
-            Some bind -> (case total-imported-methods bind description factory (description.methods) kinds st of
-              (more, done) -> total-imported-instances transitions interfaces descriptions classes binder prepared rest more done)
-            None -> total-imported-instances transitions interfaces descriptions classes binder prepared rest kinds st)
-          other -> total-imported-instances transitions interfaces descriptions classes binder prepared rest kinds st)
-        other -> total-imported-instances transitions interfaces descriptions classes binder prepared rest kinds st)
-      other -> total-imported-instances transitions interfaces descriptions classes binder prepared rest kinds st)
-  other -> (kinds, st)
-total-imported-declarations: HashMap String Json -> InterfaceSet -> Option InstanceBodyPlans -> ImportedClasses -> list/List (String, Kind) -> list/List Decl -> TypeContext -> Store -> (TypeContext, Store)
-total-imported-declarations transitions interfaces prepared descriptions classes declarations kinds st = case declarations of
+
+data TotalMethodWork
+  | TMWInstance: Bool -> String -> Json -> TotalMethodWork
+  | TMWExternal: Span -> String -> String -> Option TypeExpr -> Json -> TotalFunction -> TotalMethodWork
+
+data TotalMethodOutcome
+  | TMOInstance: Bool -> String -> Scheme -> CoreClass -> TotalMethodOutcome
+  | TMOExternal: Span -> BodyBinding -> TotalMethodOutcome
+  | TMORetry: TotalMethodWork -> TotalMethodOutcome
+  | TMOSkip: TotalMethodOutcome
+
+collect-total-instance-work: HashMap String Json -> InterfaceSet -> Option (HashMap String (Nat -> Scheme -> Option BodyBinding)) -> Bool -> Json -> list/List TotalMethodWork -> list/List TotalMethodWork
+collect-total-instance-work transitions interfaces binders ready instances acc = case instances of
+  JArr row rest ->
+    if native-transition-instance transitions row || (bool/not ready && bool/not (has-imported-method-body interfaces (field "methods" row))) then
+      collect-total-instance-work transitions interfaces binders ready rest acc
+    else case field "id" row of
+      JStr native ->
+        let keep = case binders of
+              Some bmap -> (case hash-map/lookup-str native bmap of Some _ -> True; None -> False)
+              None -> True in
+        collect-total-instance-work transitions interfaces binders ready rest (if keep then TMWInstance ready native row : acc else acc)
+      _ -> collect-total-instance-work transitions interfaces binders ready rest acc
+  _ -> acc
+
+collect-total-method-work: HashMap String Json -> InterfaceSet -> Option InstanceBodyPlans -> list/List Decl -> list/List TotalMethodWork -> list/List TotalMethodWork
+collect-total-method-work transitions interfaces prepared ds acc = case ds of
+  [] -> reverse acc
+  (DInterface _ name _ metadata) : rest ->
+    let (ready, rows, bmap) = case prepared of
+          Some (InstanceBodyPlans groups binders) -> (case hash-map/lookup-str name groups of
+            Some selected -> (True, selected, Some binders)
+            None -> (False, instance-exports metadata, None))
+          None -> (False, instance-exports metadata, None)
+    in collect-total-method-work transitions interfaces prepared rest (collect-total-instance-work transitions interfaces bmap ready rows acc)
+  (DExternal sp name category syntax metadata) : rest ->
+    if category /= "value" then collect-total-method-work transitions interfaces prepared rest acc
+    else case field "symbol" metadata of
+      JStr native -> case interface-set-body native interfaces of
+        Some function -> collect-total-method-work transitions interfaces prepared rest (TMWExternal sp name native syntax metadata function : acc)
+        None -> collect-total-method-work transitions interfaces prepared rest acc
+      _ -> collect-total-method-work transitions interfaces prepared rest acc
+  _ : rest -> collect-total-method-work transitions interfaces prepared rest acc
+
+lookup-cached-typed-class: String -> ImportedClasses -> list/List (String, Kind) -> TypeContext -> HashMap String (Option CoreClass) -> (Option CoreClass, HashMap String (Option CoreClass))
+lookup-cached-typed-class owner descriptions classes kinds cache = case hash-map/lookup-str owner cache of
+  Some cached -> (cached, cache)
+  None ->
+    let res = case typed-class zero owner descriptions classes kinds (empty-store "closed imported class") of
+          (Some description, complete) -> (case store-errors complete of [] -> Some description; _ -> None)
+          _ -> None
+    in (res, hash-map/insert-str owner res cache)
+
+eval-total-method-item: ImportedClasses -> list/List (String, Kind) -> TypeContext -> HashMap String (Option CoreClass) -> TotalMethodWork -> (TotalMethodOutcome, HashMap String (Option CoreClass))
+eval-total-method-item descriptions classes kinds cache item = case item of
+  TMWInstance from-plan native row ->
+    let (factory, checked) = imported-scheme zero classes kinds (TUnmodeled zero "missing total method factory") row (empty-store "closed imported method") in
+    case (store-errors checked, scheme-params factory, scheme-requirements factory, root-name (scheme-body factory)) of
+      ([], [], [], Some owner) -> case lookup-cached-typed-class owner descriptions classes kinds cache of
+        (Some description, next-cache) -> (TMOInstance from-plan native factory description, next-cache)
+        (None, next-cache) -> (TMOSkip, next-cache)
+      (_ : _, _, _, _) -> (TMORetry item, cache)
+      _ -> (TMOSkip, cache)
+  TMWExternal sp name native syntax metadata function ->
+    let syn = case syntax of Some declared -> declared; None -> TUnmodeled sp "missing public dependency declaration"
+        (sc, checked) = imported-scheme sp classes kinds syn metadata (empty-store "actual imported dependency body") in
+    case store-errors checked of
+      [] -> case check-body-binding name native "external" sc function of
+        Some binding -> (TMOExternal sp binding, cache)
+        None -> (TMOSkip, cache)
+      _ -> (TMORetry item, cache)
+
+eval-total-method-batch: ImportedClasses -> list/List (String, Kind) -> TypeContext -> HashMap String (Option CoreClass) -> list/List TotalMethodWork -> list/List TotalMethodOutcome -> list/List TotalMethodOutcome
+eval-total-method-batch descriptions classes kinds cache items acc = case items of
+  [] -> reverse acc
+  item : rest -> case eval-total-method-item descriptions classes kinds cache item of
+    (outcome, next-cache) -> eval-total-method-batch descriptions classes kinds next-cache rest (outcome : acc)
+
+apply-total-method-ready: InterfaceSet -> Option InstanceBodyPlans -> TotalMethodOutcome -> TypeContext -> HashMap String BodyBinding -> Store -> (TypeContext, HashMap String BodyBinding, Store)
+apply-total-method-ready interfaces prepared outcome kinds seen st = case outcome of
+  TMOExternal sp binding -> context-add-total-indexed sp binding kinds seen st
+  TMOInstance from-plan native factory description ->
+    let bind-opt = case (from-plan, prepared) of
+          (True, Some (InstanceBodyPlans _ binders)) -> hash-map/lookup-str native binders
+          _ -> prepare-imported-method-binding interfaces native in
+    case bind-opt of
+      Some bind -> total-imported-methods-indexed bind description factory (description.methods) kinds seen st
+      None -> (kinds, seen, st)
+  _ -> (kinds, seen, st)
+
+apply-total-method-outcome: InterfaceSet -> Option InstanceBodyPlans -> ImportedClasses -> list/List (String, Kind) -> TotalMethodOutcome -> TypeContext -> HashMap String BodyBinding -> Store -> (TypeContext, HashMap String BodyBinding, Store)
+apply-total-method-outcome interfaces prepared descriptions classes outcome kinds seen st = case outcome of
+  TMORetry item -> case eval-total-method-item descriptions classes kinds hash-map/empty item of
+    (retried, _) -> apply-total-method-ready interfaces prepared retried kinds seen st
+  _ -> apply-total-method-ready interfaces prepared outcome kinds seen st
+
+apply-total-method-outcomes: InterfaceSet -> Option InstanceBodyPlans -> ImportedClasses -> list/List (String, Kind) -> list/List TotalMethodOutcome -> TypeContext -> HashMap String BodyBinding -> Store -> (TypeContext, Store)
+apply-total-method-outcomes interfaces prepared descriptions classes outcomes kinds seen st = case outcomes of
   [] -> (kinds, st)
-  (DInterface sp name hash metadata) : rest ->
-    let fallback = (False, instance-exports metadata, prepare-imported-method-binding interfaces) in
-    let (ready, rows, binder) = (case prepared of
-      Some (InstanceBodyPlans groups binders) -> (case hash-map/lookup name groups of
-        Some selected -> (True, selected, \identity -> hash-map/lookup identity binders)
-        None -> fallback)
-      None -> fallback) in
-    (case total-imported-instances transitions interfaces descriptions classes binder ready rows kinds st of
-      (more, done) -> total-imported-declarations transitions interfaces prepared descriptions classes rest more done)
-  (DExternal sp name category syntax metadata) : rest -> if category /= "value" then total-imported-declarations transitions interfaces prepared descriptions classes rest kinds st else
-    (case field "symbol" metadata of
-      JStr native -> (case interface-set-body native interfaces of
-        Some function -> (case imported-scheme sp classes kinds (case syntax of Some declared -> declared; None -> TUnmodeled sp "missing public dependency declaration") metadata (empty-store "actual imported dependency body") of
-          (sc, checked) -> (case store-errors checked of
-            [] -> (case check-body-binding name native "external" sc function of
-              Some binding -> (case context-add-total sp binding kinds st of
-                (more, done) -> total-imported-declarations transitions interfaces prepared descriptions classes rest more done)
-              None -> total-imported-declarations transitions interfaces prepared descriptions classes rest kinds st)
-            other -> total-imported-declarations transitions interfaces prepared descriptions classes rest kinds st))
-        None -> total-imported-declarations transitions interfaces prepared descriptions classes rest kinds st)
-      other -> total-imported-declarations transitions interfaces prepared descriptions classes rest kinds st)
-  other : rest -> total-imported-declarations transitions interfaces prepared descriptions classes rest kinds st
+  first : rest -> case apply-total-method-outcome interfaces prepared descriptions classes first kinds seen st of
+    (next-k, next-seen, next-st) -> apply-total-method-outcomes interfaces prepared descriptions classes rest next-k next-seen next-st
+
 collect-imported-total-methods: HashMap String Json -> Result String InterfaceSet -> Option InstanceBodyPlans -> list/List Decl -> ImportedClasses -> list/List (String, Kind) -> TypeContext -> Store -> (TypeContext, Store)
 collect-imported-total-methods transitions checked prepared declarations descriptions classes kinds st = case checked of
-  Ok interfaces -> total-imported-declarations transitions interfaces prepared descriptions classes declarations kinds st
-  Err error -> (kinds, st)
+  Err _ -> (kinds, st)
+  Ok interfaces ->
+    let work = collect-total-method-work transitions interfaces prepared declarations [] in
+    case work of
+      [] -> (kinds, st)
+      _ : _ ->
+        let seen0 = index-total-observations kinds
+            outcomes =
+              if length-nat work < 8 then
+                eval-total-method-batch descriptions classes kinds hash-map/empty work []
+              else
+                flatten-lists (parMap (\batch -> eval-total-method-batch descriptions classes kinds hash-map/empty batch []) (chunk-list 8 work))
+        in apply-total-method-outcomes interfaces prepared descriptions classes outcomes kinds seen0 st
 env-instances: list/List CheckedBinding -> list/List (String, Scheme)
 env-instances env = inventory-candidates (env-inventory env)
 register-instance-rows: HashMap String Json -> list/List (String, Kind) -> TypeContext -> Span -> Json -> list/List CheckedBinding -> Option (HashMap String CheckedBinding) -> Store -> (list/List CheckedBinding, Option (HashMap String CheckedBinding), Store)

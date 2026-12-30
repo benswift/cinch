@@ -2,30 +2,32 @@
 -- These depend only on the frozen slab, independent of callee summaries.
 
 import cinch/anf/slab (
-  AnfNodeId, AnfSlab, ClauseId, DefId, LocalId, ParamBinding, ParamIdx, ParamMask, anf-slab-a,
-  anf-slab-aux, anf-slab-b, anf-slab-clause, anf-slab-def, anf-slab-def-count, anf-slab-extra,
-  anf-slab-tag, anf-tag-alt, anf-tag-app, anf-tag-ctor, anf-tag-global, anf-tag-if, anf-tag-join,
-  anf-tag-lambda, anf-tag-let, anf-tag-lit, anf-tag-local, anf-tag-prim, anf-tag-region,
-  anf-tag-switch, local-id-raw, no-local, no-local-u32, param-idx-raw, param-mask-empty,
-  param-mask-is-empty, param-mask-test, unpack-def-clause-len
+  AnfNodeId, AnfSlab, ClauseId, DefId, LocalId, ParamBinding, ParamIdx, ParamMask, anf-header-aux,
+  anf-header-tag, anf-slab-a, anf-slab-b, anf-slab-clause, anf-slab-def, anf-slab-def-count,
+  anf-slab-extra, anf-slab-header-word, anf-slab-tag, anf-tag-alt, anf-tag-app, anf-tag-ctor,
+  anf-tag-global, anf-tag-if, anf-tag-join, anf-tag-lambda, anf-tag-let, anf-tag-lit,
+  anf-tag-local, anf-tag-prim, anf-tag-region, anf-tag-switch, local-id-raw, no-local,
+  no-local-u32, param-idx-raw, param-mask-empty, param-mask-is-empty, param-mask-test,
+  unpack-def-clause-len
 )
 import cinch/soa/index (ExtraPool, extra-get, nat-to-u64-clamped, u64-to-nat-clamped)
-import cinch/soa/storable (FrozenCol, fcol-get-or)
+import cinch/soa/storable (FrozenCol, fcol-length, fcol-raw-bytes, safe-load-u64-le)
 import cinch/soa/sym-pool (sym-raw-tuple)
 import cinch/soa/table (DenseBitSet, bitset-empty, bitset-set, bitset-test)
 import data/array as array
 import data/bool as bool
 import data/list (Cons, List, Nil)
 import data/machine (
-  bit-and-u64, bit-or-u64, bit-xor-u64, u16-to-u64, u32-to-u64, wrapping-add-u32,
-  wrapping-mul-u32, wrapping-shl-u64, wrapping-sub-u32, wrapping-u64-to-u32
+  bit-and-u64, bit-or-u64, bit-xor-u64, lt-u64, u16-to-u64, u32-to-u64, wrapping-add-u32,
+  wrapping-mul-u32, wrapping-mul-u64, wrapping-shl-u64, wrapping-sub-u32, wrapping-u64-to-i64,
+  wrapping-u64-to-u32
 )
 import data/option (None, Option, Some)
 
 export extra-u32, extra-range-contains-u32, anf-uses-local, anf-local-use-count
 export lookup-pid, filter-pid, filter-pids-in-extra, filter-pids-by-mask
-export bitset-add-extra-range, clause-all-pids, clause-borrowed-bindings
-export EscapeClause (..), prepare-escape-inputs
+export bitset-add-extra-range, clause-all-pids, clause-masked-pids, clause-borrowed-bindings
+export EscapeClause (..), prepare-escape-inputs, prepare-escape-inputs-bytes
 
 extra-u32: ExtraPool -> U32 -> U32
 extra-u32 epool idx = case extra-get epool (u32-to-u64 idx) of
@@ -54,7 +56,8 @@ anf-range-uses-local slab needle cur lim =
 #[diverges]
 anf-uses-local: AnfSlab -> LocalId -> AnfNodeId -> Bool
 anf-uses-local slab needle nid =
-  let tag = anf-slab-tag slab nid
+  let hw = anf-slab-header-word slab nid
+      tag = anf-header-tag hw
       raw = local-id-raw needle
   in if tag == anf-tag-local then
     anf-slab-a slab nid == raw
@@ -65,7 +68,7 @@ anf-uses-local slab needle nid =
       a = anf-slab-a slab nid
       b = anf-slab-b slab nid
       ext = anf-slab-extra slab nid
-      aux = anf-slab-aux slab nid
+      aux = anf-header-aux hw
     in if tag == anf-tag-let then
       anf-uses-local slab needle (AnfNodeId a)
         || ((aux == no-local-u32 || aux /= raw) && anf-uses-local slab needle (AnfNodeId b))
@@ -137,7 +140,8 @@ anf-range-sum-use-count slab needle cur lim acc =
 #[diverges]
 anf-local-use-count: AnfSlab -> LocalId -> AnfNodeId -> U32
 anf-local-use-count slab needle nid =
-  let tag = anf-slab-tag slab nid
+  let hw = anf-slab-header-word slab nid
+      tag = anf-header-tag hw
       raw = local-id-raw needle
   in if tag == anf-tag-local then
     if anf-slab-a slab nid == raw then 1 else 0
@@ -148,7 +152,7 @@ anf-local-use-count slab needle nid =
       a = anf-slab-a slab nid
       b = anf-slab-b slab nid
       ext = anf-slab-extra slab nid
-      aux = anf-slab-aux slab nid
+      aux = anf-header-aux hw
     in if tag == anf-tag-let && aux /= no-local-u32 then
       let c1 = anf-local-use-count slab needle (AnfNodeId a)
       in if (2: U32) <= c1 || aux == raw then c1
@@ -228,6 +232,23 @@ clause-all-pids-step epool pstart raw-idx count acc =
 clause-all-pids: ExtraPool -> U32 -> ParamIdx -> U32 -> List ParamBinding -> List ParamBinding
 clause-all-pids epool pstart idx count acc =
   clause-all-pids-step epool pstart (param-idx-raw idx) count acc
+
+clause-masked-pids-step: ExtraPool -> U32 -> U32 -> U32 -> ParamMask -> List ParamBinding -> List ParamBinding
+clause-masked-pids-step epool pstart raw-idx count mask acc =
+  if raw-idx < count then
+    let pidx = ParamIdx raw-idx
+        acc1 =
+          if param-mask-test mask pidx then
+            let base = wrapping-add-u32 pstart (wrapping-mul-u32 raw-idx 3)
+                top-var = LocalId (extra-u32 epool base)
+            in if top-var /= no-local then Cons (ParamBinding top-var pidx) acc else acc
+          else acc
+    in clause-masked-pids-step epool pstart (wrapping-add-u32 raw-idx 1) count mask acc1
+  else acc
+
+clause-masked-pids: ExtraPool -> U32 -> ParamIdx -> U32 -> ParamMask -> List ParamBinding -> List ParamBinding
+clause-masked-pids epool pstart idx count mask acc =
+  clause-masked-pids-step epool pstart (param-idx-raw idx) count mask acc
 
 clause-borrowed-bindings-step: ExtraPool -> U32 -> U32 -> U32 -> ParamMask -> List ParamBinding -> DenseBitSet -> (List ParamBinding, DenseBitSet)
 clause-borrowed-bindings-step epool pstart raw-idx count mask pids bvars =
@@ -313,7 +334,8 @@ anf-uses-mask: AnfSlab -> List (U32, U64) -> DenseBitSet -> U64 -> AnfNodeId -> 
 anf-uses-mask slab entries watched active nid =
   if active == 0 then 0
   else
-    let tag = anf-slab-tag slab nid
+    let hw = anf-slab-header-word slab nid
+        tag = anf-header-tag hw
     in if tag == anf-tag-local then
       pid-watch-mask entries watched active (anf-slab-a slab nid)
     else if tag == anf-tag-lit || tag == anf-tag-global then
@@ -323,7 +345,7 @@ anf-uses-mask slab entries watched active nid =
         a = anf-slab-a slab nid
         b = anf-slab-b slab nid
         ext = anf-slab-extra slab nid
-        aux = anf-slab-aux slab nid
+        aux = anf-header-aux hw
       in if tag == anf-tag-let then
         let
           u1 = anf-uses-mask slab entries watched active (AnfNodeId a)
@@ -397,7 +419,8 @@ anf-count-mask: AnfSlab -> List (U32, U64) -> DenseBitSet -> U64 -> AnfNodeId ->
 anf-count-mask slab entries watched active nid =
   if active == 0 then (0, 0)
   else
-    let tag = anf-slab-tag slab nid
+    let hw = anf-slab-header-word slab nid
+        tag = anf-header-tag hw
     in if tag == anf-tag-local then
       (pid-watch-mask entries watched active (anf-slab-a slab nid), 0)
     else if tag == anf-tag-lit || tag == anf-tag-global then
@@ -407,7 +430,7 @@ anf-count-mask slab entries watched active nid =
         a = anf-slab-a slab nid
         b = anf-slab-b slab nid
         ext = anf-slab-extra slab nid
-        aux = anf-slab-aux slab nid
+        aux = anf-header-aux hw
       in if tag == anf-tag-let && aux /= no-local-u32 then
         case anf-count-mask slab entries watched active (AnfNodeId a) of
           (o1, t1) ->
@@ -494,11 +517,15 @@ prepare-escape-clauses slab start end acc =
         in prepare-escape-clauses slab start cur (Cons (EscapeClause body pids singles) acc)
   else acc
 
-prepare-escape-def: AnfSlab -> FrozenCol DefId ParamMask -> Nat -> List EscapeClause
-prepare-escape-def slab masks i =
-  let did = DefId (wrapping-u64-to-u32 (nat-to-u64-clamped i))
-  in if param-mask-is-empty (fcol-get-or param-mask-empty masks did) then Nil
-  else case anf-slab-def slab did of
+prepare-escape-def-raw: AnfSlab -> Bytes -> U64 -> Nat -> List EscapeClause
+prepare-escape-def-raw slab mask-bytes mask-len i =
+  let idx = nat-to-u64-clamped i
+      raw-mask =
+        if lt-u64 idx mask-len then
+          safe-load-u64-le mask-bytes (wrapping-u64-to-i64 (wrapping-mul-u64 idx 8))
+        else 0
+  in if raw-mask == 0 then Nil
+  else case anf-slab-def slab (DefId (wrapping-u64-to-u32 idx)) of
     None -> Nil
     Some drow ->
       let start = drow.adef-clause-start
@@ -512,4 +539,10 @@ prepare-escape-inputs: AnfSlab -> FrozenCol DefId ParamMask -> Array (List Escap
 prepare-escape-inputs slab initial =
   let ndefs = anf-slab-def-count slab
       count = u64-to-nat-clamped (u32-to-u64 ndefs)
-  in array/tabulate count (prepare-escape-def slab initial)
+  in array/tabulate count (prepare-escape-def-raw slab (fcol-raw-bytes initial) (fcol-length initial))
+
+prepare-escape-inputs-bytes: AnfSlab -> Bytes -> U64 -> Array (List EscapeClause)
+prepare-escape-inputs-bytes slab mask-bytes mask-len =
+  let ndefs = anf-slab-def-count slab
+      count = u64-to-nat-clamped (u32-to-u64 ndefs)
+  in array/tabulate count (prepare-escape-def-raw slab mask-bytes mask-len)

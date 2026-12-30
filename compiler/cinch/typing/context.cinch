@@ -128,19 +128,22 @@ data TypingContext = {
   param-usage: list/List (Nat, ArrowUsage),
   base-proof-scope: ProofScope,
   type-reduction: TypeReduction,
+  nominal-share-cache: HashMap String Bool,
+  nominal-region-free-cache: HashMap String Bool,
+  nominal-copy-cache: HashMap String Bool,
 }
 add-equation-arity: HashMap String Nat -> CoreDefinition -> HashMap String Nat
 add-equation-arity acc d = case d.clauses of
   [] -> acc
-  (CoreClause _ patterns _) : _ -> hash-map/insert (d.name) (length-nat patterns) acc
+  (CoreClause _ patterns _) : _ -> hash-map/insert-str (d.name) (length-nat patterns) acc
 
 build-data-map: list/List CoreData -> HashMap String CoreData
 build-data-map datas = case datas of
   [] -> empty
-  d : rest -> hash-map/insert (core-data-name d) d (build-data-map rest)
+  d : rest -> hash-map/insert-str (core-data-name d) d (build-data-map rest)
 collect-signature-owner: CoreGlobal -> HashMap String Nat -> HashMap String Nat
 collect-signature-owner decl acc = case decl of
-  GlobalMethod _ class _ _ -> hash-map/insert class 1 acc
+  GlobalMethod _ class _ _ -> hash-map/insert-str class 1 acc
   GlobalBody d _ -> collect-signature-owner d acc
   GlobalGuardedBody d _ -> collect-signature-owner d acc
   other -> acc
@@ -219,7 +222,9 @@ mutation-copyable-from copy-ctx givens carrier =
         MutationUsageEntry nm ps fs -> hash-map/insert k (UsageShape nm ps fs) acc) empty (hash-map/to-list (copy-ctx.mcc-usage))
   in task-seen-type carrier copies || copyable-type-in (copy-ctx.mcc-data-map) usage [] 64 carrier
 scoped-copy: TypingContext -> UType -> Bool
-scoped-copy context carrier = task-seen-type carrier (context.copies)
+scoped-copy context carrier = case context.copies of
+  [] -> False
+  copies -> task-seen-type carrier copies
 with-share-givens: TypingContext -> list/List CoreGiven -> TypingContext
 with-share-givens context givens = case givens of
   [] -> context
@@ -229,8 +234,9 @@ with-share-givens context givens = case givens of
       with-share-givens (TypingContext { ..context, copies = shared : context.copies }) rest
     other -> with-share-givens context rest
 scoped-share: TypingContext -> UType -> Bool
-scoped-share context carrier =
-  task-seen-type (UApp (UCon "#share-given" (KFun KType KType)) carrier) (context.copies)
+scoped-share context carrier = case context.copies of
+  [] -> False
+  copies -> task-seen-type (UApp (UCon "#share-given" (KFun KType KType)) carrier) copies
 poly-rigid-pairs: list/List Quant -> list/List Nat -> list/List (Nat, UType)
 poly-rigid-pairs qs ids = case (qs, ids) of
   (q : rest, id : more) -> (q.id, URigid id (q.name) 0 (q.kind)) : (poly-rigid-pairs rest more)
@@ -455,12 +461,60 @@ close-typing-context-with-indexes-tuned parallel profile kinds declarations effe
           (\() -> close-indexed-globals profile declarations definitions datas)
     in case (meta-ok, owners-opt, usage-ok, closed-globals) of
       (True, Some owners, True, Some globals) ->
-        let certified-owners = annotate-usage-restriction-certificate datas usage owners in
-        Some (TypingContext all-kinds globals effects datas (task-forwarder-names definitions) certified-owners [] [] [] [] (build-data-map datas) (build-signature-owners (globals.declarations) empty)
-          (foldl add-equation-arity empty definitions) [] [] [] (global-proof-scope globals) (prepare-reduction [] []))
+        Some (make-typing-context all-kinds globals effects datas definitions usage owners)
       _ -> None
   else
     close-typing-context-using pkinds decls effects datas definitions usage (indexed-operation-registered declarations) (\unit -> close-indexed-globals profile declarations definitions datas)
+make-typing-context: KindIndex -> CoreGlobals -> list/List CoreEffect -> list/List CoreData -> list/List CoreDefinition -> list/List UsageShape -> HashMap String UsageShape -> TypingContext
+make-typing-context all-kinds globals effects datas definitions usage owners =
+  let certified-owners = annotate-usage-restriction-certificate datas usage owners
+      dmap = build-data-map datas
+      sig-owners = build-signature-owners (globals.declarations) empty
+      base-ctx = TypingContext all-kinds globals effects datas (task-forwarder-names definitions) certified-owners [] [] [] [] dmap sig-owners
+        (foldl add-equation-arity empty definitions) [] [] [] (global-proof-scope globals) (prepare-reduction [] [])
+        empty empty empty
+      share-cache = precompute-nominal-cache is-shareable-prim-name
+        (\cache ty -> task-shareable (TypingContext { ..base-ctx, nominal-share-cache = cache }) [] 64 ty)
+        datas usage
+      rfree-cache = precompute-nominal-cache is-transfer-prim-name
+        (\cache ty -> case task-region-free-walk (TypingContext { ..base-ctx, nominal-region-free-cache = cache }) [] 64 ty of Some _ -> True; None -> False)
+        datas usage
+      copy-cache = precompute-nominal-cache is-copyable-prim-name
+        (\cache ty -> copyable-type-in-cached dmap certified-owners cache [] 64 ty)
+        datas usage
+  in TypingContext { ..base-ctx,
+    nominal-share-cache = share-cache,
+    nominal-region-free-cache = rfree-cache,
+    nominal-copy-cache = copy-cache }
+precompute-nominal-data: (String -> Bool) -> (HashMap String Bool -> UType -> Bool) -> list/List CoreData -> HashMap String Bool -> HashMap String Bool
+precompute-nominal-data skip-prim check datas cache = case datas of
+  [] -> cache
+  d : rest -> case (core-data-params d, core-data-kind d) of
+    ([], KType) ->
+      let name = core-data-name d in
+      if skip-prim name then precompute-nominal-data skip-prim check rest cache
+      else case hash-map/lookup-str name cache of
+        Some _ -> precompute-nominal-data skip-prim check rest cache
+        None ->
+          let ok = check cache (UCon name KType) in
+          precompute-nominal-data skip-prim check rest (hash-map/insert-str name ok cache)
+    _ -> precompute-nominal-data skip-prim check rest cache
+precompute-nominal-usage: (String -> Bool) -> (HashMap String Bool -> UType -> Bool) -> list/List UsageShape -> HashMap String Bool -> HashMap String Bool
+precompute-nominal-usage skip-prim check shapes cache = case shapes of
+  [] -> cache
+  shape : rest -> case shape.parameters of
+    [] ->
+      let name = shape.name in
+      if string-starts-with "#" name || skip-prim name then precompute-nominal-usage skip-prim check rest cache
+      else case hash-map/lookup-str name cache of
+        Some _ -> precompute-nominal-usage skip-prim check rest cache
+        None ->
+          let ok = check cache (UCon name KType) in
+          precompute-nominal-usage skip-prim check rest (hash-map/insert-str name ok cache)
+    _ -> precompute-nominal-usage skip-prim check rest cache
+precompute-nominal-cache: (String -> Bool) -> (HashMap String Bool -> UType -> Bool) -> list/List CoreData -> list/List UsageShape -> HashMap String Bool
+precompute-nominal-cache skip-prim check datas shapes =
+  precompute-nominal-usage skip-prim check shapes (precompute-nominal-data skip-prim check datas empty)
 close-typing-context-using: KindDeclarations -> list/List CoreGlobal -> list/List CoreEffect -> list/List CoreData -> list/List CoreDefinition -> list/List UsageShape -> (CoreOperation -> Bool) -> (Unit -> Option CoreGlobals) -> Option TypingContext
 close-typing-context-using kinds declarations effects datas definitions usage registered close =
   let defined = kinds.kind-index
@@ -468,10 +522,7 @@ close-typing-context-using kinds declarations effects datas definitions usage re
   in if nominal-index-closed defined (kinds.kinds) && global-types all declarations && effects-registered all registered empty effects && task-data-closed all datas then
     (case index-checked-usage all usage empty of
       Some owners | usage-schemes-closed usage declarations datas -> (case close () of
-        Some globals ->
-          let certified-owners = annotate-usage-restriction-certificate datas usage owners in
-          Some (TypingContext all globals effects datas (task-forwarder-names definitions) certified-owners [] [] [] [] (build-data-map datas) (build-signature-owners (globals.declarations) empty)
-            (foldl add-equation-arity empty definitions) [] [] [] (global-proof-scope globals) (prepare-reduction [] []))
+        Some globals -> Some (make-typing-context all globals effects datas definitions usage owners)
         None -> None)
       other -> None)
   else None
@@ -527,7 +578,7 @@ usage-constructors-closed: HashMap String (list/List UsageConstructor) -> list/L
 usage-constructors-closed rows constructors = all (\first -> usage-scheme-agrees rows (first.constructor-name) (first.constructor-scheme)) constructors
 -- | Instantiate a validated defining proof, failing closed when either the owner or roles are unavailable.
 task-usage-fields: TypingContext -> String -> list/List UType -> Option (list/List UType)
-task-usage-fields context owner actuals = case hash-map/lookup owner (context.usage) of
+task-usage-fields context owner actuals = case hash-map/lookup-str owner (context.usage) of
   None -> None
   Some shape -> usage-fields-for shape actuals
 -- | Run the existing structural property walk over imported fields under the actual type arguments.
@@ -791,11 +842,14 @@ task-type-spine ty args = case task-base ty of UApp f x -> task-type-spine f (x 
 task-actuals: list/List Quant -> list/List UType -> list/List (Nat, UType)
 task-actuals qs args = case (qs, args) of (q : rest, a : more) -> (q.id, a) : (task-actuals rest more); other -> []
 task-seen-type: UType -> list/List UType -> Bool
-task-seen-type ty seen = any (\old ->
+task-seen-type ty seen = case seen of
+  [] -> False
+  old : rest ->
     if same-shape ty old then valid-type ty
-    else (case (typing-type-head ty, typing-type-head old) of
+    else if (case (typing-type-head ty, typing-type-head old) of
       (UCon na _, UCon nb _) -> na == nb && equal-type ty old
-      other -> equal-type ty old)) seen
+      other -> equal-type ty old) then True
+    else task-seen-type ty rest
 -- A partial imported constructor table or an opaque resource supplies no
 -- structural Copy evidence.
 is-copyable-prim-name: String -> Bool
@@ -841,54 +895,67 @@ is-transfer-prim-name name =
 
 #[diverges]
 copyable-type-in: HashMap String CoreData -> HashMap String UsageShape -> list/List UType -> Nat -> UType -> Bool
-copyable-type-in data-map usage seen fuel ty = if fuel == 0 then False else let remaining = fuel - 1 in case task-base ty of
-  UTuple fields -> copyable-tuple-in data-map usage seen remaining fields
-  USigma id name domain body -> copyable-type-in data-map usage seen remaining domain && copyable-type-in data-map usage seen remaining body
-  UApp (UCon name (KFun KType KType)) element -> if cell-type-name name || name == "RawPtr" || name == "Borrowed" || name == "MaybeNull" then True else if name == "Managed" || name == "LocalManaged" || name == "Owned" then False else if array-type-name name then copyable-type-in data-map usage seen remaining element
-    else copyable-data-in data-map usage seen remaining ty
+copyable-type-in data-map usage seen fuel ty = copyable-type-in-cached data-map usage empty seen fuel ty
+#[diverges]
+copyable-type-in-cached: HashMap String CoreData -> HashMap String UsageShape -> HashMap String Bool -> list/List UType -> Nat -> UType -> Bool
+copyable-type-in-cached data-map usage copy-cache seen fuel ty = if fuel == 0 then False else let remaining = fuel - 1; base = task-base ty in case base of
+  UTuple fields -> copyable-tuple-in data-map usage copy-cache seen remaining fields
+  USigma id name domain body -> copyable-type-in-cached data-map usage copy-cache seen remaining domain && copyable-type-in-cached data-map usage copy-cache seen remaining body
+  UApp (UCon name (KFun KType KType)) element -> if cell-type-name name || name == "RawPtr" || name == "Borrowed" || name == "MaybeNull" then True else if name == "Managed" || name == "LocalManaged" || name == "Owned" then False else if array-type-name name then copyable-type-in-cached data-map usage copy-cache seen remaining element
+    else copyable-data-in data-map usage copy-cache seen remaining ty
   UApp (UApp (UCon name kind) region) carrier -> if name == "Ref" then
-    (case borrowed-carrier (task-base ty) of Some payload -> True; None -> False)
-    else if name == "FixedArray" then copyable-type-in data-map usage seen remaining carrier
-    else copyable-data-in data-map usage seen remaining ty
+    (case borrowed-carrier base of Some payload -> True; None -> False)
+    else if name == "FixedArray" then copyable-type-in-cached data-map usage copy-cache seen remaining carrier
+    else copyable-data-in data-map usage copy-cache seen remaining ty
   UCon name KType -> is-copyable-prim-name name
-    || copyable-data-in data-map usage seen remaining ty
-  other -> copyable-data-in data-map usage seen remaining ty
+    || (case hash-map/lookup-str name copy-cache of
+      Some cached -> cached
+      None -> copyable-data-in data-map usage copy-cache seen remaining ty)
+  other -> copyable-data-in data-map usage copy-cache seen remaining ty
 #[diverges]
 copyable-type: TypingContext -> list/List UType -> Nat -> UType -> Bool
-copyable-type context seen fuel ty = copyable-type-in (context.data-map) (context.usage) seen fuel ty
+copyable-type context seen fuel ty = copyable-type-in-cached (context.data-map) (context.usage) (context.nominal-copy-cache) seen fuel ty
 #[diverges]
-copyable-tuple-in: HashMap String CoreData -> HashMap String UsageShape -> list/List UType -> Nat -> UType -> Bool
-copyable-tuple-in data-map usage seen fuel fields = case fields of
+copyable-tuple-in: HashMap String CoreData -> HashMap String UsageShape -> HashMap String Bool -> list/List UType -> Nat -> UType -> Bool
+copyable-tuple-in data-map usage copy-cache seen fuel fields = case fields of
   UEnd -> True
-  UArg first rest -> copyable-type-in data-map usage seen fuel first && copyable-tuple-in data-map usage seen fuel rest
+  UArg first rest -> copyable-type-in-cached data-map usage copy-cache seen fuel first && copyable-tuple-in data-map usage copy-cache seen fuel rest
   other -> False
 #[diverges]
-copyable-data-in: HashMap String CoreData -> HashMap String UsageShape -> list/List UType -> Nat -> UType -> Bool
-copyable-data-in data-map usage seen fuel ty = if task-seen-type ty seen then True else case task-type-spine ty [] of
+copyable-data-in: HashMap String CoreData -> HashMap String UsageShape -> HashMap String Bool -> list/List UType -> Nat -> UType -> Bool
+copyable-data-in data-map usage copy-cache seen fuel ty = if task-seen-type ty seen then True else case task-type-spine ty [] of
   (UCon name kind, args) ->
     (case declared-nominal-mult usage name of
-      UsageMany -> (case hash-map/lookup name data-map of
+      UsageMany -> (case hash-map/lookup-str name data-map of
         Some d -> (case core-data-constructors d of
-          [] -> copyable-usage-in data-map usage name args (ty : seen) fuel
+          [] -> copyable-usage-in data-map usage copy-cache name args (ty : seen) fuel
           constructors -> length-nat args == length-nat (core-data-params d)
-            && copyable-constructors-in data-map usage (ty : seen) fuel (task-actuals (core-data-params d) args) constructors)
-        None -> copyable-usage-in data-map usage name args (ty : seen) fuel)
+            && copyable-constructors-in data-map usage copy-cache (ty : seen) fuel (task-actuals (core-data-params d) args) constructors)
+        None -> copyable-usage-in data-map usage copy-cache name args (ty : seen) fuel)
       _ -> False)
   other -> False
 -- | Apply the ordinary Copy walk to hidden fields without making their constructors callable.
 #[diverges]
-copyable-usage-in: HashMap String CoreData -> HashMap String UsageShape -> String -> list/List UType -> list/List UType -> Nat -> Bool
-copyable-usage-in data-map usage owner args seen fuel = case hash-map/lookup owner usage of
+copyable-usage-in: HashMap String CoreData -> HashMap String UsageShape -> HashMap String Bool -> String -> list/List UType -> list/List UType -> Nat -> Bool
+copyable-usage-in data-map usage copy-cache owner args seen fuel = case hash-map/lookup-str owner usage of
   Some shape -> case usage-fields-for shape args of
-    Some fields -> copyable-fields-in data-map usage seen fuel [] fields
+    Some fields -> copyable-fields-in data-map usage copy-cache seen fuel [] fields
     None -> False
   None -> False
 #[diverges]
-copyable-constructors-in: HashMap String CoreData -> HashMap String UsageShape -> list/List UType -> Nat -> list/List (Nat, UType) -> list/List CoreConstructor -> Bool
-copyable-constructors-in data-map usage seen fuel pairs constructors = all (\constructor -> copyable-fields-in data-map usage seen fuel pairs (core-constructor-fields constructor)) constructors
+copyable-constructors-in: HashMap String CoreData -> HashMap String UsageShape -> HashMap String Bool -> list/List UType -> Nat -> list/List (Nat, UType) -> list/List CoreConstructor -> Bool
+copyable-constructors-in data-map usage copy-cache seen fuel pairs constructors = case constructors of
+  [] -> True
+  constructor : rest -> copyable-fields-in data-map usage copy-cache seen fuel pairs (core-constructor-fields constructor)
+    && copyable-constructors-in data-map usage copy-cache seen fuel pairs rest
 #[diverges]
-copyable-fields-in: HashMap String CoreData -> HashMap String UsageShape -> list/List UType -> Nat -> list/List (Nat, UType) -> list/List UType -> Bool
-copyable-fields-in data-map usage seen fuel pairs fields = all (\first -> copyable-type-in data-map usage seen fuel (substitute-bound pairs first)) fields
+copyable-fields-in: HashMap String CoreData -> HashMap String UsageShape -> HashMap String Bool -> list/List UType -> Nat -> list/List (Nat, UType) -> list/List UType -> Bool
+copyable-fields-in data-map usage copy-cache seen fuel pairs fields = case fields of
+  [] -> True
+  first : rest ->
+    let field-ty = case pairs of [] -> first; _ -> substitute-bound pairs first in
+    copyable-type-in-cached data-map usage copy-cache seen fuel field-ty
+      && copyable-fields-in data-map usage copy-cache seen fuel pairs rest
 copy-out-checked: TypingContext -> UType -> CoreTerm -> Bool
 copy-out-checked context result args = case args of
   CArgument sp value (CArgumentsEnd end) -> equal-type result (copy-out-type (core-type value)) && (scoped-copy context result || copyable-type context [] 64 result)
@@ -951,8 +1018,11 @@ task-shareable context seen fuel ty = case task-shareable-walk context seen fuel
   None -> False
 #[diverges]
 task-shareable-walk: TypingContext -> list/List UType -> Nat -> UType -> Option (list/List UType)
-task-shareable-walk context seen fuel ty = if fuel == 0 then None else if scoped-share context (task-base ty) then Some seen else case task-base ty of
-  UCon name KType -> if is-shareable-prim-name name then Some seen else task-data-walk context True seen fuel ty
+task-shareable-walk context seen fuel ty = if fuel == 0 then None else let base = task-base ty in if scoped-share context base then Some seen else case base of
+  UCon name KType -> if is-shareable-prim-name name then Some seen else case hash-map/lookup-str name (context.nominal-share-cache) of
+    Some True -> Some seen
+    Some False | (case context.copies of [] -> True; _ -> False) -> None
+    _ -> task-data-walk context True seen fuel ty
   UTuple fields -> task-fields-walk context True seen fuel fields
   USigma id name domain body -> case task-property-walk context True seen fuel domain of
     None -> None
@@ -977,7 +1047,7 @@ task-shareable-walk context seen fuel ty = if fuel == 0 then None else if scoped
       (case task-shareable-walk context seen (fuel - 1) owner of
         None -> None
         Some seen1 -> task-shareable-walk context seen1 (fuel - 1) region)
-    else (case borrow-type-parts (task-base ty) of
+    else (case borrow-type-parts base of
       Some (False, lifetime, carrier) -> task-shareable-walk context seen (fuel - 1) carrier
       other -> task-data-walk context True seen fuel ty)
   URigid id name level KRegion -> Some seen
@@ -988,7 +1058,10 @@ task-shareable-walk context seen fuel ty = if fuel == 0 then None else if scoped
 #[diverges]
 task-region-free-walk: TypingContext -> list/List UType -> Nat -> UType -> Option (list/List UType)
 task-region-free-walk context seen fuel ty = if fuel == 0 then None else case task-base ty of
-  UCon name KType -> if is-transfer-prim-name name then Some seen else task-data-walk context False seen fuel ty
+  UCon name KType -> if is-transfer-prim-name name then Some seen else case hash-map/lookup-str name (context.nominal-region-free-cache) of
+    Some True -> Some seen
+    Some False -> None
+    None -> task-data-walk context False seen fuel ty
   UTuple fields -> task-fields-walk context False seen fuel fields
   USigma id name domain body -> case task-property-walk context False seen fuel domain of
     None -> None
@@ -1026,8 +1099,8 @@ task-data-walk: TypingContext -> Bool -> list/List UType -> Nat -> UType -> Opti
 task-data-walk context sharing seen fuel ty = if fuel == 0 then None else if task-seen-type ty seen then Some seen else case task-type-spine ty [] of
   (UCon name kind, args) ->
     if sharing && (case declared-nominal-mult (context.usage) name of UsageMany -> False; _ -> True) then None
-    else if sharing && (case hash-map/lookup name (context.signature-owners) of Some _ -> True; None -> False) then task-types-walk context True (ty : seen) (fuel - 1) args else
-    (case hash-map/lookup name (context.data-map) of
+    else if sharing && (case hash-map/lookup-str name (context.signature-owners) of Some _ -> True; None -> False) then task-types-walk context True (ty : seen) (fuel - 1) args else
+    (case hash-map/lookup-str name (context.data-map) of
       None -> task-usage-walk context name args sharing (ty : seen) (fuel - 1)
       Some d -> if length-nat args == length-nat (core-data-params d) then (case core-data-constructors d of
         [] -> task-usage-walk context name args sharing (ty : seen) (fuel - 1)
@@ -1043,9 +1116,11 @@ task-constructors-walk context sharing seen fuel pairs ctors = case ctors of
     None -> None
     Some seen1 -> task-constructors-walk context sharing seen1 fuel pairs rest
 map-task-types: list/List (Nat, UType) -> list/List UType -> list/List UType
-map-task-types pairs types = map (\ty -> substitute-bound pairs ty) types
+map-task-types pairs types = case pairs of
+  [] -> types
+  _ -> map (\ty -> substitute-bound pairs ty) types
 share-data-index: list/List CoreData -> HashMap String CoreData -> HashMap String CoreData
-share-data-index datas acc = foldl (\acc d -> hash-map/insert (core-data-name d) d acc) acc datas
+share-data-index datas acc = foldl (\acc d -> hash-map/insert-str (core-data-name d) d acc) acc datas
 share-all-type-quants: list/List Quant -> Bool
 share-all-type-quants qs = all (\q -> case q of Quant id name kind only -> kind-equal kind KType) qs
 share-param-bounds: list/List Quant -> list/List UType

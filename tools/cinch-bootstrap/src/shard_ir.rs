@@ -85,7 +85,7 @@ fn is_strip_token(w: &str) -> bool {
 }
 
 fn is_global_skip_token(w: &str) -> bool {
-    STRIP_TOKENS.contains(&w) || GLOBAL_EXTRA_SKIP.contains(&w)
+    STRIP_TOKENS.contains(&w) || GLOBAL_EXTRA_SKIP.contains(&w) || w.starts_with("thread_local(")
 }
 
 #[derive(Clone, Debug)]
@@ -726,13 +726,13 @@ pub fn external_declaration(unit: &Unit) -> Result<String, String> {
     let words: Vec<&str> = rhs.split_whitespace().collect();
     let mut idx = 0;
     let mut is_hidden = false;
-    let mut is_thread_local = false;
+    let mut thread_local_token: Option<&str> = None;
     while idx < words.len() && is_global_skip_token(words[idx]) {
         if words[idx] == "hidden" {
             is_hidden = true;
         }
         if words[idx] == "thread_local" || words[idx].starts_with("thread_local(") {
-            is_thread_local = true;
+            thread_local_token = Some(words[idx]);
         }
         idx += 1;
     }
@@ -754,7 +754,10 @@ pub fn external_declaration(unit: &Unit) -> Result<String, String> {
         return Err(format!("global has no type: {preview:?}"));
     }
     let vis = if is_hidden { "hidden " } else { "" };
-    let tl = if is_thread_local { "thread_local " } else { "" };
+    let tl = match thread_local_token {
+        Some(tok) => format!("{tok} "),
+        None => String::new(),
+    };
     Ok(format!("{} = external {vis}{tl}{kind} {value_type}\n", unit.symbol))
 }
 
@@ -2917,5 +2920,42 @@ define i64 @\"text/show.nat-to-string\"(i64 %x) {\n\
             "must copy definition instead of emitting bare declare:\n{show_ll}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_declaration_preserves_thread_local_model_and_type() {
+        let line = "@CINCH_TLS_FAST_HEAP = weak thread_local(initialexec) global ptr null\n";
+        let (linkage, kind) = global_fields(line);
+        assert_eq!(linkage, "weak");
+        assert_eq!(kind, "global");
+        let unit = Unit {
+            kind: "global",
+            symbol: "@CINCH_TLS_FAST_HEAP".to_string(),
+            name: "CINCH_TLS_FAST_HEAP".to_string(),
+            text: line.to_string(),
+            linkage,
+            body_kind: kind,
+        };
+        assert_eq!(
+            external_declaration(&unit).unwrap(),
+            "@CINCH_TLS_FAST_HEAP = external thread_local(initialexec) global ptr\n"
+        );
+
+        let bare = "@TLS_BARE = thread_local global i64 0\n";
+        let (b_link, b_kind) = global_fields(bare);
+        assert_eq!(b_link, "");
+        assert_eq!(b_kind, "global");
+        let bare_unit = Unit {
+            kind: "global",
+            symbol: "@TLS_BARE".to_string(),
+            name: "TLS_BARE".to_string(),
+            text: bare.to_string(),
+            linkage: b_link,
+            body_kind: b_kind,
+        };
+        assert_eq!(
+            external_declaration(&bare_unit).unwrap(),
+            "@TLS_BARE = external thread_local global i64\n"
+        );
     }
 }

@@ -615,6 +615,16 @@ check-value-rules tuning word-bits ds datas core st =
           in flatten-lists (parMap (with-phase-arena-chunked 65536 8 (\batch -> store-errors (check-value-defs word-bits indexed reused-map datas batch empty-st))) chunks)
   in check-global-allocator-rules indexed ds core (add-diagnostics errs st)
 
+store-meta-unchanged: Store -> Store -> Bool
+store-meta-unchanged base st =
+  st.next == base.next
+    && st.solve-epoch == base.solve-epoch
+    && st.level == base.level
+    && length-nat (st.promoted) == length-nat (base.promoted)
+    && length-nat (st.numbers) == length-nat (base.numbers)
+    && length-nat (st.intrinsic-origins) == length-nat (base.intrinsic-origins)
+    && length-nat (store-pattern-warnings st) == length-nat (store-pattern-warnings base)
+
 finish-module-context-native-inner: Bool -> CompileTuning -> ElaborationImports -> Bool -> String -> PreparedModule -> (Elaboration, list/List McMachineReport, Option (Nat, String))
 finish-module-context-native-inner inspect-models tuning imports retain home (PreparedModule unkinded original-declarations original-specs original-plan original-classes method-kinds method-store refinements repr-specs) =
   let initial-bindings = context-body-bindings method-kinds <> builtins in
@@ -642,110 +652,239 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
   let initialized = case store-errors admitted of [] -> check-eager-values ordinary-core admitted; other -> admitted in
   let (declared-data, declared-store) = (run.run-data, initialized) in
   let (runtime-data, by-name, sd) = case store-errors declared-store of
-        [] -> complete-runtime-data-parallel (tuning.workers > 1) nominals ds classes linked-kinds declared-data declared-store
+        [] -> complete-runtime-data-parallel (tuning.workers /= 1) nominals ds classes linked-kinds declared-data declared-store
         other -> (declared-data, (\_ -> None), declared-store) in
   let (usage, usage-store) = case store-errors sd of [] -> collect-usage (projected-usage nominals) distinct read-usage ds (\name -> context-kind name linked-kinds) sd; other -> ([], sd) in
   let (datas, raw-layout-store) = case store-errors usage-store of
         [] -> check-unpacked-records ds (check-layouts-with-lookup word-bits ds runtime-data by-name usage usage-store)
         other -> (runtime-data, usage-store) in
-  let layout-store = case store-errors raw-layout-store of [] -> check-value-rules tuning word-bits ds datas core raw-layout-store; other -> raw-layout-store in
-  let sampler = LawSampling (LawEnvironment instances (env-body-context env) (core <> native-primitive-definitions env)) datas in
-  let (source-laws, source-sampled) = case store-errors layout-store of
-        [] -> check-law-instances classes linked-kinds families env sampler instances ds layout-store
-        other -> ([], layout-store) in
-  let (imported-laws, done) = case store-errors source-sampled of
-        [] -> check-imported-instance-laws classes linked-kinds families env rows descriptions sampler instances source-sampled
-        other -> ([], source-sampled) in
-  let law-observations = source-laws <> imported-laws in
-  let (rewrites, rewritten) = (case store-errors done of
-    [] -> check-source-rewrites rw-cfg classes linked-kinds families env ds rows ds [] done
-    other -> ([], done)) in
-  let (repr-assumps, repr-j-errs) = (case (store-errors rewritten, repr-specs) of
-    ([], _ : _) -> verify-represent-justifications ds repr-specs
-    other -> ([], [])) in
-  let repr-checked = add-diagnostics repr-j-errs rewritten in
-  let (finished, retained-copy-context) = (case store-errors repr-checked of
-    [] -> case check-global-core-retaining tuning linked-kinds env instances datas core usage repr-checked of
-      (checked, context) ->
-        let closed = check-data-closed datas checked in
-        (closed, if store-error-count closed == 0 then context else None)
-    other -> (repr-checked, None)) in
-  let (verified, spec-todos) = case specs of
-        first : more ->
-          if (case store-errors finished of [] -> True; other -> False) || store-collect-goals finished then
-            check-logical-declarations classes linked-kinds families env rows instances datas usage core specs finished
-          else (finished, [])
-        [] -> (finished, []) in
-  -- The canonical Core list already includes retained named theorems.
-  -- Replaying their registration log would emit each policy refusal twice.
-  let raw-todos = collect-defs-proof-todos core <> collect-instances-proof-todos instances <> spec-todos in
-  let imported-div = case imports of
-        ElaborationImports (Ok loaded) _ _ _ _ _ _ _ -> imported-diverging (list/map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
-        other -> [] in
-  let (proof-todo-rows, redundant-div-rows, divergence-rows, redundant-pat-rows, pat-store0) = case store-errors verified of
-        [] ->
-          if tuning.workers == 1 then
-            let (pt-rows, t-st) = check-proof-todos tuning home ds raw-todos verified
-                (rd-rows, div-rows, trm-st) = check-termination-and-redundant-diverges tuning home ds (is-corec-name kinds) imported-div specs datas core t-st
-                (rp-rows, p-st) = check-redundant-patterns tuning home ds trm-st
-            in (pt-rows, rd-rows, div-rows, rp-rows, p-st)
-          else
-            let empty-st = store-clear-errors verified
-                productive-set = foldl (\acc d ->
-                  let nm = (d: CoreDefinition).name
-                  in if is-corec-name kinds nm then hash-map/insert-str nm () acc else acc) hash-map/empty core
-                ((rd-rows, div-rows, trm-st), (pt-rows, todo-errs, rp-rows, pat-errs)) = parBoth
-                  (\() -> check-termination-and-redundant-diverges-set tuning home ds productive-set imported-div specs datas core empty-st)
-                  (\() ->
-                    let (pt, st-t) = check-proof-todos tuning home ds raw-todos empty-st
-                        (rp, st-p) = check-redundant-patterns tuning home ds empty-st
-                    in (pt, store-errors st-t, rp, store-errors st-p))
-                merged-st = add-diagnostics (todo-errs <> store-errors trm-st <> pat-errs) verified
-            in (pt-rows, rd-rows, div-rows, rp-rows, merged-st)
-        other -> ([], [], [], [], verified) in
-  let (convert-warn-rows, pat-store) = case store-errors pat-store0 of
-        [] ->
-          let local-inst-rows = list/map (\i -> let inst = (i: CoreInstance) in (inst.s, inst.name, inst.scheme)) instances in
-          check-convert-coherence (tuning.jpl || module-has-jpl-profile ds) home ds datas (env-inventory env) local-inst-rows pat-store0
-        other -> ([], pat-store0) in
-  let retained-classes = (case (retain, store-error-count pat-store) of
-    (True, 0) -> checked-imported-classes ordered-classes rows classes linked-kinds descriptions (reference-index (list/map (\r -> (r: CoreClass).name) descriptions))
-    (True, other) -> descriptions
-    other -> []) in
-  let (temporal-rows, machine-reports, trace-result, temporal-store) = (case inspect-models of
-        True -> (case inspect-machine-declarations home classes linked-kinds families env ds core datas instances pat-store of
-          (reps, tres, mst) -> ([], reps, tres, mst))
-        False -> (case check-temporal-contracts home classes linked-kinds families env ds core datas instances pat-store of
-          (trows, tst) -> (trows, [], None, tst))) in
-  let upgrade-store = case (inspect-models, store-errors temporal-store) of
-        (False, []) -> check-upgrade-declarations linked-kinds env ds temporal-store
-        other -> temporal-store in
-  -- Checked Core retains contextual phantom regions. Source provenance retains
-  -- the defining header, so a later value signature cannot rewrite an export.
-  let (exports, export-store) = case store-errors upgrade-store of
-        [] -> checked-export-declarations word-bits datas ds ds classes linked-kinds core upgrade-store
-        other -> ([], upgrade-store) in
-  let (final-core, repr-sites) = (case (retain, store-errors export-store, repr-specs) of
-    (True, [], _ : _) -> lower-represent-program repr-specs core
-    other -> (core, [])) in
-  let encoded-repr-sites = list/map (\pair -> case pair of (u, k) -> ("#repr-site:" <> u, k)) repr-sites in
-  let encoded-repr-assumps = list/map (\pair -> case pair of (m, e) -> ("#repr-assump:" <> m, e)) repr-assumps in
-  let encoded-redundant-divs = list/map (\pair -> case pair of (m, msg) -> ("#redundant-diverges:" <> m, msg)) redundant-div-rows in
-  let encoded-redundant-pats = list/map (\pair -> case pair of (m, msg) -> ("#redundant-pattern:" <> m, msg)) (redundant-pat-rows <> convert-warn-rows) in
-  let encoded-divergence = list/map (\(name, stated) -> ("#may-diverge:" <> name, stated)) divergence-rows in
-  let all-proof-rows = proof-todo-rows <> encoded-repr-assumps <> encoded-repr-sites <> encoded-redundant-divs <> encoded-redundant-pats <> encoded-divergence in
-  let (mutation-laws, mutation-store) = if retain && store-error-count export-store == 0 then
-        retain-mutation-laws classes linked-kinds families env rows ds retained-classes instances export-store
-        else ([], export-store) in
-  let (closed-quotes, quote-store) = if retain && store-error-count mutation-store == 0 then
-        retain-closed-quotations classes linked-kinds families env (store-intrinsic-origins mutation-store) [] mutation-store
-        else ([], mutation-store) in
-  let elab = (if retain then
-        Elaboration (store-errors quote-store) (exports <> finish-bindings quote-store env) (contexts ds) final-core datas effects
-          (CoreClassContext classes retained-classes) instances unkinded law-observations rewrites temporal-rows (linked-kinds.family-context) all-proof-rows (store-proof-goals quote-store) (MutationState mutation-laws (normalized-intrinsic-origins quote-store) closed-quotes (case retained-copy-context of Some context -> [(list/map (\definition -> (definition: CoreDefinition).name) final-core, mutation-copy-context context)]; None -> [])) (tuning.target-profile)
-        else Elaboration (store-errors export-store) (total-pass-bindings env) [] core datas []
-          (CoreClassContext [] []) [] [] [] [] [] empty-family-context [] [] (MutationState [] [] [] []) (tuning.target-profile)) in
-  (elab, machine-reports, trace-result)
+  if tuning.workers /= 1
+    && list/is-empty specs
+    && bool/not inspect-models
+    && bool/not (store-collect-goals raw-layout-store)
+    && store-error-count raw-layout-store == 0
+  then
+    -- Coarse-grained post-check pipelining: fan out independent read-only
+    -- post-check passes across a balanced 4-leg parBoth tree over the immutable
+    -- post-layout store, then merge diagnostics and state in exact serial phase
+    -- order with identical error short-circuiting.
+    let empty-st = store-clear-errors raw-layout-store in
+    let base-pw-count = length-nat (store-pattern-warnings empty-st) in
+    let imported-div = case imports of
+          ElaborationImports (Ok loaded) _ _ _ _ _ _ _ -> imported-diverging (list/map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
+          other -> [] in
+    let (((core-errs, raw-copy-ctx), (rd-rows, div-rows, trm-errs)),
+         ((leg-c-store, law-observations, rewrites, repr-assumps),
+          ((pt-rows, todo-errs, rp-rows0, pat-errs0),
+           (conv-rows, conv-errs, retained-classes-ok, upg-errs),
+           (repr-lowered, finished-env)))) =
+          parBoth
+            (\() -> parBoth
+              (\() ->
+                case check-global-core-retaining tuning linked-kinds env instances datas core usage empty-st of
+                  (checked, context) ->
+                    let closed = check-data-closed datas checked
+                    in (store-errors closed, if store-error-count closed == 0 then context else None))
+              (\() ->
+                let productive-set = foldl (\acc d ->
+                      let nm = (d: CoreDefinition).name
+                      in if is-corec-name kinds nm then hash-map/insert-str nm () acc else acc) hash-map/empty core
+                    (rd, dv, trm-st) = check-termination-and-redundant-diverges-set tuning home ds productive-set imported-div [] datas core empty-st
+                in (rd, dv, store-errors trm-st)))
+            (\() -> parBoth
+              (\() ->
+                let layout-store = check-value-rules tuning word-bits ds datas core empty-st in
+                if store-error-count layout-store /= 0 then (layout-store, [], [], [])
+                else
+                  let sampler = LawSampling (LawEnvironment instances (env-body-context env) (core <> native-primitive-definitions env)) datas
+                      (source-laws, source-sampled) = check-law-instances classes linked-kinds families env sampler instances ds layout-store
+                  in if store-error-count source-sampled /= 0 then (source-sampled, source-laws, [], [])
+                  else
+                    let (imported-laws, done) = check-imported-instance-laws classes linked-kinds families env rows descriptions sampler instances source-sampled
+                        law-obs = source-laws <> imported-laws
+                    in if store-error-count done /= 0 then (done, law-obs, [], [])
+                    else
+                      let (rws, rewritten) = check-source-rewrites rw-cfg classes linked-kinds families env ds rows ds [] done
+                      in if store-error-count rewritten /= 0 then (rewritten, law-obs, rws, [])
+                      else
+                        let (r-assumps, repr-j-errs) = (case repr-specs of
+                              _ : _ -> verify-represent-justifications ds repr-specs
+                              [] -> ([], []))
+                        in (add-diagnostics repr-j-errs rewritten, law-obs, rws, r-assumps))
+              (\() ->
+                let raw-todos = collect-defs-proof-todos core <> collect-instances-proof-todos instances
+                    (pt, st-t) = check-proof-todos tuning home ds raw-todos empty-st
+                    (rp, st-p) = check-redundant-patterns tuning home ds empty-st
+                    local-inst-rows = list/map (\i -> let inst = (i: CoreInstance) in (inst.s, inst.name, inst.scheme)) instances
+                    (cv-rows, st-cv) = check-convert-coherence (tuning.jpl || module-has-jpl-profile ds) home ds datas (env-inventory env) local-inst-rows empty-st
+                    ret-classes = if retain then
+                      checked-imported-classes ordered-classes rows classes linked-kinds descriptions (reference-index (list/map (\r -> (r: CoreClass).name) descriptions))
+                      else []
+                    upg-errs = store-errors (check-upgrade-declarations linked-kinds env ds empty-st)
+                    repr-low = (case (retain, repr-specs) of
+                      (True, _ : _) -> lower-represent-program repr-specs core
+                      other -> (core, []))
+                    fin-env = if retain then finish-bindings empty-st env else []
+                in ((pt, store-errors st-t, rp, store-errors st-p),
+                    (cv-rows, store-errors st-cv, ret-classes, upg-errs),
+                    (repr-low, fin-env)))) in
+    let (finished, retained-copy-context) =
+          if store-error-count leg-c-store == 0 then
+            (add-diagnostics core-errs leg-c-store, raw-copy-ctx)
+          else (leg-c-store, None) in
+    let (proof-todo-rows, redundant-div-rows, divergence-rows, redundant-pat-rows, pat-store0) =
+          if store-error-count finished == 0 then
+            let (rp-rows, pat-errs) =
+                  if length-nat (store-pattern-warnings leg-c-store) == base-pw-count then (rp-rows0, pat-errs0)
+                  else
+                    let (rp, st-p) = check-redundant-patterns tuning home ds (store-clear-errors leg-c-store)
+                    in (rp, store-errors st-p)
+            in (pt-rows, rd-rows, div-rows, rp-rows, add-diagnostics (todo-errs <> trm-errs <> pat-errs) finished)
+          else ([], [], [], [], finished) in
+    let (convert-warn-rows, pat-store) =
+          if store-error-count pat-store0 == 0 then (conv-rows, add-diagnostics conv-errs pat-store0)
+          else ([], pat-store0) in
+    let retained-classes = (case (retain, store-error-count pat-store) of
+          (True, 0) -> retained-classes-ok
+          (True, other) -> descriptions
+          other -> []) in
+    let (temporal-rows, temporal-store) =
+          if store-error-count pat-store == 0 then
+            check-temporal-contracts home classes linked-kinds families env ds core datas instances pat-store
+          else ([], pat-store) in
+    let upgrade-store =
+          if store-error-count temporal-store == 0 then add-diagnostics upg-errs temporal-store
+          else temporal-store in
+    let (exports, export-store) =
+          if store-error-count upgrade-store == 0 then
+            checked-export-declarations word-bits datas ds ds classes linked-kinds core upgrade-store
+          else ([], upgrade-store) in
+    let (final-core, repr-sites) =
+          if retain && store-error-count export-store == 0 then repr-lowered
+          else (core, []) in
+    let encoded-repr-sites = list/map (\pair -> case pair of (u, k) -> ("#repr-site:" <> u, k)) repr-sites in
+    let encoded-repr-assumps = list/map (\pair -> case pair of (m, e) -> ("#repr-assump:" <> m, e)) repr-assumps in
+    let encoded-redundant-divs = list/map (\pair -> case pair of (m, msg) -> ("#redundant-diverges:" <> m, msg)) redundant-div-rows in
+    let encoded-redundant-pats = list/map (\pair -> case pair of (m, msg) -> ("#redundant-pattern:" <> m, msg)) (redundant-pat-rows <> convert-warn-rows) in
+    let encoded-divergence = list/map (\(name, stated) -> ("#may-diverge:" <> name, stated)) divergence-rows in
+    let all-proof-rows = proof-todo-rows <> encoded-repr-assumps <> encoded-repr-sites <> encoded-redundant-divs <> encoded-redundant-pats <> encoded-divergence in
+    let (mutation-laws, mutation-store) =
+          if retain && store-error-count export-store == 0 && bool/not (list/is-empty instances) then
+            retain-mutation-laws classes linked-kinds families env rows ds retained-classes instances export-store
+          else ([], export-store) in
+    let (closed-quotes, quote-store) =
+          if retain && store-error-count mutation-store == 0 then
+            retain-closed-quotations classes linked-kinds families env (store-intrinsic-origins mutation-store) [] mutation-store
+          else ([], mutation-store) in
+    let final-bindings =
+          if retain then
+            exports <> (if store-error-count quote-store == 0 || store-meta-unchanged empty-st quote-store then finished-env else finish-bindings quote-store env)
+          else total-pass-bindings env in
+    let elab = (if retain then
+          Elaboration (store-errors quote-store) final-bindings (contexts ds) final-core datas effects
+            (CoreClassContext classes retained-classes) instances unkinded law-observations rewrites temporal-rows (linked-kinds.family-context) all-proof-rows (store-proof-goals quote-store) (MutationState mutation-laws (normalized-intrinsic-origins quote-store) closed-quotes (case retained-copy-context of Some context -> [(list/map (\definition -> (definition: CoreDefinition).name) final-core, mutation-copy-context context)]; None -> [])) (tuning.target-profile)
+          else Elaboration (store-errors export-store) final-bindings [] core datas []
+            (CoreClassContext [] []) [] [] [] [] [] empty-family-context [] [] (MutationState [] [] [] []) (tuning.target-profile)) in
+    (elab, [], None)
+  else
+    let layout-store = case store-errors raw-layout-store of [] -> check-value-rules tuning word-bits ds datas core raw-layout-store; other -> raw-layout-store in
+    let sampler = LawSampling (LawEnvironment instances (env-body-context env) (core <> native-primitive-definitions env)) datas in
+    let (source-laws, source-sampled) = case store-errors layout-store of
+          [] -> check-law-instances classes linked-kinds families env sampler instances ds layout-store
+          other -> ([], layout-store) in
+    let (imported-laws, done) = case store-errors source-sampled of
+          [] -> check-imported-instance-laws classes linked-kinds families env rows descriptions sampler instances source-sampled
+          other -> ([], source-sampled) in
+    let law-observations = source-laws <> imported-laws in
+    let (rewrites, rewritten) = (case store-errors done of
+      [] -> check-source-rewrites rw-cfg classes linked-kinds families env ds rows ds [] done
+      other -> ([], done)) in
+    let (repr-assumps, repr-j-errs) = (case (store-errors rewritten, repr-specs) of
+      ([], _ : _) -> verify-represent-justifications ds repr-specs
+      other -> ([], [])) in
+    let repr-checked = add-diagnostics repr-j-errs rewritten in
+    let (finished, retained-copy-context) = (case store-errors repr-checked of
+      [] -> case check-global-core-retaining tuning linked-kinds env instances datas core usage repr-checked of
+        (checked, context) ->
+          let closed = check-data-closed datas checked in
+          (closed, if store-error-count closed == 0 then context else None)
+      other -> (repr-checked, None)) in
+    let (verified, spec-todos) = case specs of
+          first : more ->
+            if (case store-errors finished of [] -> True; other -> False) || store-collect-goals finished then
+              check-logical-declarations classes linked-kinds families env rows instances datas usage core specs finished
+            else (finished, [])
+          [] -> (finished, []) in
+    -- The canonical Core list already includes retained named theorems.
+    -- Replaying their registration log would emit each policy refusal twice.
+    let raw-todos = collect-defs-proof-todos core <> collect-instances-proof-todos instances <> spec-todos in
+    let imported-div = case imports of
+          ElaborationImports (Ok loaded) _ _ _ _ _ _ _ -> imported-diverging (list/map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
+          other -> [] in
+    let (proof-todo-rows, redundant-div-rows, divergence-rows, redundant-pat-rows, pat-store0) = case store-errors verified of
+          [] ->
+            if tuning.workers == 1 then
+              let (pt-rows, t-st) = check-proof-todos tuning home ds raw-todos verified
+                  (rd-rows, div-rows, trm-st) = check-termination-and-redundant-diverges tuning home ds (is-corec-name kinds) imported-div specs datas core t-st
+                  (rp-rows, p-st) = check-redundant-patterns tuning home ds trm-st
+              in (pt-rows, rd-rows, div-rows, rp-rows, p-st)
+            else
+              let empty-st = store-clear-errors verified
+                  productive-set = foldl (\acc d ->
+                    let nm = (d: CoreDefinition).name
+                    in if is-corec-name kinds nm then hash-map/insert-str nm () acc else acc) hash-map/empty core
+                  ((rd-rows, div-rows, trm-st), (pt-rows, todo-errs, rp-rows, pat-errs)) = parBoth
+                    (\() -> check-termination-and-redundant-diverges-set tuning home ds productive-set imported-div specs datas core empty-st)
+                    (\() ->
+                      let (pt, st-t) = check-proof-todos tuning home ds raw-todos empty-st
+                          (rp, st-p) = check-redundant-patterns tuning home ds empty-st
+                      in (pt, store-errors st-t, rp, store-errors st-p))
+                  merged-st = add-diagnostics (todo-errs <> store-errors trm-st <> pat-errs) verified
+              in (pt-rows, rd-rows, div-rows, rp-rows, merged-st)
+          other -> ([], [], [], [], verified) in
+    let (convert-warn-rows, pat-store) = case store-errors pat-store0 of
+          [] ->
+            let local-inst-rows = list/map (\i -> let inst = (i: CoreInstance) in (inst.s, inst.name, inst.scheme)) instances in
+            check-convert-coherence (tuning.jpl || module-has-jpl-profile ds) home ds datas (env-inventory env) local-inst-rows pat-store0
+          other -> ([], pat-store0) in
+    let retained-classes = (case (retain, store-error-count pat-store) of
+      (True, 0) -> checked-imported-classes ordered-classes rows classes linked-kinds descriptions (reference-index (list/map (\r -> (r: CoreClass).name) descriptions))
+      (True, other) -> descriptions
+      other -> []) in
+    let (temporal-rows, machine-reports, trace-result, temporal-store) = (case inspect-models of
+          True -> (case inspect-machine-declarations home classes linked-kinds families env ds core datas instances pat-store of
+            (reps, tres, mst) -> ([], reps, tres, mst))
+          False -> (case check-temporal-contracts home classes linked-kinds families env ds core datas instances pat-store of
+            (trows, tst) -> (trows, [], None, tst))) in
+    let upgrade-store = case (inspect-models, store-errors temporal-store) of
+          (False, []) -> check-upgrade-declarations linked-kinds env ds temporal-store
+          other -> temporal-store in
+    -- Checked Core retains contextual phantom regions. Source provenance retains
+    -- the defining header, so a later value signature cannot rewrite an export.
+    let (exports, export-store) = case store-errors upgrade-store of
+          [] -> checked-export-declarations word-bits datas ds ds classes linked-kinds core upgrade-store
+          other -> ([], upgrade-store) in
+    let (final-core, repr-sites) = (case (retain, store-errors export-store, repr-specs) of
+      (True, [], _ : _) -> lower-represent-program repr-specs core
+      other -> (core, [])) in
+    let encoded-repr-sites = list/map (\pair -> case pair of (u, k) -> ("#repr-site:" <> u, k)) repr-sites in
+    let encoded-repr-assumps = list/map (\pair -> case pair of (m, e) -> ("#repr-assump:" <> m, e)) repr-assumps in
+    let encoded-redundant-divs = list/map (\pair -> case pair of (m, msg) -> ("#redundant-diverges:" <> m, msg)) redundant-div-rows in
+    let encoded-redundant-pats = list/map (\pair -> case pair of (m, msg) -> ("#redundant-pattern:" <> m, msg)) (redundant-pat-rows <> convert-warn-rows) in
+    let encoded-divergence = list/map (\(name, stated) -> ("#may-diverge:" <> name, stated)) divergence-rows in
+    let all-proof-rows = proof-todo-rows <> encoded-repr-assumps <> encoded-repr-sites <> encoded-redundant-divs <> encoded-redundant-pats <> encoded-divergence in
+    let (mutation-laws, mutation-store) = if retain && store-error-count export-store == 0 then
+          retain-mutation-laws classes linked-kinds families env rows ds retained-classes instances export-store
+          else ([], export-store) in
+    let (closed-quotes, quote-store) = if retain && store-error-count mutation-store == 0 then
+          retain-closed-quotations classes linked-kinds families env (store-intrinsic-origins mutation-store) [] mutation-store
+          else ([], mutation-store) in
+    let elab = (if retain then
+          Elaboration (store-errors quote-store) (exports <> finish-bindings quote-store env) (contexts ds) final-core datas effects
+            (CoreClassContext classes retained-classes) instances unkinded law-observations rewrites temporal-rows (linked-kinds.family-context) all-proof-rows (store-proof-goals quote-store) (MutationState mutation-laws (normalized-intrinsic-origins quote-store) closed-quotes (case retained-copy-context of Some context -> [(list/map (\definition -> (definition: CoreDefinition).name) final-core, mutation-copy-context context)]; None -> [])) (tuning.target-profile)
+          else Elaboration (store-errors export-store) (total-pass-bindings env) [] core datas []
+            (CoreClassContext [] []) [] [] [] [] [] empty-family-context [] [] (MutationState [] [] [] []) (tuning.target-profile)) in
+    (elab, machine-reports, trace-result)
 
 -- The total pass uses the body bindings, Core, data and refusal status.
 -- Foreign exports and ordinary bindings supply no defining bodies.

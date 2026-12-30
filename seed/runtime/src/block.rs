@@ -314,6 +314,14 @@ pub unsafe fn allocate_ctor(size: usize, field: u32, zeroed: bool) -> *mut u8 {
 pub unsafe fn allocate_ctor_fixed<const PAYLOAD: usize>(field: u32) -> *mut u8 {
     let hdr = header(RC_FRESH, KIND_CTOR, field);
     let total = PAYLOAD + HEADER_BYTES;
+    if crate::arena::is_active() {
+        let has_counted = shape_field_mask(field) != 0;
+        if let Some(p) = unsafe { crate::arena::serve_fast(total, HEADER_BYTES, has_counted) } {
+            unsafe { write_header(p, crate::arena::arena_header(KIND_CTOR, field)) };
+            crate::alloc_kinds::note_arena(KIND_CTOR, total);
+            return p;
+        }
+    }
     if let Some(base) = unsafe { crate::heap::alloc_block_fast_small(total, hdr) } {
         let p = unsafe { base.add(HEADER_BYTES) };
         unsafe { write_header(p, hdr) };

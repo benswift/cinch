@@ -931,6 +931,36 @@ impl Drop for ReleaseBatch<'_> {
     }
 }
 
+/// Local stack capacity for [`release_graph`]'s fast path before spilling
+/// deeper subtrees to O(1)-stack pointer reversal.
+const RELEASE_STACK: usize = 64;
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dispose_inline_shaped_block(
+    p: *mut u8,
+    h: u64,
+    debug: bool,
+    local: Option<&crate::small::Heap>,
+    local_ptr: *const crate::small::Heap,
+    fast_free: bool,
+    range_base: usize,
+    range_len: usize,
+    batch: &mut crate::small::RemoteBatch,
+    stats: &mut ReleaseBatch<'_>,
+) {
+    if fast_free {
+        let base = unsafe { p.sub(block::HEADER_BYTES) };
+        if (base as usize).wrapping_sub(range_base) < range_len {
+            let sz = unsafe { crate::small::free_small_counted(base, local_ptr, batch) };
+            stats.blocks += 1;
+            stats.bytes += sz;
+            return;
+        }
+    }
+    unsafe { dispose(p, h, debug, local) };
+}
+
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn dispose_graph_block(
@@ -961,8 +991,10 @@ unsafe fn dispose_graph_block(
 /// header is `h`: free `root` and every block only it kept alive, children
 /// before parents, slots in reverse order.
 ///
-/// Leaf children are disposed inline without parking `cur`, avoiding two
-/// header writes, a slot write, and a rescan per leaf child.
+/// Uses a fixed 64-entry L1-hot local stack for inline-shaped parents (zero
+/// pointer-reversal writes/re-reads/re-masks for depth <= 64) with seamless
+/// O(1)-stack pointer-reversal fallback beyond depth 64 or across non-inline
+/// blocks. Leaf children are disposed inline without parking `cur`.
 ///
 /// # Safety
 ///
@@ -983,6 +1015,8 @@ unsafe fn release_graph(
     // per-walk freed-block/byte tally. Counts, finalizers and local reuse
     // retain the walk's normal order.
     let fast_free = !debug && !recording_disposal_order() && crate::heap::fast_free_enabled();
+    let tail_free = !debug && !recording_disposal_order();
+    let forward = release_forward(tail_free);
     let (range_base, range_len) = crate::small::range_snapshot();
     let local_ptr = local.map_or(std::ptr::null(), |hp| hp as *const crate::small::Heap);
     let mut batch = crate::small::RemoteBatch::default();
@@ -991,25 +1025,31 @@ unsafe fn release_graph(
         blocks: 0,
         bytes: 0,
     };
+    let mut stack = [std::mem::MaybeUninit::<(*mut u8, u64, u64)>::uninit(); RELEASE_STACK];
+    let mut sp: usize = 0;
     let mut cur = root;
+    let mut cur_mask = unsafe { block::inline_tobj_mask(cur, h) };
     let mut parent: *mut u8 = std::ptr::null_mut();
-    // The slots of `cur` still to visit, or `None` on a fresh visit.
+    // The slots of `cur` still to visit (non-inline path only), or `None` on a fresh visit.
     let mut resume: Option<usize> = None;
     'outer: loop {
-        let mut child: Option<(*mut u8, u64)> = None;
-        if let Some(mut mask) = unsafe { block::inline_tobj_mask(cur, h) } {
+        if let Some(mut mask) = cur_mask {
             // Fast path for inline shaped blocks (`CTOR`, `CLOSURE`, `DICT`
             // with `!shape_escaped`): walk the 1-bit counted-slot mask directly
-            // without SWAR `counted_codes` expansion, and test `mask == 0` for
-            // tail-free descent.
-            if let Some(limit) = resume.take() {
-                if limit < 64 {
-                    mask &= (1u64 << limit) - 1;
-                }
-            }
+            // without SWAR `counted_codes` expansion. When no finalizers exist,
+            // scan low-to-high so recursive tails (`Cons.tail`, `JObj.rest`,
+            // `JArr.rest`, `UArg.rest`) visit LAST with `mask == 0` and trigger
+            // tail-free descent on 100% of spine cells.
             while mask != 0 {
-                let at = 63 - mask.leading_zeros() as usize;
-                mask ^= 1u64 << at;
+                let at = if forward {
+                    let tz = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    tz
+                } else {
+                    let lz = 63 - mask.leading_zeros() as usize;
+                    mask ^= 1u64 << lz;
+                    lz
+                };
                 let slot = unsafe { cur.cast::<i64>().add(at) };
                 let w = unsafe { slot.read() };
                 if !is_block_word(w) {
@@ -1036,6 +1076,51 @@ unsafe fn release_graph(
                     _ => unsafe { take_atomic(c) },
                 };
                 if let Some(ch) = dying {
+                    if let Some(cm) = unsafe { block::inline_tobj_mask(c, ch) } {
+                        if cm == 0 {
+                            unsafe {
+                                dispose_inline_shaped_block(
+                                    c, ch, debug, local, local_ptr, fast_free, range_base,
+                                    range_len, &mut batch, &mut stats,
+                                )
+                            };
+                            continue;
+                        }
+                        if tail_free && mask == 0 {
+                            unsafe {
+                                dispose_inline_shaped_block(
+                                    cur, h, debug, local, local_ptr, fast_free, range_base,
+                                    range_len, &mut batch, &mut stats,
+                                )
+                            };
+                            cur = c;
+                            h = ch;
+                            cur_mask = Some(cm);
+                            continue 'outer;
+                        }
+                        if parent.is_null() && sp < RELEASE_STACK {
+                            stack[sp].write((cur, h, mask));
+                            sp += 1;
+                            cur = c;
+                            h = ch;
+                            cur_mask = Some(cm);
+                            continue 'outer;
+                        }
+                        let parked = with_rc(h, at as i64);
+                        debug_assert_eq!(
+                            parked,
+                            block::header(at as i64, block::kind(h), block::layout(h))
+                        );
+                        unsafe {
+                            block::write_header(cur, parked);
+                            slot.write(parent as usize as i64);
+                        }
+                        parent = cur;
+                        cur = c;
+                        h = ch;
+                        cur_mask = Some(cm);
+                        continue 'outer;
+                    }
                     if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
                         unsafe {
                             dispose_graph_block(
@@ -1048,15 +1133,26 @@ unsafe fn release_graph(
                     if !live_kind(block::kind(ch)) {
                         corrupt();
                     }
-                    if !debug && !recording_disposal_order() && mask == 0 {
+                    if tail_free && mask == 0 {
                         unsafe {
-                            dispose_graph_block(
+                            dispose_inline_shaped_block(
                                 cur, h, debug, local, local_ptr, fast_free, range_base, range_len,
                                 &mut batch, &mut stats,
                             )
                         };
                         cur = c;
                         h = ch;
+                        cur_mask = None;
+                        resume = None;
+                        continue 'outer;
+                    }
+                    if parent.is_null() && sp < RELEASE_STACK {
+                        stack[sp].write((cur, h, mask));
+                        sp += 1;
+                        cur = c;
+                        h = ch;
+                        cur_mask = None;
+                        resume = None;
                         continue 'outer;
                     }
                     let parked = with_rc(h, at as i64);
@@ -1068,10 +1164,20 @@ unsafe fn release_graph(
                         block::write_header(cur, parked);
                         slot.write(parent as usize as i64);
                     }
-                    child = Some((c, ch));
-                    break;
+                    parent = cur;
+                    cur = c;
+                    h = ch;
+                    cur_mask = None;
+                    resume = None;
+                    continue 'outer;
                 }
             }
+            unsafe {
+                dispose_inline_shaped_block(
+                    cur, h, debug, local, local_ptr, fast_free, range_base, range_len, &mut batch,
+                    &mut stats,
+                )
+            };
         } else {
             let scan = unsafe { Scan::of(cur, h) };
             let mut next = resume.take().unwrap_or_else(|| scan.words());
@@ -1118,25 +1224,37 @@ unsafe fn release_graph(
                     _ => unsafe { take_atomic(c) },
                 };
                 if let Some(ch) = dying {
-                    if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
-                        // Leaf child: dispose directly without parking `cur`.
+                    let child_mask = unsafe { block::inline_tobj_mask(c, ch) };
+                    if child_mask == Some(0) {
                         unsafe {
-                            dispose_graph_block(
+                            dispose_inline_shaped_block(
                                 c, ch, debug, local, local_ptr, fast_free, range_base, range_len,
                                 &mut batch, &mut stats,
                             )
                         };
                         continue;
                     }
-                    if !live_kind(block::kind(ch)) {
-                        corrupt();
+                    if child_mask.is_none() {
+                        if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
+                            // Leaf child: dispose directly without parking `cur`.
+                            unsafe {
+                                dispose_graph_block(
+                                    c, ch, debug, local, local_ptr, fast_free, range_base,
+                                    range_len, &mut batch, &mut stats,
+                                )
+                            };
+                            continue;
+                        }
+                        if !live_kind(block::kind(ch)) {
+                            corrupt();
+                        }
                     }
                     // Tail-free: when `cur` has no remaining counted fields below
                     // `at`, dispose `cur` immediately and descend into `c` without
                     // parking `cur` or writing `parent` (single forward pass on
                     // lists and right-leaning spines). Disabled under `RC_DEBUG`
                     // and when test-only disposal-order logging (`freed_by`) is active.
-                    if !debug && !recording_disposal_order() && scan.counted_below(at).is_none() {
+                    if tail_free && scan.counted_below(at).is_none() {
                         unsafe {
                             dispose_graph_block(
                                 cur, h, debug, local, local_ptr, fast_free, range_base, range_len,
@@ -1145,6 +1263,8 @@ unsafe fn release_graph(
                         };
                         cur = c;
                         h = ch;
+                        cur_mask = child_mask;
+                        resume = None;
                         continue 'outer;
                     }
                     // `c` dies and may have children: park `cur` (its cursor in
@@ -1158,33 +1278,53 @@ unsafe fn release_graph(
                         block::write_header(cur, parked);
                         slot.write(parent as usize as i64);
                     }
-                    child = Some((c, ch));
-                    break;
+                    parent = cur;
+                    cur = c;
+                    h = ch;
+                    cur_mask = child_mask;
+                    resume = None;
+                    continue 'outer;
                 }
             }
+            unsafe {
+                dispose_graph_block(
+                    cur, h, debug, local, local_ptr, fast_free, range_base, range_len, &mut batch,
+                    &mut stats,
+                )
+            };
         }
-        if let Some((c, ch)) = child {
-            parent = cur;
-            cur = c;
-            h = ch;
-            continue;
-        }
-        unsafe {
-            dispose_graph_block(
-                cur, h, debug, local, local_ptr, fast_free, range_base, range_len,
-                &mut batch, &mut stats,
-            )
-        };
-        if parent.is_null() {
+        if !parent.is_null() {
+            // Return to the pointer-reversed parent: its cursor names the slot
+            // holding its own parent link.
+            cur = parent;
+            h = unsafe { block::read_header(cur) };
+            let at = block::rc(h) as usize;
+            parent = unsafe { cur.cast::<i64>().add(at).read() } as usize as *mut u8;
+            if let Some(mut m) = unsafe { block::inline_tobj_mask(cur, h) } {
+                if forward {
+                    if at + 1 < 64 {
+                        m &= !((1u64 << (at + 1)) - 1);
+                    } else {
+                        m = 0;
+                    }
+                } else if at < 64 {
+                    m &= (1u64 << at) - 1;
+                }
+                cur_mask = Some(m);
+            } else {
+                cur_mask = None;
+                resume = Some(at);
+            }
+        } else if sp > 0 {
+            sp -= 1;
+            // SAFETY: `stack[0..sp]` was written before `sp` was incremented.
+            let (p_cur, p_h, p_mask) = unsafe { stack[sp].assume_init() };
+            cur = p_cur;
+            h = p_h;
+            cur_mask = Some(p_mask);
+        } else {
             return;
         }
-        // Return to the parent: its cursor names the slot holding its own
-        // parent link.
-        cur = parent;
-        h = unsafe { block::read_header(cur) };
-        let at = block::rc(h) as usize;
-        parent = unsafe { cur.cast::<i64>().add(at).read() } as usize as *mut u8;
-        resume = Some(at);
     }
 }
 
@@ -1247,6 +1387,9 @@ thread_local! {
     /// The blocks this thread's releases freed, in order, while a test
     /// records them.
     static FREE_LOG: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+    /// Optional per-thread override for `release_graph` low-to-high traversal
+    /// so unit tests exercise both forward and reverse modes deterministically.
+    static FORCE_RELEASE_FORWARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -1259,6 +1402,436 @@ fn recording_disposal_order() -> bool {
 #[inline(always)]
 const fn recording_disposal_order() -> bool {
     false
+}
+
+#[inline(always)]
+fn release_forward(tail_free: bool) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FORCE_RELEASE_FORWARD.with(std::cell::Cell::get) {
+        return forced;
+    }
+    tail_free && !crate::finalized::has_finalizers()
+}
+
+// ===========================================================================
+// Read-only graph pin pool (`cinch_pin_pool_*`)
+// ===========================================================================
+
+/// High-byte handle tags distinguishing encoded [`PinPool`] handles (pin mode
+/// vs protect mode) from GPU device context IDs (`>= 1`), error codes (`-1..-64`),
+/// and `0`.
+const PIN_POOL_MAGIC_MASK: u64 = 0xFF00_0000_0000_0000;
+const PIN_POOL_MAGIC_TAG: u64 = 0xA500_0000_0000_0000;
+const PIN_POOL_PROTECT_TAG: u64 = 0xA600_0000_0000_0000;
+
+/// Maximum initial `Vec` capacity accepted from `cap_hint` in [`cinch_pin_pool_new`].
+const PIN_POOL_MAX_HINT: usize = 1 << 20;
+
+/// Cached `CINCH_PIN_POOL` toggle: `0` unread, `1` enabled (default), `2` disabled (`=0`).
+static PIN_POOL_ENABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+fn pin_pool_enabled() -> bool {
+    match PIN_POOL_ENABLED.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let off = crate::heap::env_bytes(c"CINCH_PIN_POOL") == Some(b"0");
+            PIN_POOL_ENABLED.store(if off { 2 } else { 1 }, Ordering::Relaxed);
+            !off
+        }
+    }
+}
+
+/// Session- or request-scoped owner of immutable heap graphs pinned to `RC_IMMORTAL` (`0`).
+///
+/// Pinned blocks become zero-write no-ops for `cinch_dup`, `cinch_drop`, and
+/// `cinch_mark_mt` across all threads, eliminating cross-core `lock xadd`
+/// contention on long-lived read-only graphs while preserving exact
+/// `CINCH_LEAK_CHECK=1` (`leaked=0`) and `CINCH_RC_DEBUG=1` soundness when
+/// [`cinch_pin_pool_destroy`] runs after all references have ended.
+struct PinPool {
+    /// Every mortal heap block whose header `rc` was transitioned to `RC_IMMORTAL`
+    /// by this pool (each block recorded exactly once).
+    blocks: Vec<*mut u8>,
+    /// Counted references owned by pinned blocks pointing to non-pinnable
+    /// (mutable, synchronization, finalized, or protected) mortal blocks. Each
+    /// edge is recorded once and released via `cinch_drop` at [`cinch_pin_pool_destroy`].
+    unpinned_refs: Vec<i64>,
+    /// Optional set of caller-owned mortal block addresses (e.g. `TargetProfile`,
+    /// `CompileTuning`, `ServeObjectRequest`) that must NEVER be pinned into a
+    /// shorter-lived per-request pool; treated identically to non-pinnable kinds.
+    protected: std::collections::HashSet<usize>,
+}
+
+#[inline]
+fn encode_pin_pool(ptr: *mut PinPool) -> i64 {
+    let addr = ptr as usize as u64;
+    if (addr & PIN_POOL_MAGIC_MASK) != 0 {
+        crate::abi::panic_exit(b"compiler bug: pin pool pointer collides with handle tag");
+    }
+    (addr | PIN_POOL_MAGIC_TAG) as i64
+}
+
+/// Whether `handle` is an encoded [`PinPool`] handle created by [`cinch_pin_pool_new`].
+#[inline(always)]
+pub(crate) fn is_pin_pool_handle(handle: i64) -> bool {
+    ((handle as u64) & PIN_POOL_MAGIC_MASK) == PIN_POOL_MAGIC_TAG
+}
+
+/// Whether `handle` is an encoded protect-mode [`PinPool`] handle created by
+/// [`cinch_pin_pool_protect_handle`].
+#[inline(always)]
+pub(crate) fn is_pin_protect_handle(handle: i64) -> bool {
+    ((handle as u64) & PIN_POOL_MAGIC_MASK) == PIN_POOL_PROTECT_TAG
+}
+
+#[inline]
+fn decode_pin_pool(handle: i64) -> *mut PinPool {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    if is_pin_pool_handle(handle) || is_pin_protect_handle(handle) {
+        ((handle as u64) & !PIN_POOL_MAGIC_MASK) as usize as *mut PinPool
+    } else if handle > 0 {
+        handle as usize as *mut PinPool
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+/// Whether blocks of kind `k` are immutable and safe to pin as `RC_IMMORTAL`.
+///
+/// Mutable cells (`KIND_MEMO`, `KIND_KNOT`, `KIND_TVAR`), synchronization
+/// primitives (`KIND_MVAR`, `KIND_ATOMIC`, `KIND_RWLOCK`, `KIND_CHANNEL`,
+/// `KIND_SELECT`), and finalized boxes (`KIND_FINALIZED`) stay on normal RC.
+#[inline(always)]
+fn is_pinnable_kind(k: u8) -> bool {
+    matches!(
+        k,
+        block::KIND_CTOR
+            | block::KIND_CLOSURE
+            | block::KIND_DICT
+            | block::KIND_NAT
+            | block::KIND_INT
+            | block::KIND_BYTES
+            | block::KIND_CODE
+            | block::KIND_BOXED_SCALAR
+            | block::KIND_RAW
+            | block::KIND_ARRAY
+            | block::KIND_TENSOR
+            | block::KIND_COLUMNAR
+            | block::KIND_BYTES_MAPPED
+            | block::KIND_BYTES_VIEW
+    )
+}
+
+/// Create a new read-only graph pin pool with optional initial block capacity
+/// hint `cap_hint`. Returns an opaque handle (or `0` when `CINCH_PIN_POOL=0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_pin_pool_new(cap_hint: i64) -> i64 {
+    if !pin_pool_enabled() {
+        return 0;
+    }
+    let cap = if cap_hint <= 0 {
+        0
+    } else {
+        (cap_hint as usize).min(PIN_POOL_MAX_HINT)
+    };
+    let pool = Box::new(PinPool {
+        blocks: Vec::with_capacity(cap),
+        unpinned_refs: Vec::new(),
+        protected: std::collections::HashSet::new(),
+    });
+    encode_pin_pool(Box::into_raw(pool))
+}
+
+/// Convert a live [`cinch_pin_pool_new`] handle into its protect-mode handle
+/// for [`cinch_device_upload_array`] dispatch (`0` stays `0`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_pin_pool_protect_handle(pool: i64) -> i64 {
+    if pool == 0 {
+        return 0;
+    }
+    let ptr = decode_pin_pool(pool);
+    if ptr.is_null() {
+        return 0;
+    }
+    ((ptr as usize as u64) | PIN_POOL_PROTECT_TAG) as i64
+}
+
+/// IO sequencing barrier for polymorphic pin/protect calls (`serve-object.cinch`),
+/// returning `count` unchanged so pure-expression simplification cannot elide
+/// or reorder pinning past [`cinch_pin_pool_destroy`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_pin_pool_commit(_pool: i64, count: i64) -> i64 {
+    count
+}
+
+/// Record every mortal heap block reachable from `root` in `pool`'s protected
+/// set so subsequent [`cinch_pin_graph`] calls leave those blocks on normal RC
+/// (recording any edges from pinned parents in `unpinned_refs`). Skips
+/// `RC_IMMORTAL` blocks in O(1). Returns the number of newly protected blocks.
+///
+/// # Safety
+///
+/// `pool` is `0` or a live pin pool handle, and `root` is `0`, an immediate,
+/// or a live block word.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_pin_pool_protect(pool: i64, root: i64) -> i64 {
+    let pool_ptr = decode_pin_pool(pool);
+    if pool_ptr.is_null() || !is_block_word(root) {
+        return 0;
+    }
+    let pool = unsafe { &mut *pool_ptr };
+    let debug = crate::heap::rc_debug();
+    let mut worklist: Vec<(*const u8, u64)> = Vec::new();
+    let mut count: i64 = 0;
+
+    #[inline(always)]
+    unsafe fn mark_protected(
+        pool: &mut PinPool,
+        worklist: &mut Vec<(*const u8, u64)>,
+        count: &mut i64,
+        word: i64,
+        debug: bool,
+    ) {
+        if !is_block_word(word) {
+            return;
+        }
+        let raw = untag_block(word);
+        let p = raw as usize as *const u8;
+        let h = unsafe { block::read_header(p) };
+        if debug {
+            check(raw, h);
+        } else if !live_kind(block::kind(h)) {
+            corrupt();
+        }
+        let rc = block::rc(h);
+        if rc == block::RC_IMMORTAL || rc == block::RC_FRAME || rc == block::RC_FRAME_RELEASED {
+            return;
+        }
+        if !pool.protected.insert(p as usize) {
+            return;
+        }
+        *count += 1;
+        if !unsafe { is_leaf_block(p, h) } {
+            worklist.push((p, h));
+        }
+    }
+
+    unsafe { mark_protected(pool, &mut worklist, &mut count, root, debug) };
+    while let Some((cur, ch)) = worklist.pop() {
+        if let Some(mut mask) = unsafe { block::inline_tobj_mask(cur, ch) } {
+            while mask != 0 {
+                let at = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let w = unsafe { cur.cast::<i64>().add(at).read() };
+                unsafe { mark_protected(pool, &mut worklist, &mut count, w, debug) };
+            }
+        } else {
+            let scan = unsafe { Scan::of(cur, ch) };
+            let mut next = 0usize;
+            while let Some((at, _)) = scan.counted_from(next) {
+                next = at + 1;
+                let w = unsafe { cur.cast::<i64>().add(at).read() };
+                unsafe { mark_protected(pool, &mut worklist, &mut count, w, debug) };
+            }
+        }
+    }
+    count
+}
+
+/// Iteratively walk every reachable mortal immutable heap block from `root`
+/// (positive OR negative RC), transition its header `rc` to `RC_IMMORTAL` (`0`)
+/// preserving `kind` and `layout`, record it once in `pool`, and return the
+/// number of newly pinned blocks.
+///
+/// # Safety
+///
+/// * `pool` is `0` or a live handle returned by [`cinch_pin_pool_new`] and not
+///   yet passed to [`cinch_pin_pool_destroy`].
+/// * `root` is `0`, an immediate, or a live block word.
+/// * No other thread is concurrently mutating headers of blocks reachable from
+///   `root`, and no value that outlives [`cinch_pin_pool_destroy`] may retain
+///   a reference to any block pinned into `pool`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_pin_graph(pool: i64, root: i64) -> i64 {
+    let pool_ptr = decode_pin_pool(pool);
+    if pool_ptr.is_null() || !is_block_word(root) {
+        return 0;
+    }
+    let pool = unsafe { &mut *pool_ptr };
+    let debug = crate::heap::rc_debug();
+    let has_protected = !pool.protected.is_empty();
+    let mut worklist: Vec<(*mut u8, u64)> = Vec::new();
+    let mut pinned: i64 = 0;
+
+    #[inline(always)]
+    unsafe fn visit_word(
+        pool: &mut PinPool,
+        worklist: &mut Vec<(*mut u8, u64)>,
+        pinned: &mut i64,
+        word: i64,
+        from_pinned_parent: bool,
+        has_protected: bool,
+        debug: bool,
+    ) {
+        if !is_block_word(word) {
+            return;
+        }
+        let raw = untag_block(word);
+        let p = raw as usize as *mut u8;
+        let h = unsafe { block::read_header(p) };
+        if debug {
+            check(raw, h);
+        } else if !live_kind(block::kind(h)) {
+            corrupt();
+        }
+        let rc = block::rc(h);
+        if rc == block::RC_IMMORTAL || rc == block::RC_FRAME || rc == block::RC_FRAME_RELEASED {
+            return;
+        }
+        let k = block::kind(h);
+        if !is_pinnable_kind(k) || (has_protected && pool.protected.contains(&(p as usize))) {
+            if from_pinned_parent {
+                pool.unpinned_refs.push(raw);
+            }
+            return;
+        }
+        #[cfg(test)]
+        if k == block::KIND_ARRAY {
+            crate::cycle::retire_array(p as usize);
+        }
+        let pinned_h = with_rc(h, block::RC_IMMORTAL);
+        debug_assert_eq!(pinned_h, block::header(block::RC_IMMORTAL, k, block::layout(h)));
+        unsafe { block::header_cell(p).store(pinned_h, Ordering::Release) };
+        pool.blocks.push(p);
+        *pinned += 1;
+        if !unsafe { is_leaf_block(p, pinned_h) } {
+            worklist.push((p, pinned_h));
+        }
+    }
+
+    unsafe { visit_word(pool, &mut worklist, &mut pinned, root, false, has_protected, debug) };
+    while let Some((cur, ch)) = worklist.pop() {
+        if let Some(mut mask) = unsafe { block::inline_tobj_mask(cur, ch) } {
+            while mask != 0 {
+                let at = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let w = unsafe { cur.cast::<i64>().add(at).read() };
+                unsafe {
+                    visit_word(pool, &mut worklist, &mut pinned, w, true, has_protected, debug)
+                };
+            }
+        } else {
+            let scan = unsafe { Scan::of(cur, ch) };
+            let mut next = 0usize;
+            while let Some((at, _)) = scan.counted_from(next) {
+                next = at + 1;
+                let w = unsafe { cur.cast::<i64>().add(at).read() };
+                unsafe {
+                    visit_word(pool, &mut worklist, &mut pinned, w, true, has_protected, debug)
+                };
+            }
+        }
+    }
+    pinned
+}
+
+/// Pin every counted element of `arr` (`KIND_ARRAY`) into `pool`, leaving `arr`
+/// itself mortal so the caller's temporary wrapper array is freed immediately.
+///
+/// # Safety
+///
+/// `pool` is a valid pin pool handle (or `0`) and `arr` is a live `KIND_ARRAY`
+/// word.
+pub(crate) unsafe fn pin_array_elements(pool: i64, arr: i64) -> i64 {
+    if pool == 0 || !is_block_word(arr) {
+        return 0;
+    }
+    let raw = untag_block(arr);
+    let p = raw as usize as *const u8;
+    let h = unsafe { block::read_header(p) };
+    if block::kind(h) != block::KIND_ARRAY {
+        return 0;
+    }
+    let scan = unsafe { Scan::of(p, h) };
+    let mut total: i64 = 0;
+    let mut next = 0usize;
+    while let Some((at, _)) = scan.counted_from(next) {
+        next = at + 1;
+        let elem = unsafe { p.cast::<i64>().add(at).read() };
+        total = total.wrapping_add(unsafe { cinch_pin_graph(pool, elem) });
+    }
+    total
+}
+
+/// Protect every counted element of `arr` (`KIND_ARRAY`) in `pool` so
+/// subsequent [`cinch_pin_graph`] calls leave those subgraphs on normal RC.
+///
+/// # Safety
+///
+/// `pool` is a valid protect-mode pin pool handle (or `0`) and `arr` is a live
+/// `KIND_ARRAY` word.
+pub(crate) unsafe fn protect_array_elements(pool: i64, arr: i64) -> i64 {
+    if pool == 0 || !is_block_word(arr) {
+        return 0;
+    }
+    let raw = untag_block(arr);
+    let p = raw as usize as *const u8;
+    let h = unsafe { block::read_header(p) };
+    if block::kind(h) != block::KIND_ARRAY {
+        return 0;
+    }
+    let scan = unsafe { Scan::of(p, h) };
+    let mut total: i64 = 0;
+    let mut next = 0usize;
+    while let Some((at, _)) = scan.counted_from(next) {
+        next = at + 1;
+        let elem = unsafe { p.cast::<i64>().add(at).read() };
+        total = total.wrapping_add(unsafe { cinch_pin_pool_protect(pool, elem) });
+    }
+    total
+}
+
+/// Destroy `pool`, releasing every recorded reference to non-pinnable mortal
+/// children and shallowly freeing every pinned block (including external
+/// Rust-owned payloads for `BYTES`, `BYTES_MAPPED`, `NAT`, `INT`) so
+/// `LIVE_BLOCKS` returns cleanly to zero and `CINCH_RC_DEBUG=1` poisons each
+/// freed block. Returns the number of pinned blocks freed.
+///
+/// # Safety
+///
+/// * `pool` is `0` or a live handle returned by [`cinch_pin_pool_new`] that
+///   has not yet been destroyed.
+/// * Every reference to any block pinned in `pool` is dead and will never be
+///   dereferenced or dropped after this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_pin_pool_destroy(pool: i64) -> i64 {
+    let pool_ptr = decode_pin_pool(pool);
+    if pool_ptr.is_null() {
+        return 0;
+    }
+    let pool = unsafe { Box::from_raw(pool_ptr) };
+    // Drop non-pinnable child references FIRST while pinned blocks are still
+    // intact (e.g., in case a finalized/memo/mvar child drops a pinned block).
+    for w in pool.unpinned_refs {
+        unsafe { cinch_drop(w) };
+    }
+    let debug = crate::heap::rc_debug();
+    let local = crate::small::local();
+    let freed = pool.blocks.len() as i64;
+    for p in pool.blocks.into_iter().rev() {
+        let h = unsafe { block::read_header(p) };
+        let live_h = with_rc(h, block::RC_FRESH);
+        let k = block::kind(live_h);
+        unsafe {
+            crate::abi::drop_box_payload(p, k);
+            block::free_in(p, live_h, debug, local);
+        }
+    }
+    freed
 }
 
 /// The leak check at program exit: under `CINCH_LEAK_CHECK=1`, write
@@ -2191,5 +2764,397 @@ mod tests {
         }
         let freed = freed_by(|| unsafe { cinch_drop_mt(cur) });
         assert_eq!(freed.len(), nodes.len());
+    }
+
+    #[test]
+    fn pin_pool_dag_array_bytes_nat_int_and_live_blocks_zero() {
+        let base_live = crate::heap::local_live_blocks();
+        let pool = unsafe { cinch_pin_pool_new(64) };
+        assert_ne!(pool, 0);
+        assert!(is_pin_pool_handle(pool));
+
+        // Build a rich shared DAG covering CTOR, ARRAY (counted + raw), BYTES
+        // (inline + external heap), BYTES_VIEW, NAT bignum, INT bignum,
+        // BOXED_SCALAR, RAW, CLOSURE, DICT, negative-RC marked node, and a
+        // non-pinnable KIND_KNOT child that must remain mortal and not leak.
+        let big_nat = unsafe {
+            crate::abi::cinch_nat_add(
+                crate::abi::cinch_nat_from_i64(i64::MAX),
+                crate::abi::cinch_nat_from_i64(1),
+            )
+        };
+        assert!(is_block_word(big_nat), "big_nat must be heap-boxed KIND_NAT");
+        let min_int = crate::abi::cinch_int_from_i64(i64::MIN);
+        let big_int = unsafe {
+            crate::abi::cinch_int_sub(min_int, crate::abi::cinch_int_from_i64(1))
+        };
+        unsafe { cinch_drop(min_int) };
+        assert!(is_block_word(big_int), "big_int must be heap-boxed KIND_INT");
+
+        // External-backing Bytes (> inline threshold) + BytesView pointing to it.
+        let ext_bytes = {
+            let b = crate::bytes::Bytes::from(vec![0x42u8; 256]);
+            block::allocate_value(block::KIND_BYTES, block::RC_FRESH, b) as usize as i64
+        };
+        let bytes_view = unsafe {
+            let slice = std::slice::from_raw_parts((*((ext_bytes as usize) as *const crate::bytes::Bytes)).data, 16);
+            let view = crate::bytes::ByteView::new(slice, ext_bytes);
+            block::allocate_value(block::KIND_BYTES_VIEW, block::RC_FRESH, view) as usize as i64
+        };
+        // Inline-backing Bytes.
+        let inline_bytes = unsafe { crate::abi::cinch_bytes_new(crate::abi::cinch_nat_from_i64(8)) };
+
+        // KIND_BOXED_SCALAR and KIND_RAW.
+        let boxed_scalar = unsafe { block::allocate(8, block::KIND_BOXED_SCALAR, block::RC_FRESH, true) as usize as i64 };
+        let raw_blk = unsafe { block::allocate(16, block::KIND_RAW, block::RC_FRESH, true) as usize as i64 };
+
+        // Raw packed array + counted SCAN_TOBJ array sharing big_nat & big_int.
+        let raw_arr = unsafe { crate::arrays::array(4, block::SCAN_RAW as i64) };
+        let obj_arr = unsafe { crate::arrays::array(4, block::SCAN_TOBJ as i64) };
+        unsafe {
+            cinch_dup(big_nat);
+            cinch_dup(big_int);
+            cinch_dup(bytes_view);
+            cinch_dup(inline_bytes);
+            crate::arrays::write(obj_arr, 0, big_nat);
+            crate::arrays::write(obj_arr, 1, big_int);
+            crate::arrays::write(obj_arr, 2, bytes_view);
+            crate::arrays::write(obj_arr, 3, inline_bytes);
+        }
+
+        // Shared leaf with a non-pinnable KIND_KNOT child (must stay mortal!).
+        let knot = unsafe { block::allocate(16, block::KIND_KNOT, block::RC_FRESH, true) as usize as i64 };
+        // Already-marked negative-RC subtree.
+        let marked_leaf = ctor(NIL, &[]);
+        unsafe { cinch_mark_mt(marked_leaf) };
+        assert_eq!(rc_of(marked_leaf), -1);
+
+        let shared_quad = ctor(QUAD, &[obj_arr, raw_arr, boxed_scalar, raw_blk]);
+        let closure = unsafe {
+            let p = block::allocate_described(4 * 8, KIND_CLOSURE, CLOSURE_OTR, false).cast::<i64>();
+            p.add(0).write(0); // code
+            p.add(1).write(3); // arity
+            p.add(2).write(1); // nfilled = 1
+            cinch_dup(shared_quad);
+            p.add(3).write(shared_quad);
+            p as usize as i64
+        };
+        let dict = unsafe {
+            let p = block::allocate_described(3 * 8, KIND_DICT, DICT_OR, false).cast::<i64>();
+            p.add(0).write(2);
+            cinch_dup(closure);
+            p.add(1).write(closure);
+            p.add(2).write(0);
+            p as usize as i64
+        };
+
+        // Diamond DAG: both left and right reference `shared_quad` & `knot`!
+        unsafe {
+            cinch_dup(shared_quad);
+            cinch_dup(knot);
+        }
+        let left = ctor(QUAD, &[shared_quad, dict, knot, marked_leaf]);
+        let right = ctor(QUAD, &[shared_quad, closure, knot, immortal_nil()]);
+        let root = ctor(CONS_O, &[left, right]);
+
+        // Release our local extra references to children now owned by the DAG
+        // (big_nat, big_int, bytes_view, inline_bytes, ext_bytes).
+        unsafe {
+            cinch_drop(big_nat);
+            cinch_drop(big_int);
+            cinch_drop(bytes_view);
+            cinch_drop(inline_bytes);
+            cinch_drop(ext_bytes);
+        }
+
+        let pinned_first = unsafe { cinch_pin_graph(pool, root) };
+        assert!(pinned_first >= 15, "expected all immutable blocks pinned, got {pinned_first}");
+        // Idempotent: second pin visits 0 blocks because root is already RC_IMMORTAL.
+        assert_eq!(unsafe { cinch_pin_graph(pool, root) }, 0);
+
+        // Every immutable block is now RC_IMMORTAL (`0`), while `knot` stayed mortal (`rc == 2`).
+        for &w in &[
+            root, left, right, shared_quad, obj_arr, raw_arr, big_nat, big_int, ext_bytes,
+            bytes_view, inline_bytes, boxed_scalar, raw_blk, closure, dict, marked_leaf,
+        ] {
+            assert_eq!(rc_of(w), block::RC_IMMORTAL, "expected pinned block to be RC_IMMORTAL");
+        }
+        assert_eq!(rc_of(knot), 2, "non-pinnable KIND_KNOT must stay on normal RC");
+
+        // dup/drop/mark_mt on pinned root are no-ops.
+        unsafe {
+            cinch_dup(root);
+            cinch_drop(root);
+            cinch_mark_mt(root);
+        }
+        assert_eq!(rc_of(root), block::RC_IMMORTAL);
+
+        let freed = unsafe { cinch_pin_pool_destroy(pool) };
+        assert_eq!(freed, pinned_first);
+        assert_eq!(
+            crate::heap::local_live_blocks(),
+            base_live,
+            "pin_pool_destroy must return local live blocks to exact baseline (leaked=0)"
+        );
+    }
+
+    #[test]
+    fn pin_pool_concurrent_4_threads_zero_atomic_rc() {
+        let base_live = crate::heap::local_live_blocks();
+        let pool = unsafe { cinch_pin_pool_new(32) };
+        assert_ne!(pool, 0);
+
+        let s = unsafe { crate::abi::cinch_bytes_new(crate::abi::cinch_nat_from_i64(24)) };
+        let leaf = ctor(NIL, &[]);
+        let arr = unsafe { crate::arrays::array(2, block::SCAN_TOBJ as i64) };
+        unsafe {
+            cinch_dup(s);
+            cinch_dup(leaf);
+            crate::arrays::write(arr, 0, s);
+            crate::arrays::write(arr, 1, leaf);
+        }
+        let root = ctor(CONS_O, &[arr, s]);
+        unsafe { cinch_drop(leaf) };
+
+        let pinned = unsafe { cinch_pin_graph(pool, root) };
+        assert_eq!(pinned, 4);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                reset_thread_atomic_rc_count();
+                b.wait();
+                for _ in 0..10_000 {
+                    unsafe {
+                        cinch_dup(root);
+                        cinch_dup(arr);
+                        cinch_dup(s);
+                        cinch_mark_mt(root);
+                        cinch_drop(s);
+                        cinch_drop(arr);
+                        cinch_drop(root);
+                    }
+                }
+                assert_eq!(
+                    thread_atomic_rc_count(),
+                    0,
+                    "pinned graph must perform zero atomic RC ops across 4 threads"
+                );
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread must succeed");
+        }
+
+        assert_eq!(unsafe { cinch_pin_pool_destroy(pool) }, pinned);
+        assert_eq!(crate::heap::local_live_blocks(), base_live);
+    }
+
+    #[test]
+    fn pin_pool_rc_debug_poison_and_clean_destroy() {
+        let base_live = crate::heap::local_live_blocks();
+        crate::heap::FORCE_RC_DEBUG.with(|d| d.set(true));
+        let pool = unsafe { cinch_pin_pool_new(8) };
+        let leaf = ctor(NIL, &[]);
+        let s = unsafe { crate::abi::cinch_bytes_new(crate::abi::cinch_nat_from_i64(16)) };
+        let root = ctor(CONS_O, &[leaf, s]);
+
+        let pinned = unsafe { cinch_pin_graph(pool, root) };
+        assert_eq!(pinned, 3);
+        unsafe {
+            cinch_dup(root);
+            cinch_drop(root);
+        }
+        let freed = unsafe { cinch_pin_pool_destroy(pool) };
+        assert_eq!(freed, 3);
+
+        // Under RC_DEBUG, every destroyed block must be poisoned with KIND_FREED + POISON.
+        for &w in &[root, leaf, s] {
+            let p = w as usize as *const u8;
+            let h = unsafe { block::read_header(p) };
+            assert_eq!(block::kind(h), block::KIND_FREED);
+            assert_eq!(unsafe { p.cast::<u64>().read() }, block::POISON);
+        }
+        crate::heap::FORCE_RC_DEBUG.with(|d| d.set(false));
+        assert_eq!(crate::heap::local_live_blocks(), base_live);
+    }
+
+    #[test]
+    fn pin_pool_array_bridge_pins_elements_not_wrapper() {
+        let base_live = crate::heap::local_live_blocks();
+        let pool = unsafe { cinch_pin_pool_new(8) };
+        let leaf = ctor(NIL, &[]);
+        let root = ctor(CONS_O, &[leaf, immortal_nil()]);
+
+        // Simulate `serve-object.cinch`: box `root` in a 1-element Array and call
+        // `cinch_device_upload_array(pool, arr)`.
+        let arr = unsafe { crate::arrays::cinch_array_replicate(1, root, block::SCAN_OBJ as i64) };
+        assert_eq!(rc_of(root), 2);
+        let pinned = unsafe { crate::metal::cinch_device_upload_array(pool, arr) };
+        assert_eq!(pinned, 2, "must pin root + leaf, NOT the wrapper array");
+        assert_eq!(rc_of(root), block::RC_IMMORTAL);
+        assert_eq!(rc_of(leaf), block::RC_IMMORTAL);
+        assert_eq!(rc_of(arr), block::RC_FRESH, "wrapper array must stay mortal");
+
+        // Drop wrapper array immediately; its drop of `root` is a no-op and `arr` frees.
+        unsafe { cinch_drop(arr) };
+        assert_eq!(unsafe { cinch_pin_pool_destroy(pool) }, 2);
+        assert_eq!(crate::heap::local_live_blocks(), base_live);
+    }
+
+    #[test]
+    fn release_graph_deep_list_and_tree_reverse_order() {
+        // Depth > RELEASE_STACK (64) exercises BOTH the L1-hot stack and
+        // seamless pointer-reversal spillover, preserving exact D390 reverse order.
+        const DEPTH: usize = 128;
+        let mut heads = Vec::with_capacity(DEPTH);
+        let mut cons = Vec::with_capacity(DEPTH);
+        let mut cur = immortal_nil();
+        for _ in 0..DEPTH {
+            let h = ctor(CONS_O, &[ctor(NIL, &[]), ctor(NIL, &[])]);
+            let c = ctor(CONS_O, &[h, cur]);
+            heads.push(h);
+            cons.push(c);
+            cur = c;
+        }
+        let freed = freed_by(|| unsafe { cinch_drop(cur) });
+        // Each depth has 1 cons + 1 head + 2 NIL leaves = 4 blocks.
+        assert_eq!(freed.len(), DEPTH * 4);
+        // Reverse order: tail (cons[0], deepest) is freed before cons[DEPTH - 1] (root).
+        let pos_deep = freed.iter().position(|&a| a == cons[0] as usize).unwrap();
+        let pos_root = freed.iter().position(|&a| a == cons[DEPTH - 1] as usize).unwrap();
+        assert!(pos_deep < pos_root, "deepest tail must be freed before root in reverse order");
+        assert_eq!(*freed.last().unwrap(), cons[DEPTH - 1] as usize);
+
+        // Also exercise the non-recording fast path (`fast_free` + `tail_free`) with depth > 64.
+        let base_live = crate::heap::local_live_blocks();
+        let mut cur2 = immortal_nil();
+        for _ in 0..DEPTH {
+            let h = ctor(CONS_O, &[ctor(NIL, &[]), ctor(NIL, &[])]);
+            cur2 = ctor(CONS_O, &[h, cur2]);
+        }
+        unsafe { cinch_drop(cur2) };
+        assert_eq!(crate::heap::local_live_blocks(), base_live);
+    }
+
+    #[test]
+    fn release_graph_forward_and_reverse_modes_handle_deep_spines_and_trees() {
+        const DEPTH: usize = 128;
+
+        // 1. Forward mode (`forward = true`): tail-free on deep right-leaning Cons list
+        //    AND pointer-reversal spillover (> RELEASE_STACK=64) on a deep left-leaning tree!
+        let base_live = crate::heap::local_live_blocks();
+        FORCE_RELEASE_FORWARD.with(|f| f.set(Some(true)));
+
+        // Right-leaning Cons spine of depth 1000 (slot 0 = compound head, slot 1 = tail).
+        let mut list = immortal_nil();
+        for _ in 0..1000 {
+            let head = ctor(CONS_O, &[ctor(NIL, &[]), ctor(NIL, &[])]);
+            list = ctor(CONS_O, &[head, list]);
+        }
+        unsafe { cinch_drop(list) };
+        assert_eq!(
+            crate::heap::local_live_blocks(),
+            base_live,
+            "forward mode must release 1000-cell list with zero leaks"
+        );
+
+        // Deep left-leaning tree of depth 128 (slot 0 = deep left subtree, slot 1 = compound right):
+        // forces > RELEASE_STACK=64 pointer-reversal parking at slot 0, then unwinds to slot 1!
+        let mut tree = immortal_nil();
+        for _ in 0..DEPTH {
+            let right_branch = ctor(CONS_O, &[ctor(NIL, &[]), ctor(NIL, &[])]);
+            tree = ctor(CONS_O, &[tree, right_branch]);
+        }
+        unsafe { cinch_drop(tree) };
+        assert_eq!(
+            crate::heap::local_live_blocks(),
+            base_live,
+            "forward mode pointer-reversal unwind must visit slots > at with zero leaks"
+        );
+
+        // 2. Reverse mode (`forward = false`): exact D390 reverse slot order preserved.
+        FORCE_RELEASE_FORWARD.with(|f| f.set(Some(false)));
+        let mut cons = Vec::with_capacity(DEPTH);
+        let mut cur = immortal_nil();
+        for _ in 0..DEPTH {
+            let head = ctor(CONS_O, &[ctor(NIL, &[]), ctor(NIL, &[])]);
+            let c = ctor(CONS_O, &[head, cur]);
+            cons.push(c);
+            cur = c;
+        }
+        let freed = freed_by(|| unsafe { cinch_drop(cur) });
+        FORCE_RELEASE_FORWARD.with(|f| f.set(None));
+        assert_eq!(freed.len(), DEPTH * 4);
+        assert_eq!(*freed.last().unwrap(), cons[DEPTH - 1] as usize);
+        assert_eq!(crate::heap::local_live_blocks(), base_live);
+    }
+
+    #[test]
+    fn pin_pool_protect_excludes_caller_owned_subgraphs_cleanly() {
+        let base_live = crate::heap::local_live_blocks();
+        crate::heap::FORCE_RC_DEBUG.with(|d| d.set(true));
+
+        // Caller-owned values (analogous to `base.base-profile` + `req.req-name`)
+        let profile_leaf = unsafe { crate::abi::cinch_bytes_new(crate::abi::cinch_nat_from_i64(16)) };
+        let profile = ctor(CONS_O, &[profile_leaf, immortal_nil()]);
+        let req_name = unsafe { crate::abi::cinch_bytes_new(crate::abi::cinch_nat_from_i64(12)) };
+
+        // Session-pinned base graph (already RC_IMMORTAL)
+        let session_pool = unsafe { cinch_pin_pool_new(8) };
+        let session_data = ctor(CONS_O, &[ctor(NIL, &[]), immortal_nil()]);
+        assert_eq!(unsafe { cinch_pin_graph(session_pool, session_data) }, 2);
+
+        // Per-request pool protecting `profile` and `req_name` via the array bridge
+        let req_pool = unsafe { cinch_pin_pool_new(16) };
+        let protect_h = unsafe { cinch_pin_pool_protect_handle(req_pool) };
+        assert!(is_pin_protect_handle(protect_h));
+        let prot_arr1 = unsafe { crate::arrays::cinch_array_replicate(1, profile, block::SCAN_OBJ as i64) };
+        let prot_arr2 = unsafe { crate::arrays::cinch_array_replicate(1, req_name, block::SCAN_OBJ as i64) };
+        assert_eq!(unsafe { crate::metal::cinch_device_upload_array(protect_h, prot_arr1) }, 2);
+        assert_eq!(unsafe { crate::metal::cinch_device_upload_array(protect_h, prot_arr2) }, 1);
+        unsafe {
+            cinch_drop(prot_arr1);
+            cinch_drop(prot_arr2);
+        }
+
+        // Request-scoped `checked` graph referencing:
+        // - fresh request nodes
+        // - session-pinned `session_data` (already RC_IMMORTAL)
+        // - protected `profile` and `req_name` (must NOT be pinned!)
+        unsafe {
+            cinch_dup(profile);
+            cinch_dup(req_name);
+        }
+        let req_leaf = ctor(NIL, &[]);
+        let checked = ctor(QUAD, &[req_leaf, session_data, profile, req_name]);
+
+        let pinned_req = unsafe { cinch_pin_graph(req_pool, checked) };
+        assert_eq!(pinned_req, 2, "must pin ONLY checked + req_leaf, not session/protected blocks");
+        assert_eq!(rc_of(checked), block::RC_IMMORTAL);
+        assert_eq!(rc_of(req_leaf), block::RC_IMMORTAL);
+        assert_eq!(rc_of(profile), 2, "protected profile must stay mortal with exact RC");
+        assert_eq!(rc_of(profile_leaf), 1, "protected child must stay mortal");
+        assert_eq!(rc_of(req_name), 2, "protected req_name must stay mortal with exact RC");
+
+        // Destroy per-request pool while `profile`, `req_name`, and `session_data` are still alive!
+        assert_eq!(unsafe { cinch_pin_pool_destroy(req_pool) }, 2);
+
+        // Protected values must still be 100% live with RC restored to 1 (NOT poisoned!).
+        assert_eq!(rc_of(profile), 1);
+        assert_eq!(rc_of(profile_leaf), 1);
+        assert_eq!(rc_of(req_name), 1);
+        assert_eq!(rc_of(session_data), block::RC_IMMORTAL);
+
+        // Clean up caller-owned values and session pool -> exact 0 leaked!
+        unsafe {
+            cinch_drop(profile);
+            cinch_drop(req_name);
+            assert_eq!(cinch_pin_pool_destroy(session_pool), 2);
+        }
+        crate::heap::FORCE_RC_DEBUG.with(|d| d.set(false));
+        assert_eq!(crate::heap::local_live_blocks(), base_live);
     }
 }

@@ -955,9 +955,9 @@ merge-shared-globals: list/List (String, String) -> GlobalOutput -> GlobalOutput
 merge-shared-globals rows acc = case rows of
   [] -> acc
   (key, line-text) : rest -> case acc of
-    GlobalOutput output defined shared source-trace -> case hash-map/lookup key defined of
+    GlobalOutput output defined shared source-trace -> case hash-map/lookup-str key defined of
       Some written -> merge-shared-globals rest acc
-      None -> merge-shared-globals rest (GlobalOutput output (hash-map/insert key 1 defined) ((key, line-text) : shared) source-trace)
+      None -> merge-shared-globals rest (GlobalOutput output (hash-map/insert-str key 1 defined) ((key, line-text) : shared) source-trace)
 
 merge-unit-layouts: list/List (String, list/List BlockShape) -> list/List (String, list/List BlockShape) -> list/List (String, list/List BlockShape)
 merge-unit-layouts incoming acc = case incoming of
@@ -985,27 +985,27 @@ enqueue-frontier-demands from-miss demands seen dirty-keys next-backwards = case
   d : rest ->
     let key = demand-key d in
     let next-dirty = (if bool/not from-miss then dirty-keys else case plain-demand d of
-          LambdaDemand name a b c p body -> hash-map/insert key 1 dirty-keys
-          RecursiveDemand member group a b c -> hash-map/insert key 1 dirty-keys
-          EvDispatchDemand name a b label c ops -> hash-map/insert key 1 dirty-keys
+          LambdaDemand name a b c p body -> hash-map/insert-str key 1 dirty-keys
+          RecursiveDemand member group a b c -> hash-map/insert-str key 1 dirty-keys
+          EvDispatchDemand name a b label c ops -> hash-map/insert-str key 1 dirty-keys
           other -> dirty-keys) in
-    case hash-map/lookup key seen of
+    case hash-map/lookup-str key seen of
       Some already -> enqueue-frontier-demands from-miss rest seen next-dirty next-backwards
-      None -> enqueue-frontier-demands from-miss rest (hash-map/insert key () seen) next-dirty (d : next-backwards)
+      None -> enqueue-frontier-demands from-miss rest (hash-map/insert-str key () seen) next-dirty (d : next-backwards)
 
 demand-cacheable: HashMap String Nat -> HashMap String Nat -> Demand -> Bool
 demand-cacheable dirty-names dirty-keys demand =
   let key = demand-key demand in
-  case hash-map/lookup key dirty-keys of
+  case hash-map/lookup-str key dirty-keys of
     Some marked -> False
     None -> case plain-demand demand of
-      Demand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      CprDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      CprWwDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      CsrDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      WwDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      BorrowDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      EvDemand name classes actuals -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
+      Demand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      CprDemand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      CprWwDemand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      CsrDemand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      WwDemand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      BorrowDemand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      EvDemand name classes actuals -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
       DictionaryDemand name classes -> False
       other -> True
 
@@ -1452,12 +1452,33 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
     scope = tuning-lowering-scope tuning
     allow-cross-def = lowering-scope-allows-cross-def scope
     allow-cross-mod = lowering-scope-allows-cross-module scope
-    planned-tails = plan-tail-groups definitions info
+    (planned-tails, frame-unsafe, anf-bundle) =
+      if tuning.workers == 1 then
+        let pt = plan-tail-groups definitions info
+            fu = if allow-cross-def then collect-frame-unsafe-defs tuning definitions pt else hash-map/empty
+            ab = case prebuilt-anf of Some b -> b; None -> anf-build-bundle definitions
+        in (pt, fu, ab)
+      else case prebuilt-anf of
+        Some b ->
+          if allow-cross-def then
+            let (pt, fu) = parBoth
+                  (\() -> plan-tail-groups definitions info)
+                  (\() -> collect-frame-unsafe-defs tuning definitions info)
+            in (pt, fu, b)
+          else (plan-tail-groups definitions info, hash-map/empty, b)
+        None ->
+          let (ab, (pt, fu)) = parBoth
+                (\() -> anf-build-bundle definitions)
+                (\() ->
+                  if allow-cross-def then
+                    parBoth
+                      (\() -> plan-tail-groups definitions info)
+                      (\() -> collect-frame-unsafe-defs tuning definitions info)
+                  else (plan-tail-groups definitions info, hash-map/empty))
+          in (pt, fu, ab)
     new-tails = planned-tails.tail-groups
     imported-borrows = if allow-cross-def then program-imported-borrows planned-tails else empty-imported-borrows
-    frame-unsafe = if allow-cross-def then collect-frame-unsafe-defs tuning definitions planned-tails else hash-map/empty
     imported-unique = if allow-cross-mod then (case info.object of Some provider -> object-unique-fns provider; None -> hash-map/empty) else hash-map/empty
-    anf-bundle = (case prebuilt-anf of Some b -> b; None -> anf-build-bundle definitions)
     anf-sum = anf-bundle.abun-summary
     -- A separately compiled callee can mark arguments shared. The caller
     -- must still count those references after the callee joins its workers.
@@ -1468,7 +1489,7 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
     anf-own = anf-compute-all-ownership anf-bundle allow-cross-def new-tails imported-borrows frame-unsafe imported-unique (program-returns-unique info)
     new-arenas = compute-arena-phases definitions new-tails
     base-ret-uniq = preserve-hash-flags (hash-map/to-list (program-returns-unique info)) anf-own.aown-returns-unique
-    new-ret-uniq = if has-par-anf then hash-map/insert "#has-par" True base-ret-uniq else base-ret-uniq
+    new-ret-uniq = if has-par-anf then hash-map/insert-str "#has-par" True base-ret-uniq else base-ret-uniq
     new-ownership = OwnershipPlan {
       borrows = anf-own.aown-borrows,
       frame-borrows = anf-own.aown-frame-borrows,
@@ -1518,22 +1539,26 @@ demand-roots roots w = case roots of
 -- Group only direct, saturated source calls in return position. An
 -- edge through an erased stage, projected dictionary method, or external
 -- ABI has no shared internal worker. Checked source evidence is a word prefix.
-source-tail-arities: list/List CoreDefinition -> Writer -> HashMap String Nat
-source-tail-arities definitions w = case definitions of
-  [] -> hash-map/empty
+source-tail-arities-acc: list/List CoreDefinition -> Writer -> HashMap String Nat -> HashMap String Nat
+source-tail-arities-acc definitions w acc = case definitions of
+  [] -> acc
   d : rest ->
     let name = d.name
         parameters = definition-parameters d
         arity = length-nat parameters
-        arities = source-tail-arities rest w
-    in if arity == 0 || arity /= length-nat (definition-all-parameters d) || builtin-known name || wide-definition d
-          || value-signature (w.context) d (pattern-types parameters) then arities else
-      (case opening-value-types (d.openings) of
-        [] -> case field-owner name ((writer-program w).instances) of
-          None -> let context = runtime-givens w d in
-            if wide-givens context then arities else hash-map/insert name (length-nat context + arity) arities
-          Some _ -> arities
-        other -> arities)
+        next =
+          if arity == 0 || arity /= length-nat (definition-all-parameters d) || builtin-known name || wide-definition d
+            || value-signature (w.context) d (pattern-types parameters) then acc
+          else case opening-value-types (d.openings) of
+            [] -> case field-owner name ((writer-program w).instances) of
+              None -> let context = runtime-givens w d in
+                if wide-givens context then acc else hash-map/insert-str name (length-nat context + arity) acc
+              Some _ -> acc
+            other -> acc
+    in source-tail-arities-acc rest w next
+
+source-tail-arities: list/List CoreDefinition -> Writer -> HashMap String Nat
+source-tail-arities definitions w = source-tail-arities-acc (reverse definitions) w hash-map/empty
 
 -- A definition whose own parameters or result are wide scalars: its
 -- arguments do not fit the group's word slots.
@@ -1553,7 +1578,7 @@ source-tail-graphs definitions arities graph reversed vertices = case definition
   [] -> (graph, reversed, vertices)
   d : rest ->
     let name = d.name in
-    case hash-map/lookup name arities of
+    case hash-map/lookup-str name arities of
       Some arity ->
         let edges = source-tail-clauses arities (d.clauses) in
         -- Keep every vertex for stable component numbering. A missing
@@ -1569,12 +1594,12 @@ tail-group-width arities members = case members of
   [] -> 0
   name : rest ->
     let width = tail-group-width arities rest in
-    case hash-map/lookup name arities of Some count -> if count > width then count else width; None -> width
+    case hash-map/lookup-str name arities of Some count -> if count > width then count else width; None -> width
 
 record-tail-group: list/List String -> Nat -> Nat -> HashMap String (Nat, Nat) -> HashMap String (Nat, Nat)
 record-tail-group members group width groups = case members of
   [] -> groups
-  name : rest -> record-tail-group rest group width (hash-map/insert name (group, width) groups)
+  name : rest -> record-tail-group rest group width (hash-map/insert-str name (group, width) groups)
 
 source-tail-group: HashMap String Nat -> HashMap String (list/List String) -> Nat -> String -> list/List String -> HashMap String (Nat, Nat) -> HashMap String (Nat, Nat)
 source-tail-group arities graph group _ members groups =

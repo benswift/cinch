@@ -66,12 +66,12 @@ export PDKString, PDKTuple, PDKType, PromotedCtorInfo (..), PromotedDataKind, Se
   SourceMethod, TemporalRow (..)
 export registration-push
 export binding-table-empty, binding-table-extend, binding-table-from-list, binding-table-len
-export binding-table-lookup, binding-table-push, binding-table-slots
+export binding-table-lookup, binding-table-lookup-sealed, binding-table-push, binding-table-slots
 export checked-body-binding, checked-c-export, checked-c-exports, checked-conditional-target
 export checked-foreign-plan, checked-guarded-binding, checked-intrinsic-symbol,
   checked-method-matches
 export checked-name, checked-primitive-implementation, checked-role, checked-scheme,
-  conditional-role
+  conditional-role, sealed-scheme
 export contexts, core-value-identity, elaboration-bindings, elaboration-class-context,
   elaboration-classes
 export elaboration-closed-mutation-quotes, elaboration-core
@@ -85,8 +85,10 @@ export elaboration-promoted-ctors, elaboration-promoted-fns, elaboration-diverge
   elaboration-proof-todos, elaboration-redundant-diverges, elaboration-redundant-patterns
 export elaboration-repr-assumptions, elaboration-repr-sites, elaboration-rewrite-assumptions
 export elaboration-type-families, env-body-context
-export env-guarded-bindings, family-ctors, function-clauses, guarded-members, has-definition
-export lookup-binding, mutation-global-bindings, native-primitive-definitions
+export env-guarded-bindings, family-ctors, function-clauses, guarded-members, has-binding,
+  has-definition
+export lookup-binding, lookup-binding-scheme, lookup-memo-binding, mutation-global-bindings,
+  native-primitive-definitions
 export portable-default-export-global, portable-default-export-lookup, portable-default-export-table
 export portable-default-global, predicate-syntax, primitive-type, same-type, scalar-intrinsic-scheme
 export source-class-default-clauses, source-class-default-symbol
@@ -324,13 +326,35 @@ index-bindings bs slots slot acc = case bs of
 binding-table-from-list: list/List CheckedBinding -> BindingTable
 binding-table-from-list bs = foldr binding-table-push binding-table-empty bs
 
+-- | O(1) lookup returning the stored `SealedBinding` without unsealing allocation.
+binding-table-lookup-sealed: String -> BindingTable -> Option SealedBinding
+binding-table-lookup-sealed name tbl = case lookup-str name tbl.slots of
+  None -> None
+  Some slot -> arraylist-get tbl.entries slot
+
 -- | O(1) lookup: one string hash probe + one contiguous array read.
 binding-table-lookup: String -> BindingTable -> Option CheckedBinding
-binding-table-lookup name tbl = case lookup-str name tbl.slots of
+binding-table-lookup name tbl = case binding-table-lookup-sealed name tbl of
   None -> None
-  Some slot -> case arraylist-get tbl.entries slot of
-    None -> None
-    Some sb -> Some (unseal-binding sb)
+  Some sb -> Some (unseal-binding sb)
+
+sealed-scheme: SealedBinding -> Scheme
+sealed-scheme sb = case sb of
+  SBChecked _ sc _ -> sc
+  SBForeign _ sc _ -> sc
+  SBBody body -> binding-scheme body
+  SBProofDefinition def -> def.scheme
+  SBMethod _ sc _ _ -> sc
+  SBConditional _ _ _ _ _ _ sc _ -> sc
+  SBGiven _ ty _ -> mono ty
+  SBLocal _ sc _ _ -> sc
+  SBRefinedLocal _ _ ref _ _ -> mono ref
+  SBMemo _ ty _ -> mono ty
+  SBValue _ sc _ _ _ -> sc
+  SBIntrinsic _ sc _ -> sc
+  SBErased _ pred _ _ _ -> mono pred
+  SBSimpLemma _ _ sc -> sc
+  _ -> mono UError
 
 checked-name: CheckedBinding -> String
 checked-name b = case b of MkProofDefinition definition -> definition.name; MkCheckedBodies context -> ""; MkBodyContext context names table cache -> ""; MkRegistrationLookup table -> ""; MkBodyBinding binding -> binding-name binding; MkCheckedBinding name sc role -> name; MkForeignExport name plan -> ""; MkForeignBinding name sc plan -> name; MkMethodBinding name sc owner slot -> name; MkConditionalBinding origin name owner slot dictionary head sc guarded -> name; MkGivenBinding name ty symbol -> name; MkLocalBinding name sc id level -> name; MkRefinedLocal name orig ref id level -> name; MkMemoBinding name ty id -> name; MkValueBinding name sc id level value -> name; MkIntrinsicBinding name sc symbol -> name; MkProofBinding origin invalidated claim -> ""; MkErasedBinding name predicate id origin invalidated -> name; MkOverloadBinding name candidates -> name; MkSyntaxBinding name -> name; MkCapabilityBinding name -> ""; MkBvContext wb defs recs cache -> ""; MkSimpLemma name is-simp sc -> ""
@@ -546,14 +570,124 @@ primitive-type name = UCon (if name == "()" then "Unit" else name) KType
 lookup-binding: String -> list/List CheckedBinding -> Option CheckedBinding
 lookup-binding name env = case env of
   [] -> None
-  (MkRegistrationLookup index) : _ -> case lookup-str name index of
-    None -> None
-    Some sb -> Some (unseal-binding sb)
-  b : rest ->
-    if name == checked-name b then Some b
-    else case b of
-      MkBodyContext _ _ table _ -> binding-table-lookup name table
-      other -> lookup-binding name rest
+  b : rest -> case b of
+    MkBodyContext _ _ table _ -> binding-table-lookup name table
+    MkRegistrationLookup index -> case lookup-str name index of
+      None -> None
+      Some sb -> Some (unseal-binding sb)
+    MkProofBinding _ _ _ -> lookup-binding name rest
+    MkCheckedBodies _ -> lookup-binding name rest
+    MkForeignExport _ _ -> lookup-binding name rest
+    MkCapabilityBinding _ -> lookup-binding name rest
+    MkBvContext _ _ _ _ -> lookup-binding name rest
+    MkSimpLemma _ _ _ -> lookup-binding name rest
+    MkLocalBinding n _ _ _ -> if name == n then Some b else lookup-binding name rest
+    MkRefinedLocal n _ _ _ _ -> if name == n then Some b else lookup-binding name rest
+    MkValueBinding n _ _ _ _ -> if name == n then Some b else lookup-binding name rest
+    MkErasedBinding n _ _ _ _ -> if name == n then Some b else lookup-binding name rest
+    MkGivenBinding n _ _ -> if name == n then Some b else lookup-binding name rest
+    MkMemoBinding n _ _ -> if name == n then Some b else lookup-binding name rest
+    MkCheckedBinding n _ _ -> if name == n then Some b else lookup-binding name rest
+    MkBodyBinding body -> if name == binding-name body then Some b else lookup-binding name rest
+    MkMethodBinding n _ _ _ -> if name == n then Some b else lookup-binding name rest
+    MkIntrinsicBinding n _ _ -> if name == n then Some b else lookup-binding name rest
+    MkForeignBinding n _ _ -> if name == n then Some b else lookup-binding name rest
+    MkConditionalBinding _ n _ _ _ _ _ _ -> if name == n then Some b else lookup-binding name rest
+    MkProofDefinition def -> if name == def.name then Some b else lookup-binding name rest
+    MkOverloadBinding n _ -> if name == n then Some b else lookup-binding name rest
+    MkSyntaxBinding n -> if name == n then Some b else lookup-binding name rest
+
+has-binding: String -> list/List CheckedBinding -> Bool
+has-binding name env = case env of
+  [] -> False
+  b : rest -> case b of
+    MkBodyContext _ _ table _ -> case lookup-str name table.slots of Some _ -> True; None -> False
+    MkRegistrationLookup index -> case lookup-str name index of Some _ -> True; None -> False
+    MkProofBinding _ _ _ -> has-binding name rest
+    MkCheckedBodies _ -> has-binding name rest
+    MkForeignExport _ _ -> has-binding name rest
+    MkCapabilityBinding _ -> has-binding name rest
+    MkBvContext _ _ _ _ -> has-binding name rest
+    MkSimpLemma _ _ _ -> has-binding name rest
+    MkLocalBinding n _ _ _ -> name == n || has-binding name rest
+    MkRefinedLocal n _ _ _ _ -> name == n || has-binding name rest
+    MkValueBinding n _ _ _ _ -> name == n || has-binding name rest
+    MkErasedBinding n _ _ _ _ -> name == n || has-binding name rest
+    MkGivenBinding n _ _ -> name == n || has-binding name rest
+    MkMemoBinding n _ _ -> name == n || has-binding name rest
+    MkCheckedBinding n _ _ -> name == n || has-binding name rest
+    MkBodyBinding body -> name == binding-name body || has-binding name rest
+    MkMethodBinding n _ _ _ -> name == n || has-binding name rest
+    MkIntrinsicBinding n _ _ -> name == n || has-binding name rest
+    MkForeignBinding n _ _ -> name == n || has-binding name rest
+    MkConditionalBinding _ n _ _ _ _ _ _ -> name == n || has-binding name rest
+    MkProofDefinition def -> name == def.name || has-binding name rest
+    MkOverloadBinding n _ -> name == n || has-binding name rest
+    MkSyntaxBinding n -> name == n || has-binding name rest
+
+lookup-binding-scheme: String -> list/List CheckedBinding -> Option Scheme
+lookup-binding-scheme name env = case env of
+  [] -> None
+  b : rest -> case b of
+    MkBodyContext _ _ table _ -> case binding-table-lookup-sealed name table of
+      None -> None
+      Some sb -> Some (sealed-scheme sb)
+    MkRegistrationLookup index -> case lookup-str name index of
+      None -> None
+      Some sb -> Some (sealed-scheme sb)
+    MkProofBinding _ _ _ -> lookup-binding-scheme name rest
+    MkCheckedBodies _ -> lookup-binding-scheme name rest
+    MkForeignExport _ _ -> lookup-binding-scheme name rest
+    MkCapabilityBinding _ -> lookup-binding-scheme name rest
+    MkBvContext _ _ _ _ -> lookup-binding-scheme name rest
+    MkSimpLemma _ _ _ -> lookup-binding-scheme name rest
+    MkLocalBinding n sc _ _ -> if name == n then Some sc else lookup-binding-scheme name rest
+    MkRefinedLocal n _ ref _ _ -> if name == n then Some (mono ref) else lookup-binding-scheme name rest
+    MkValueBinding n sc _ _ _ -> if name == n then Some sc else lookup-binding-scheme name rest
+    MkErasedBinding n pred _ _ _ -> if name == n then Some (mono pred) else lookup-binding-scheme name rest
+    MkGivenBinding n ty _ -> if name == n then Some (mono ty) else lookup-binding-scheme name rest
+    MkMemoBinding n ty _ -> if name == n then Some (mono ty) else lookup-binding-scheme name rest
+    MkCheckedBinding n sc _ -> if name == n then Some sc else lookup-binding-scheme name rest
+    MkBodyBinding body -> if name == binding-name body then Some (binding-scheme body) else lookup-binding-scheme name rest
+    MkMethodBinding n sc _ _ -> if name == n then Some sc else lookup-binding-scheme name rest
+    MkIntrinsicBinding n sc _ -> if name == n then Some sc else lookup-binding-scheme name rest
+    MkForeignBinding n sc _ -> if name == n then Some sc else lookup-binding-scheme name rest
+    MkConditionalBinding _ n _ _ _ _ sc _ -> if name == n then Some sc else lookup-binding-scheme name rest
+    MkProofDefinition def -> if name == def.name then Some (def.scheme) else lookup-binding-scheme name rest
+    MkOverloadBinding n _ -> if name == n then Some (mono UError) else lookup-binding-scheme name rest
+    MkSyntaxBinding n -> if name == n then Some (mono UError) else lookup-binding-scheme name rest
+
+lookup-memo-binding: String -> list/List CheckedBinding -> Option (String, UType, Nat)
+lookup-memo-binding name env = case env of
+  [] -> None
+  b : rest -> case b of
+    MkBodyContext _ _ table _ -> case binding-table-lookup-sealed name table of
+      Some (SBMemo source ty id) -> Some (source, ty, id)
+      _ -> None
+    MkRegistrationLookup index -> case lookup-str name index of
+      Some (SBMemo source ty id) -> Some (source, ty, id)
+      _ -> None
+    MkMemoBinding source ty id -> if name == source then Some (source, ty, id) else lookup-memo-binding name rest
+    MkProofBinding _ _ _ -> lookup-memo-binding name rest
+    MkCheckedBodies _ -> lookup-memo-binding name rest
+    MkForeignExport _ _ -> lookup-memo-binding name rest
+    MkCapabilityBinding _ -> lookup-memo-binding name rest
+    MkBvContext _ _ _ _ -> lookup-memo-binding name rest
+    MkSimpLemma _ _ _ -> lookup-memo-binding name rest
+    MkLocalBinding n _ _ _ -> if name == n then None else lookup-memo-binding name rest
+    MkRefinedLocal n _ _ _ _ -> if name == n then None else lookup-memo-binding name rest
+    MkValueBinding n _ _ _ _ -> if name == n then None else lookup-memo-binding name rest
+    MkErasedBinding n _ _ _ _ -> if name == n then None else lookup-memo-binding name rest
+    MkGivenBinding n _ _ -> if name == n then None else lookup-memo-binding name rest
+    MkCheckedBinding n _ _ -> if name == n then None else lookup-memo-binding name rest
+    MkBodyBinding body -> if name == binding-name body then None else lookup-memo-binding name rest
+    MkMethodBinding n _ _ _ -> if name == n then None else lookup-memo-binding name rest
+    MkIntrinsicBinding n _ _ -> if name == n then None else lookup-memo-binding name rest
+    MkForeignBinding n _ _ -> if name == n then None else lookup-memo-binding name rest
+    MkConditionalBinding _ n _ _ _ _ _ _ -> if name == n then None else lookup-memo-binding name rest
+    MkProofDefinition def -> if name == def.name then None else lookup-memo-binding name rest
+    MkOverloadBinding n _ -> if name == n then None else lookup-memo-binding name rest
+    MkSyntaxBinding n -> if name == n then None else lookup-memo-binding name rest
 source-class-default-symbol: CoreClass -> CoreClassMethod -> String
 source-class-default-symbol description member = concat-all ["#class-default:", description.name, ":", class-method-name member]
 source-class-default-clauses: CoreClass -> CoreClassMethod -> list/List Decl -> Option (list/List (list/List Pat, Expr))
@@ -583,9 +717,9 @@ portable-default-export-global env classes name = case lookup-binding name env o
     None -> None)
   other -> portable-default-global name
 portable-default-class-insert: HashMap String CoreClass -> CoreClass -> HashMap String CoreClass
-portable-default-class-insert acc description = case hash-map/lookup (description.name) acc of
+portable-default-class-insert acc description = case lookup-str (description.name) acc of
   Some _ -> acc
-  None -> hash-map/insert (description.name) description acc
+  None -> insert-str (description.name) description acc
 portable-default-class-map: list/List CoreClass -> HashMap String CoreClass -> HashMap String CoreClass
 portable-default-class-map classes acc = foldl portable-default-class-insert acc classes
 portable-default-export-table: list/List CheckedBinding -> list/List CoreClass -> HashMap String (Option String)
