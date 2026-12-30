@@ -12,12 +12,13 @@ import cinch/anf/slab (
 import cinch/soa/index (ExtraPool, extra-get, nat-to-u64-clamped, u64-to-nat-clamped)
 import cinch/soa/storable (FrozenCol, fcol-get-or)
 import cinch/soa/sym-pool (sym-raw-tuple)
-import cinch/soa/table (DenseBitSet, bitset-empty, bitset-set)
+import cinch/soa/table (DenseBitSet, bitset-empty, bitset-set, bitset-test)
 import data/array as array
 import data/bool as bool
 import data/list (Cons, List, Nil)
 import data/machine (
-  u16-to-u64, u32-to-u64, wrapping-add-u32, wrapping-mul-u32, wrapping-sub-u32, wrapping-u64-to-u32
+  bit-and-u64, bit-or-u64, bit-xor-u64, u16-to-u64, u32-to-u64, wrapping-add-u32,
+  wrapping-mul-u32, wrapping-shl-u64, wrapping-sub-u32, wrapping-u64-to-u32
 )
 import data/option (None, Option, Some)
 
@@ -249,12 +250,230 @@ clause-borrowed-bindings: ExtraPool -> U32 -> ParamIdx -> U32 -> ParamMask -> Li
 clause-borrowed-bindings epool pstart idx count mask pids bvars =
   clause-borrowed-bindings-step epool pstart (param-idx-raw idx) count mask pids bvars
 
+mask-diff: U64 -> U64 -> U64
+mask-diff a b = bit-xor-u64 a (bit-and-u64 a b)
+
+swar-add: (U64, U64) -> (U64, U64) -> (U64, U64)
+swar-add lhs rhs = case (lhs, rhs) of
+  ((o1, t1), (o2, t2)) -> (bit-or-u64 o1 o2, bit-or-u64 (bit-or-u64 t1 t2) (bit-and-u64 o1 o2))
+
+swar-max: (U64, U64) -> (U64, U64) -> (U64, U64)
+swar-max lhs rhs = case (lhs, rhs) of
+  ((o1, t1), (o2, t2)) -> (bit-or-u64 o1 o2, bit-or-u64 t1 t2)
+
+build-pid-watch: List ParamBinding -> List (U32, U64) -> DenseBitSet -> U64 -> Option (List (U32, U64), DenseBitSet, U64)
+build-pid-watch pids entries watched all-mask = case pids of
+  Nil -> Some (entries, watched, all-mask)
+  Cons pb rest ->
+    let p = param-idx-raw pb.param
+    in if p < 64 then
+      let
+        raw = local-id-raw pb.local
+        m = wrapping-shl-u64 1 p
+      in build-pid-watch rest (Cons (raw, m) entries) (bitset-set watched (u32-to-u64 raw)) (bit-or-u64 all-mask m)
+    else None
+
+pid-entries-mask: List (U32, U64) -> U32 -> U64 -> U64
+pid-entries-mask entries needle acc = case entries of
+  Nil -> acc
+  Cons (lid, m) rest ->
+    let next = if lid == needle then bit-or-u64 acc m else acc
+    in pid-entries-mask rest needle next
+
+pid-watch-mask: List (U32, U64) -> DenseBitSet -> U64 -> U32 -> U64
+pid-watch-mask entries watched active raw =
+  if bitset-test watched (u32-to-u64 raw) then
+    bit-and-u64 active (pid-entries-mask entries raw 0)
+  else 0
+
+clear-local-bit: List (U32, U64) -> DenseBitSet -> U32 -> U64 -> U64
+clear-local-bit entries watched raw active =
+  let hit = pid-watch-mask entries watched active raw
+  in mask-diff active hit
+
+clear-extra-bits: ExtraPool -> List (U32, U64) -> DenseBitSet -> U32 -> U32 -> U64 -> U64
+clear-extra-bits epool entries watched cur lim active =
+  if cur < lim && active /= 0 then
+    let next = clear-local-bit entries watched (extra-u32 epool cur) active
+    in clear-extra-bits epool entries watched (wrapping-add-u32 cur 1) lim next
+  else active
+
+#[diverges]
+anf-range-uses-mask: AnfSlab -> List (U32, U64) -> DenseBitSet -> U32 -> U32 -> U64 -> U64 -> U64
+anf-range-uses-mask slab entries watched cur lim active acc =
+  if cur < lim && mask-diff active acc /= 0 then
+    let
+      child = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
+      u = anf-uses-mask slab entries watched (mask-diff active acc) child
+    in anf-range-uses-mask slab entries watched (wrapping-add-u32 cur 1) lim active (bit-or-u64 acc u)
+  else acc
+
+#[diverges]
+anf-uses-mask: AnfSlab -> List (U32, U64) -> DenseBitSet -> U64 -> AnfNodeId -> U64
+anf-uses-mask slab entries watched active nid =
+  if active == 0 then 0
+  else
+    let tag = anf-slab-tag slab nid
+    in if tag == anf-tag-local then
+      pid-watch-mask entries watched active (anf-slab-a slab nid)
+    else if tag == anf-tag-lit || tag == anf-tag-global then
+      0
+    else
+      let
+        a = anf-slab-a slab nid
+        b = anf-slab-b slab nid
+        ext = anf-slab-extra slab nid
+        aux = anf-slab-aux slab nid
+      in if tag == anf-tag-let then
+        let
+          u1 = anf-uses-mask slab entries watched active (AnfNodeId a)
+          rem-body = mask-diff active u1
+        in if rem-body == 0 then u1
+        else
+          let active-body = if aux == no-local-u32 then rem-body else clear-local-bit entries watched aux rem-body
+          in bit-or-u64 u1 (anf-uses-mask slab entries watched active-body (AnfNodeId b))
+      else if tag == anf-tag-lambda || tag == anf-tag-alt then
+        let active-inner = clear-extra-bits slab.anf-extra-pool entries watched b (wrapping-add-u32 b ext) active
+        in anf-uses-mask slab entries watched active-inner (AnfNodeId a)
+      else if tag == anf-tag-join then
+        let
+          active-inner = clear-extra-bits slab.anf-extra-pool entries watched aux (wrapping-add-u32 aux ext) active
+          u1 = anf-range-uses-mask slab entries watched b (wrapping-add-u32 b ext) active-inner 0
+          rem-body = mask-diff active-inner u1
+        in bit-or-u64 u1 (anf-uses-mask slab entries watched rem-body (AnfNodeId a))
+      else if tag == anf-tag-if then
+        let
+          u1 = anf-uses-mask slab entries watched active (AnfNodeId a)
+          u2 = bit-or-u64 u1 (anf-uses-mask slab entries watched (mask-diff active u1) (AnfNodeId b))
+        in if aux == 1 then u2
+        else bit-or-u64 u2 (anf-uses-mask slab entries watched (mask-diff active u2) (AnfNodeId ext))
+      else if tag == anf-tag-switch || tag == anf-tag-app then
+        let u1 = if tag == anf-tag-switch && aux == 1 then 0 else anf-uses-mask slab entries watched active (AnfNodeId a)
+        in anf-range-uses-mask slab entries watched b (wrapping-add-u32 b ext) active u1
+      else if tag == anf-tag-prim then
+        anf-range-uses-mask slab entries watched b (wrapping-add-u32 b ext) active 0
+      else if tag == anf-tag-ctor then
+        anf-range-uses-mask slab entries watched a (wrapping-add-u32 a b) active 0
+      else if tag == anf-tag-region then
+        let u1 = anf-uses-mask slab entries watched active (AnfNodeId a)
+        in if aux == 0 || aux == 5 then
+          bit-or-u64 u1 (anf-uses-mask slab entries watched (mask-diff active u1) (AnfNodeId b))
+        else if aux == 1 || aux == 4 then
+          anf-range-uses-mask slab entries watched b (wrapping-add-u32 b ext) active u1
+        else u1
+      else 0
+
+#[diverges]
+anf-alts-count-mask: AnfSlab -> List (U32, U64) -> DenseBitSet -> U32 -> U32 -> U64 -> (U64, U64) -> (U64, U64)
+anf-alts-count-mask slab entries watched cur lim active acc = case acc of
+  (o-acc, t-acc) ->
+    if cur < lim && mask-diff active t-acc /= 0 then
+      let
+        alt-nid = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
+        pair =
+          if anf-slab-tag slab alt-nid == anf-tag-alt then
+            let
+              b = anf-slab-b slab alt-nid
+              ext = anf-slab-extra slab alt-nid
+              active-arm = clear-extra-bits slab.anf-extra-pool entries watched b (wrapping-add-u32 b ext) (mask-diff active t-acc)
+            in anf-count-mask slab entries watched active-arm (AnfNodeId (anf-slab-a slab alt-nid))
+          else anf-count-mask slab entries watched (mask-diff active t-acc) alt-nid
+      in anf-alts-count-mask slab entries watched (wrapping-add-u32 cur 1) lim active (swar-max acc pair)
+    else acc
+
+#[diverges]
+anf-range-sum-count-mask: AnfSlab -> List (U32, U64) -> DenseBitSet -> U32 -> U32 -> U64 -> (U64, U64) -> (U64, U64)
+anf-range-sum-count-mask slab entries watched cur lim active acc = case acc of
+  (o-acc, t-acc) ->
+    if cur < lim && mask-diff active t-acc /= 0 then
+      let
+        child = AnfNodeId (extra-u32 slab.anf-extra-pool cur)
+        c = anf-count-mask slab entries watched (mask-diff active t-acc) child
+      in anf-range-sum-count-mask slab entries watched (wrapping-add-u32 cur 1) lim active (swar-add acc c)
+    else acc
+
+#[diverges]
+anf-count-mask: AnfSlab -> List (U32, U64) -> DenseBitSet -> U64 -> AnfNodeId -> (U64, U64)
+anf-count-mask slab entries watched active nid =
+  if active == 0 then (0, 0)
+  else
+    let tag = anf-slab-tag slab nid
+    in if tag == anf-tag-local then
+      (pid-watch-mask entries watched active (anf-slab-a slab nid), 0)
+    else if tag == anf-tag-lit || tag == anf-tag-global then
+      (0, 0)
+    else
+      let
+        a = anf-slab-a slab nid
+        b = anf-slab-b slab nid
+        ext = anf-slab-extra slab nid
+        aux = anf-slab-aux slab nid
+      in if tag == anf-tag-let && aux /= no-local-u32 then
+        case anf-count-mask slab entries watched active (AnfNodeId a) of
+          (o1, t1) ->
+            let rem-body = clear-local-bit entries watched aux (mask-diff active t1)
+            in if rem-body == 0 then (o1, t1)
+            else swar-add (o1, t1) (anf-count-mask slab entries watched rem-body (AnfNodeId b))
+      else if tag == anf-tag-if then
+        if aux == 1 then
+          let p1 = anf-count-mask slab entries watched active (AnfNodeId a)
+          in case p1 of
+            (_, t1) -> swar-add p1 (anf-count-mask slab entries watched (mask-diff active t1) (AnfNodeId b))
+        else
+          let p1 = anf-count-mask slab entries watched active (AnfNodeId a)
+          in case p1 of
+            (_, t1) ->
+              let active-br = mask-diff active t1
+              in if active-br == 0 then p1
+              else
+                let py = anf-count-mask slab entries watched active-br (AnfNodeId b)
+                in case py of
+                  (_, ty) ->
+                    let pn = anf-count-mask slab entries watched (mask-diff active-br ty) (AnfNodeId ext)
+                    in swar-add p1 (swar-max py pn)
+      else if tag == anf-tag-switch && aux == 0 then
+        let p1 = anf-count-mask slab entries watched active (AnfNodeId a)
+        in case p1 of
+          (_, t1) ->
+            let active-alts = mask-diff active t1
+            in if active-alts == 0 then p1
+            else swar-add p1 (anf-alts-count-mask slab entries watched b (wrapping-add-u32 b ext) active-alts (0, 0))
+      else if tag == anf-tag-app then
+        let p0 = anf-count-mask slab entries watched active (AnfNodeId a)
+        in anf-range-sum-count-mask slab entries watched b (wrapping-add-u32 b ext) active p0
+      else if tag == anf-tag-ctor then
+        if aux == sym-raw-tuple then
+          let u = anf-uses-mask slab entries watched active nid in (u, u)
+        else anf-range-sum-count-mask slab entries watched a (wrapping-add-u32 a b) active (0, 0)
+      else
+        let u = anf-uses-mask slab entries watched active nid in (u, u)
+
+collect-single-from-mask: List ParamBinding -> U64 -> DenseBitSet -> DenseBitSet
+collect-single-from-mask pids twice acc = case pids of
+  Nil -> acc
+  Cons pb rest ->
+    let
+      m = wrapping-shl-u64 1 (param-idx-raw pb.param)
+      acc1 = if bit-and-u64 twice m == 0 then bitset-set acc (u32-to-u64 (local-id-raw pb.local)) else acc
+    in collect-single-from-mask rest twice acc1
+
 single-use-pids-anf: AnfSlab -> List ParamBinding -> AnfNodeId -> DenseBitSet -> DenseBitSet
 single-use-pids-anf slab pids body-nid acc = case pids of
   Nil -> acc
+  Cons pb Nil ->
+    if anf-local-use-count slab pb.local body-nid <= 1 then bitset-set acc (u32-to-u64 (local-id-raw pb.local)) else acc
+  _ -> case build-pid-watch pids Nil bitset-empty 0 of
+    Some (entries, watched, all-mask) ->
+      case anf-count-mask slab entries watched all-mask body-nid of
+        (_, twice) -> collect-single-from-mask pids twice acc
+    None -> single-use-pids-anf-slow slab pids body-nid acc
+
+single-use-pids-anf-slow: AnfSlab -> List ParamBinding -> AnfNodeId -> DenseBitSet -> DenseBitSet
+single-use-pids-anf-slow slab pids body-nid acc = case pids of
+  Nil -> acc
   Cons pb rest ->
     let acc1 = if anf-local-use-count slab pb.local body-nid <= 1 then bitset-set acc (u32-to-u64 (local-id-raw pb.local)) else acc
-    in single-use-pids-anf slab rest body-nid acc1
+    in single-use-pids-anf-slow slab rest body-nid acc1
 
 -- Only the escape mask depends on the evolving callee masks. Keep the
 -- immutable clause inputs indexed by DefId across worklist revisits.

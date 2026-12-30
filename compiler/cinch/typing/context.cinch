@@ -83,8 +83,8 @@ export arrow-domain, arrow-pattern-scope, borrow-checked, char-value, checked-me
   checked-spawn, mut-reborrow-checked
 export checked-term-carrier, close-typing-context, close-typing-context-with-data
 export close-typing-context-with-definitions, close-typing-context-with-effects
-export close-typing-context-with-indexes, close-typing-context-with-usage, closure-refusal,
-  context-bodies
+export close-typing-context-with-indexes, close-typing-context-with-indexes-tuned,
+  close-typing-context-with-usage, closure-refusal, context-bodies
 export builtin-oneshot-transfer, context-body-context, context-guarded-bodies,
   context-task-forwarder, copy-out-checked, copyable-type
 export effect-for-label, effects-fit, element-of, empty-row, equal-type, equal-type-in,
@@ -420,10 +420,47 @@ close-typing-context-with-usage: Option TargetProfile -> list/List (String, Kind
 close-typing-context-with-usage profile kinds declarations effects datas definitions usage =
   close-typing-context-using (kind-declarations (kernel-effect-kinds <> kinds)) declarations effects datas definitions usage
     (\operation -> operation-registered operation declarations) (\unit -> close-globals-with-source-data profile declarations definitions datas)
+chunk-globals: Nat -> Nat -> list/List CoreGlobal -> list/List CoreGlobal -> list/List (list/List CoreGlobal) -> list/List (list/List CoreGlobal)
+chunk-globals size remaining items cur acc = case items of
+  [] -> case cur of
+    [] -> list/reverse acc
+    _ -> list/reverse (list/reverse cur : acc)
+  item : rest ->
+    if remaining <= 1 then chunk-globals size size rest [] (list/reverse (item : cur) : acc)
+    else chunk-globals size (remaining - 1) rest (item : cur) acc
+global-types-parallel: Bool -> KindIndex -> list/List CoreGlobal -> Bool
+global-types-parallel parallel kinds declarations =
+  if parallel && list/length-nat declarations >= 128 then
+    all (\b -> b) (parMap (\batch -> global-types kinds batch) (chunk-globals 64 64 declarations [] []))
+  else global-types kinds declarations
 close-typing-context-with-indexes: Option TargetProfile -> KindDeclarations -> GlobalDeclarations -> list/List CoreEffect -> list/List CoreData -> list/List CoreDefinition -> list/List UsageShape -> Option TypingContext
 close-typing-context-with-indexes profile kinds declarations effects datas definitions usage =
-  close-typing-context-using (prefix-kind-declarations kernel-effect-kinds kinds) (declarations.global-declarations) effects datas definitions usage
-    (indexed-operation-registered declarations) (\unit -> close-indexed-globals profile declarations definitions datas)
+  close-typing-context-with-indexes-tuned False profile kinds declarations effects datas definitions usage
+close-typing-context-with-indexes-tuned: Bool -> Option TargetProfile -> KindDeclarations -> GlobalDeclarations -> list/List CoreEffect -> list/List CoreData -> list/List CoreDefinition -> list/List UsageShape -> Option TypingContext
+close-typing-context-with-indexes-tuned parallel profile kinds declarations effects datas definitions usage =
+  let pkinds = prefix-kind-declarations kernel-effect-kinds kinds
+      decls = declarations.global-declarations
+  in if parallel then
+    let defined = pkinds.kind-index
+        all-kinds = extend-kind-index defined (constructor-index-kinds datas <> builtin-constructor-index-kinds decls)
+        ((meta-ok, owners-opt, usage-ok), closed-globals) = parBoth
+          (\() ->
+            let ok0 = nominal-index-closed defined (pkinds.kinds)
+                  && global-types-parallel True all-kinds decls
+                  && effects-registered all-kinds (indexed-operation-registered declarations) empty effects
+                  && task-data-closed all-kinds datas
+            in if ok0 then
+              (True, index-checked-usage all-kinds usage empty, usage-schemes-closed usage decls datas)
+            else (False, None, False))
+          (\() -> close-indexed-globals profile declarations definitions datas)
+    in case (meta-ok, owners-opt, usage-ok, closed-globals) of
+      (True, Some owners, True, Some globals) ->
+        let certified-owners = annotate-usage-restriction-certificate datas usage owners in
+        Some (TypingContext all-kinds globals effects datas (task-forwarder-names definitions) certified-owners [] [] [] [] (build-data-map datas) (build-signature-owners (globals.declarations) empty)
+          (foldl add-equation-arity empty definitions) [] [] [] (global-proof-scope globals) (prepare-reduction [] []))
+      _ -> None
+  else
+    close-typing-context-using pkinds decls effects datas definitions usage (indexed-operation-registered declarations) (\unit -> close-indexed-globals profile declarations definitions datas)
 close-typing-context-using: KindDeclarations -> list/List CoreGlobal -> list/List CoreEffect -> list/List CoreData -> list/List CoreDefinition -> list/List UsageShape -> (CoreOperation -> Bool) -> (Unit -> Option CoreGlobals) -> Option TypingContext
 close-typing-context-using kinds declarations effects datas definitions usage registered close =
   let defined = kinds.kind-index

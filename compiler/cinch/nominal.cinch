@@ -727,14 +727,29 @@ usage-contract-keys row seen = case row of
   JObjEnd -> length-nat seen == 7
   other -> False
 -- | Absence preserves old metadata; a present proof must cover a nonempty data family completely.
+list-to-unit-map: list/List String -> HashMap String () -> HashMap String ()
+list-to-unit-map names acc = case names of
+  [] -> acc
+  name : rest -> list-to-unit-map rest (hash-map/insert name () acc)
+valid-constructors-small: Json -> list/List String -> Nat -> Bool
+valid-constructors-small rows seen count = case rows of
+  JArr (JStr name) rest | byte-length name > 0 && not (elem name seen) ->
+    if count >= 12 then
+      case constructor-index rest (list-to-unit-map (name : seen) empty) (count + 1) of
+        Some _ -> True
+        None -> False
+    else valid-constructors-small rest (name : seen) (count + 1)
+  JArrEnd -> True
+  other -> False
 valid-nominal-body: Json -> Bool
 valid-nominal-body row = let kind = text (field "kind" row) in
   let usage = present "usage" row in
   if kind == "data" then null-field "refinement" row &&
-    (case constructor-index (field "constructors" row) empty 0 of
-      None -> False
-      Some (constructors, count) -> not usage ||
-        (count > 0 && usage-contract-keys row [] && usage-rows-valid (field "usage" row) constructors empty count))
+    (if not usage then valid-constructors-small (field "constructors" row) [] 0
+     else case constructor-index (field "constructors" row) empty 0 of
+       None -> False
+       Some (constructors, count) ->
+         count > 0 && usage-contract-keys row [] && usage-rows-valid (field "usage" row) constructors empty count)
   else not usage && (if kind == "refinement" then null-field "constructors" row && valid-refinement-row row
     -- Family equations live in exports.type_families. The resolved scheme
     -- carries only the family identity and parameters.
@@ -751,13 +766,21 @@ valid-nominals rows seen = case rows of
     && valid-nominals rest (hash-map/insert identity () seen)
   JArrEnd -> True
   other -> False
+valid-nominals-small: Json -> list/List String -> Nat -> Bool
+valid-nominals-small rows seen count = case rows of
+  JArr row rest -> let identity = text (field "identity" row) in
+    not (elem identity seen) && valid-nominal-entry identity row
+    && (if count >= 12 then valid-nominals rest (list-to-unit-map (identity : seen) empty)
+        else valid-nominals-small rest (identity : seen) (count + 1))
+  JArrEnd -> True
+  other -> False
 -- | Validate a standalone defining contract with the same rules as occurrence-resolved nominal rows.
 nominal-entry-valid: Json -> Bool
 nominal-entry-valid row = valid-nominal-entry (text (field "identity" row)) row
 resolved-entry-valid: Json -> Bool
 resolved-entry-valid metadata = present "resolved" metadata && (case field "resolved" metadata of
   JNull -> True
-  row -> nonempty (field "scheme" row) && valid-nominals (field "nominals" row) empty && valid-measures (field "measures" row) [])
+  row -> nonempty (field "scheme" row) && valid-nominals-small (field "nominals" row) [] 0 && valid-measures (field "measures" row) [])
 resolved-nominals: Json -> Json
 resolved-nominals metadata = case field "resolved" metadata of JNull -> JArrEnd; row -> append-rows (field "nominals" row) (measure-nominals (field "measures" row))
 append-rows: Json -> Json -> Json

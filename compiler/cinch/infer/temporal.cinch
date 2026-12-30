@@ -17,7 +17,7 @@ import cinch/core/scheme (scheme-equivalent)
 import cinch/core/syntax (
   CArgument, CArgumentsEnd, CInt, CPWild, CPrimitive, CString, CoreData, MkCoreData, core-data-name
 )
-import cinch/dictionary (check-instance-coherence, inventory-candidates, module-dict-table)
+import cinch/dictionary (check-instance-coherence, check-instance-coherence-parallel, inventory-candidates, module-dict-table)
 import cinch/document
 import cinch/elaboration (
   MkBodyContext, MkBvContext, MkCapabilityBinding, MkCheckedBinding, MkCheckedBodies
@@ -77,7 +77,7 @@ import cinch/type/syntax (
 )
 import cinch/typing (checked-definition-error)
 import cinch/typing/context (
-  TypingContext, append-typing-forwarders, close-typing-context-with-indexes, closure-refusal,
+  TypingContext, append-typing-forwarders, close-typing-context-with-indexes-tuned, closure-refusal,
   with-typing-rules
 )
 import cinch/usage (
@@ -326,7 +326,7 @@ source-check-declarations tuning imports classes families all declarations prepa
       let (bindings, body-store) = cache-body-context (bv : conditional) conditional-store in
       let contract-index = index-native-contracts all hash-map/empty in
       let validated = source-header-contracts-indexed classes kinds bindings all contract-index base body-store in
-      let coherent = check-instance-coherence (env-instances bindings <> conditional-heads bindings hash-map/empty) validated in
+      let coherent = check-instance-coherence-parallel (tuning.workers > 1) (env-instances bindings <> conditional-heads bindings hash-map/empty) validated in
       let (effects, effect-store) = checked-effects kinds bindings base coherent in
       let body-clauses = clause-index body-declarations in
       let linked = context-with-bisim-env bindings body-clauses (context-with-effects effects kinds) in
@@ -806,7 +806,7 @@ check-global-core-retaining tuning kinds bindings instances datas definitions us
   let headers = kinds.kind-declarations
       globals = instance-globals instances (global-bindings st bindings empty-global-declarations)
       lemmas = backed-proof-lemmas definitions (env-proof-lemmas bindings)
-  in case close-typing-context-with-indexes (tuning.target-profile) headers globals (kinds.effects) datas definitions usage of
+  in case close-typing-context-with-indexes-tuned (tuning.workers > 1) (tuning.target-profile) headers globals (kinds.effects) datas definitions usage of
     Some closed | core-proof-schemes-backed definitions lemmas ->
       let typed = with-typing-rules (context-type-families kinds) (context-promoted-fns kinds) lemmas closed
           checked = check-instance-globals typed instances (check-core-closed-tuned tuning typed definitions st)

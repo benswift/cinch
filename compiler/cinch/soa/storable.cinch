@@ -52,10 +52,12 @@ export pcol-byte-length, pcol-get, pcol-get-or, pcol-push, pcol-push-only, pcol-
 export alloc-bytes-u64, copy-bytes-u64
 export safe-load-u8, safe-store-u8, safe-load-u16-le, safe-store-u16-le
 export safe-load-u32-le, safe-store-u32-le, safe-load-u64-le, safe-store-u64-le
-export ColBuilder, cbuild-empty, cbuild-with-capacity, cbuild-length, cbuild-length-keep,
+export ColBuilder (..), cbuild-empty, cbuild-with-capacity, cbuild-length, cbuild-length-keep,
   cbuild-is-empty
 export cbuild-get-or-keep, cbuild-load-u64-at-keep, cbuild-push, cbuild-push-only, cbuild-set,
   cbuild-to-packed, freeze-col
+export cbuild-ensure-cap-stride, cbuild-push-u32-only, cbuild-push-u64-only,
+  cbuild-push-header-only, cbuild-push-span-only
 export FrozenCol, fcol-empty, fcol-from-packed, fcol-to-packed, fcol-length, fcol-is-empty
 export fcol-byte-length, fcol-get, fcol-get-or, fcol-slice, fcol-raw-bytes
 export DenseCol, dcol-empty, dcol-with-capacity, dcol-length, dcol-is-empty
@@ -550,6 +552,54 @@ cbuild-push-only: forall idx a. Storable a => (ColBuilder idx a) %1 -> a -> ColB
 cbuild-push-only builder val =
   let ready = cbuild-ensure-cap builder
   in cbuild-push-fast ready val
+
+cbuild-ensure-cap-stride: forall idx a. (ColBuilder idx a) %1 -> U64 -> ColBuilder idx a
+cbuild-ensure-cap-stride builder stride = case builder of
+  MkColBuilder buf len cap ->
+    if ne-u64 cap 0 && lt-u64 len cap then
+      MkColBuilder buf len cap
+    else
+      let
+        next-len = wrapping-add-u64 len 1
+        new-cap = grow-pcol-cap cap next-len
+        new-buf = alloc-bytes-u64 (wrapping-mul-u64 new-cap stride)
+        copied = copy-bytes-u64 new-buf buf 0 0 (wrapping-mul-u64 len stride)
+      in MkColBuilder new-buf len new-cap
+
+cbuild-push-u32-only: forall idx. (ColBuilder idx U32) %1 -> U32 -> ColBuilder idx U32
+cbuild-push-u32-only builder val = case cbuild-ensure-cap-stride builder 4 of
+  MkColBuilder buf len cap ->
+    let
+      byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 len 4)
+      done = safe-store-u32-le buf byte-off val
+    in MkColBuilder buf (wrapping-add-u64 len 1) cap
+
+cbuild-push-u64-only: forall idx. (ColBuilder idx U64) %1 -> U64 -> ColBuilder idx U64
+cbuild-push-u64-only builder val = case cbuild-ensure-cap-stride builder 8 of
+  MkColBuilder buf len cap ->
+    let
+      byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 len 8)
+      done = safe-store-u64-le buf byte-off val
+    in MkColBuilder buf (wrapping-add-u64 len 1) cap
+
+cbuild-push-header-only: forall idx. (ColBuilder idx NodeHeader) %1 -> U8 -> U8 -> U16 -> U32 -> ColBuilder idx NodeHeader
+cbuild-push-header-only builder tag flg arity aux = case cbuild-ensure-cap-stride builder 8 of
+  MkColBuilder buf len cap ->
+    let
+      byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 len 8)
+      done = safe-store-u64-le buf byte-off (pack-node-header tag flg arity aux)
+    in MkColBuilder buf (wrapping-add-u64 len 1) cap
+
+cbuild-push-span-only: forall idx. (ColBuilder idx CompactSpan) %1 -> Span -> ColBuilder idx CompactSpan
+cbuild-push-span-only builder sp = case cbuild-ensure-cap-stride builder 16 of
+  MkColBuilder buf len cap ->
+    let
+      off = wrapping-u64-to-i64 (wrapping-mul-u64 len 16)
+      u0 = safe-store-u32-le buf off (wrapping-u64-to-u32 (span-start sp))
+      u1 = safe-store-u32-le buf (wrapping-add-i64 off 4) (wrapping-u64-to-u32 (span-end sp))
+      u2 = safe-store-u32-le buf (wrapping-add-i64 off 8) (wrapping-u64-to-u32 (lex/span-line sp))
+      u3 = safe-store-u32-le buf (wrapping-add-i64 off 12) (wrapping-u64-to-u32 (span-col sp))
+    in MkColBuilder buf (wrapping-add-u64 len 1) cap
 
 cbuild-push: forall idx a. (ArenaIndex idx, Storable a) => (ColBuilder idx a) %1 -> a -> (ColBuilder idx a, idx)
 cbuild-push builder val =

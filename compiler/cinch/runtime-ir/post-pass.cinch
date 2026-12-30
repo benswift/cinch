@@ -66,7 +66,7 @@ import cinch/runtime-ir/tail (proof-worker-stages-named, source-tail-clauses)
 import cinch/runtime-ir/coalesce (coalesce-fn-ir)
 import cinch/runtime-ir/workers (dispatch-demand, workers)
 
-export apply-entry-with-linkage, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, drain-workers-tuned, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf
+export apply-entry-with-linkage, build-anf-bundle, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, drain-workers-tuned, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, finish-binding-index, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, index-bindings-meta, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf
 
 program-data: ProgramInfo -> list/List CoreData
 program-data info = case info.index-of of DataIndex datas types constructors unpacked vlayouts -> datas
@@ -283,6 +283,16 @@ index-bindings-meta bindings decls datas mods =
       hints = collect-function-hints mods None
   in (callable, foreigns-raw, has-isa, init-own, origins, hints)
 
+build-anf-bundle: list/List CoreDefinition -> AnfBundle
+build-anf-bundle definitions = anf-build-bundle definitions
+
+finish-binding-index: list/List CoreDefinition -> AnfBundle -> (CallableBindings, ForeignBindings, Bool, OwnershipPlan, list/List U64, Option (HashMap String FunctionHints)) -> BindingIndex
+finish-binding-index definitions anf-bundle meta-res = case meta-res of
+  (callable, foreigns-raw, has-isa, init-own, origins, hints) ->
+    let foreigns = if has-isa then propagate-foreign-isa-on-bundle anf-bundle foreigns-raw else foreigns-raw
+        worker-table = index-definitions-from-anf definitions anf-bundle 0 hash-map/empty
+    in BindingIndex callable foreigns hints worker-table init-own origins
+
 index-bindings-and-anf-tuned: CompileTuning -> CheckedProgram -> list/List CoreDefinition -> (BindingIndex, AnfBundle)
 index-bindings-and-anf-tuned tuning checked definitions =
   let elab = checked.elaboration
@@ -290,16 +300,14 @@ index-bindings-and-anf-tuned tuning checked definitions =
       decls = elaboration-declarations elab
       datas = elaboration-data elab
       mods = checked.surface.modules
-      (anf-bundle, (callable, foreigns-raw, has-isa, init-own, origins, hints)) =
+      (anf-bundle, meta-res) =
         if tuning.workers == 1 then
           (anf-build-bundle definitions, index-bindings-meta bindings decls datas mods)
         else
           parBoth
             (\() -> anf-build-bundle definitions)
             (\() -> index-bindings-meta bindings decls datas mods)
-      foreigns = if has-isa then propagate-foreign-isa-on-bundle anf-bundle foreigns-raw else foreigns-raw
-      worker-table = index-definitions-from-anf definitions anf-bundle 0 hash-map/empty
-  in (BindingIndex callable foreigns hints worker-table init-own origins, anf-bundle)
+  in (finish-binding-index definitions anf-bundle meta-res, anf-bundle)
 
 index-bindings-and-anf: CheckedProgram -> list/List CoreDefinition -> (BindingIndex, AnfBundle)
 index-bindings-and-anf checked definitions = index-bindings-and-anf-tuned default-tuning checked definitions

@@ -33,15 +33,16 @@ import cinch/core/syntax (
 import cinch/nominal (GlobalSymbol)
 import cinch/soa/index (ExtraPool, MkNodeHeader, NodeHeader, nat-to-u64-clamped)
 import cinch/soa/storable (
-  ColBuilder, CompactSpan, cbuild-length-keep, cbuild-push, cbuild-push-only, cbuild-with-capacity,
-  compact-span-from, fcol-get-or, fcol-length, freeze-col
+  ColBuilder, CompactSpan, cbuild-length-keep, cbuild-push, cbuild-push-header-only,
+  cbuild-push-span-only, cbuild-push-u32-only, cbuild-push-u64-only, cbuild-with-capacity,
+  fcol-get-or, fcol-length, freeze-col
 )
 import cinch/soa/sym-pool (
   SymBuilder, SymPool, freeze-symbols, sym-builder-intern-u32, sym-is-main-or-proxy,
   sym-builder-with-capacity, sym-raw-none, sym-raw-tuple
 )
 import cinch/soa/type-pool (
-  TypeBuilder, TypeId, TypePool, freeze-types, type-builder-intern-utype,
+  TypeBuilder, TypeId, TypePool, cbuild-push-type-id-only, freeze-types, type-builder-intern-utype,
   type-builder-with-capacity, type-id-raw
 )
 import cinch/type (scheme-body)
@@ -203,40 +204,35 @@ all-erased-openings-core: List (Nat, UType) -> Bool
 all-erased-openings-core openings =
   all (\pair -> case pair of (_, URigid _ _ _ k) -> erased-opening-kind k; _ -> False) openings
 
-emit-anf-node-only: AnfBuilder %1 -> U32 -> Span -> UType -> U8 -> U8 -> U16 -> U32 -> U32 -> U32 -> U32 -> AnfBuilder
-emit-anf-node-only bld sub-start sp ty tag flags arity aux a b ext = case bld of
+emit-anf-node-at: AnfBuilder %1 -> U32 -> Span -> UType -> U8 -> U8 -> U16 -> U32 -> U32 -> U32 -> U32 -> (AnfBuilder, AnfNodeId)
+emit-anf-node-at bld sub-start sp ty tag flags arity aux a b ext = case bld of
   AnfBuilder syms tpool hdrs tcol ca cb ce csub spans epool cls defs mloc ->
     let
+      (hdrs0, cur) = cbuild-length-keep hdrs
       (syms1, tpool1, tid) = type-builder-intern-utype syms tpool ty
-      (hdrs1, _) = cbuild-push hdrs (MkNodeHeader tag flags arity aux)
-      (tcol1, _) = cbuild-push tcol tid
-      (ca1, _) = cbuild-push ca a
-      (cb1, _) = cbuild-push cb b
-      (ce1, _) = cbuild-push ce ext
-      (csub1, _) = cbuild-push csub sub-start
-      (spans1, _) = cbuild-push spans (compact-span-from sp)
-    in AnfBuilder {
-      ab-syms = syms1,
-      ab-types = tpool1,
-      ab-headers = hdrs1,
-      ab-type-col = tcol1,
-      ab-a = ca1,
-      ab-b = cb1,
-      ab-extra = ce1,
-      ab-sub-start = csub1,
-      ab-spans = spans1,
-      ab-extra-pool = epool,
-      ab-clauses = cls,
-      ab-defs = defs,
-      ab-max-local = mloc,
-    }
-
-emit-anf-node-at: AnfBuilder %1 -> U32 -> Span -> UType -> U8 -> U8 -> U16 -> U32 -> U32 -> U32 -> U32 -> (AnfBuilder, AnfNodeId)
-emit-anf-node-at bld sub-start sp ty tag flags arity aux a b ext =
-  let
-    bld1 = emit-anf-node-only bld sub-start sp ty tag flags arity aux a b ext
-    (bld2, len-after) = builder-cur-node-idx bld1
-  in (bld2, AnfNodeId (wrapping-u64-to-u32 (wrapping-sub-u64 (u32-to-u64 len-after) 1)))
+      hdrs1 = cbuild-push-header-only hdrs0 tag flags arity aux
+      tcol1 = cbuild-push-type-id-only tcol tid
+      ca1 = cbuild-push-u32-only ca a
+      cb1 = cbuild-push-u32-only cb b
+      ce1 = cbuild-push-u32-only ce ext
+      csub1 = cbuild-push-u32-only csub sub-start
+      spans1 = cbuild-push-span-only spans sp
+      next = AnfBuilder {
+        ab-syms = syms1,
+        ab-types = tpool1,
+        ab-headers = hdrs1,
+        ab-type-col = tcol1,
+        ab-a = ca1,
+        ab-b = cb1,
+        ab-extra = ce1,
+        ab-sub-start = csub1,
+        ab-spans = spans1,
+        ab-extra-pool = epool,
+        ab-clauses = cls,
+        ab-defs = defs,
+        ab-max-local = mloc,
+      }
+    in (next, AnfNodeId (wrapping-u64-to-u32 cur))
 
 emit-anf-leaf: AnfBuilder %1 -> Span -> UType -> U8 -> U8 -> U16 -> U32 -> U32 -> U32 -> U32 -> (AnfBuilder, AnfNodeId)
 emit-anf-leaf bld sp ty tag flags arity aux a b ext =
@@ -295,7 +291,7 @@ intern-type-in-builder bld ty =
 append-extra: (ColBuilder U64 U64) %1 -> List U64 -> ColBuilder U64 U64
 append-extra pool words = case words of
   Nil -> pool
-  Cons word rest -> append-extra (cbuild-push-only pool word) rest
+  Cons word rest -> append-extra (cbuild-push-u64-only pool word) rest
 
 freeze-extra: (ColBuilder U64 U64) %1 -> ExtraPool
 freeze-extra pool =

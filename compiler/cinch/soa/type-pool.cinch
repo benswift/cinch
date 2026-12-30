@@ -33,9 +33,9 @@ import cinch/soa/sym-pool (
   sym-raw-u16, sym-raw-u32, sym-raw-u64, sym-raw-u8, sym-raw-unit, sym-raw-usize
 )
 import cinch/soa/type-id (
-  TypeId, builtin-type-count, type-id-bool, type-id-bytes, type-id-char, type-id-error,
-  type-id-f32, type-id-f64, type-id-i128, type-id-i16, type-id-i32, type-id-i64, type-id-i8,
-  type-id-int, type-id-isize, type-id-nat, type-id-raw, type-id-string, type-id-symbol,
+  TypeId, builtin-type-count, cbuild-push-type-id-only, type-id-bool, type-id-bytes, type-id-char,
+  type-id-error, type-id-f32, type-id-f64, type-id-i128, type-id-i16, type-id-i32, type-id-i64,
+  type-id-i8, type-id-int, type-id-isize, type-id-nat, type-id-raw, type-id-string, type-id-symbol,
   type-id-u128, type-id-u16, type-id-u32, type-id-u64, type-id-u8, type-id-unit, type-id-usize
 )
 import cinch/type/syntax (
@@ -64,7 +64,7 @@ import relation/eq (Eq)
 import relation/ord (Ord)
 import text/show (Show)
 
-export TypeId (..), type-id-raw, type-id-error, type-id-unit, type-id-bool
+export TypeId (..), type-id-raw, type-id-error, type-id-unit, type-id-bool, cbuild-push-type-id-only
 export type-id-int, type-id-nat, type-id-char, type-id-string, type-id-bytes
 export type-id-i8, type-id-i16, type-id-i32, type-id-i64, type-id-i128, type-id-isize
 export type-id-u8, type-id-u16, type-id-u32, type-id-u64, type-id-u128, type-id-usize
