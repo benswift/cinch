@@ -8376,7 +8376,7 @@ struct Checker {
     /// recursion check (a looping function must not inhabit a `Prop`).
     logical_refs: HashMap<(String, String), Vec<(String, String)>>,
     /// Replayed contracts and checked bodies for the runtime projection.
-    imported_invocations: HashMap<String, String>,
+    imported_invocations: HashMap<String, crate::interface::JsonValue>,
     effect_bodies: HashMap<String, EffectBody>,
     /// Verified result fields and list elements, indexed by helper identity.
     list_contracts: HashMap<GlobalId, (usize, ListContract)>,
