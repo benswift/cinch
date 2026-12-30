@@ -14863,6 +14863,7 @@ impl Checker {
                 scc_of[m] = sid;
             }
         }
+        let (_, runtime_may) = self.invocation_divergence();
         let debug = std::env::var_os("CINCH_DEBUG_REDUNDANT_DIVERGES").is_some();
         if debug {
             eprintln!("cinch.redundant-diverges candidates={}", candidates.len());
@@ -14881,7 +14882,12 @@ impl Checker {
             let calls_external_div = members.iter().any(|&u| {
                 edges[u]
                     .iter()
-                    .any(|&v| scc_of[v] != sid && reaches_any_div[v])
+                    .any(|&v| {
+                        if scc_of[v] == sid || !reaches_any_div[v] { return false; }
+                        let target = fn_id(&names[v].0, &names[v].1);
+                        let caller = fn_id(&names[u].0, &names[u].1);
+                        runtime_may.contains(target.as_str()) && self.invokes(caller.as_str(), target.as_str())
+                    })
             });
             if calls_external_div {
                 if debug {
@@ -15825,6 +15831,9 @@ impl Checker {
     }
 
     pub(crate) fn import_iface_assertions(&mut self, iface: &crate::interface::Iface) {
+        if let Some(claims) = crate::native_wire::effects::replay(&iface.exports.extra, &iface.exports.values) {
+            self.imported_invocations.extend(claims);
+        }
         for inst in &iface.exports.instances {
             self.cancel_imported_inst_methods
                 .entry(inst.id.clone())
@@ -46431,6 +46440,9 @@ fn check_program_multi_full_prepared_core(
                     "checked module {module} has no canonical native source table"
                 ))
             })?;
+            if let Some(claims) = crate::native_wire::effects::section(&native_table, &iface.exports.values) {
+                iface.exports.extra.insert("effect_refinements".into(), claims);
+            }
             iface.exports.extra.insert("native_module".into(), native_table);
             if let Some(inputs) = frozen_meta_inputs.remove(module) {
                 iface.exports.extra.insert("meta_snapshots".into(), crate::interface::JsonValue::Obj(inputs));

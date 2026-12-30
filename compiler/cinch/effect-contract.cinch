@@ -1,0 +1,119 @@
+-- Optional invocation contracts. The portable declaration and resolved
+-- scheme are already checked at admission. Replay a deliberately small
+-- grammar over that exact declaration. Neither a digest nor a label alone
+-- can introduce an edge omission.
+import cinch/document
+import cinch/nominal (interface-global, raw-interface-global)
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/list as list
+import data/option (from)
+
+export effect-section, valid-effects, effect-imports, omitted
+
+version: String
+version = "cinch/invocation/1"
+
+get: String -> Json -> Json
+get key doc = case doc of
+  JObj name value rest -> if name == key then value else get key rest
+  _ -> JNull
+
+variable: String -> Json
+variable name = JArr (JStr "EVar") (JArr (JStr name) JArrEnd)
+
+binder: Json -> String
+binder pat = case pat of
+  JArr (JStr "PVar") (JArr (JStr name) JArrEnd) -> name
+  _ -> ""
+
+-- These templates have two value arguments, no evidence prefix and a
+-- single application stage. The first formal is returned nowhere.
+rule: String -> String -> Json -> String
+rule f xs body =
+  if f == "" || xs == "" || f == xs then ""
+  else if json-eq body (variable xs) then "unused"
+  else case body of
+    JArr (JStr "EApp") (JArr partial (JArr last JArrEnd)) | json-eq last (variable xs) ->
+      case partial of
+        JArr (JStr "EApp") (JArr start (JArr seed JArrEnd)) ->
+          (case start of
+            JArr (JStr "EApp") (JArr head (JArr arg JArrEnd)) ->
+              if json-eq arg (variable f)
+                && json-eq head (variable (interface-global "data/list.foldl"))
+                && json-eq seed (JArr (JStr "ELitInt") (JArr (JStr "0") JArrEnd))
+              then "foldl" else ""
+            JArr (JStr "EVar") (JArr (JStr name) JArrEnd) ->
+              if json-eq seed (variable f) && name /= f && name /= xs then from "" (raw-interface-global name) else ""
+            _ -> "")
+        _ -> ""
+    _ -> ""
+
+definitions: Json -> HashMap String String -> HashMap String String
+definitions rows acc = case rows of
+  JArr row rest ->
+    let next = case row of
+          JArr (JStr "DFun") (JArr (JStr name) (JArr (JArr clause JArrEnd) JArrEnd)) ->
+            (case (raw-interface-global name, clause) of
+              (Some symbol, JArr (JArr a (JArr b JArrEnd)) (JArr body JArrEnd)) ->
+                hash-map/insert symbol (rule (binder a) (binder b) body) acc
+              _ -> acc)
+          _ -> acc
+    in definitions rest next
+  _ -> acc
+
+public: HashMap String String -> Json -> Json
+public rules values = case values of
+  JArr value rest ->
+    let more = public rules rest in
+    (case (get "symbol" value, get "arity" value, get "resolved" value) of
+      (JStr name, JNum 2, JObj _ _ _) -> case hash-map/lookup name rules of
+        Some claim | claim /= "" && claim /= name -> JArr (JArr (JStr name) (JArr (JStr claim) JArrEnd)) more
+        _ -> more
+      _ -> more)
+  _ -> JArrEnd
+
+effect-section: Json -> Json
+effect-section exports =
+  let table = get "native_module" exports
+      rows = public (definitions (get "declarations" table) hash-map/empty) (get "values" exports)
+  in case rows of
+    JArrEnd -> JNull
+    _ -> JArr (JStr version) rows
+
+valid-effects: Json -> Bool
+valid-effects exports = case get "effect_refinements" exports of
+  JNull -> True
+  JArr (JStr tag) _ -> tag /= version || json-eq (get "effect_refinements" exports) (effect-section exports)
+  _ -> False
+
+import-rows: Json -> HashMap String String -> HashMap String String
+import-rows rows acc = case rows of
+  JArr (JArr (JStr name) (JArr (JStr claim) JArrEnd)) rest ->
+    import-rows rest (hash-map/insert (interface-global name) claim acc)
+  _ -> acc
+
+effect-imports: List (String, Json) -> HashMap String String
+effect-imports docs =
+  let step = \acc (_, doc) ->
+        let exports = get "exports" doc in
+        case get "effect_refinements" exports of
+          JArr (JStr tag) rows | tag == version && valid-effects exports -> import-rows rows acc
+          _ -> acc
+  in list/foldl step hash-map/empty docs
+
+-- Delegate only along exact identities with the same argument order.
+-- Each delegate has at most one successor. After visiting as many
+-- bindings as there are declarations, another edge must repeat a node.
+follow: HashMap String String -> Nat -> String -> String -> Bool
+follow rules remaining name xs =
+  if remaining == 0 then False else case hash-map/lookup name rules of
+    Some "unused" -> True
+    Some "foldl" -> xs == "data/core.Nil"
+    Some target -> follow rules (remaining - 1) (interface-global target) xs
+    None -> False
+
+omitted: HashMap String String -> String -> Nat -> List String -> Bool
+omitted rules name pos shapes = case shapes of
+  [_, xs] -> pos == 0 && follow rules (hash-map/size rules) name xs
+  _ -> False

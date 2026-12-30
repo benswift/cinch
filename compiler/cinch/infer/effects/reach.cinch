@@ -9,8 +9,8 @@ import data/list as list
 
 export action-reach
 
-action-reach: HashMap String CoreDefinition -> HashMap String (List String) -> HashMap String (List String) -> List String -> (HashMap String (List String), HashMap String (List String))
-action-reach indexed fwd bwd roots =
+action-reach: HashMap String String -> HashMap String CoreDefinition -> HashMap String (List String) -> HashMap String (List String) -> List String -> (HashMap String (List String), HashMap String (List String))
+action-reach rules indexed fwd bwd roots =
   let (possible, names) = graph-walk bwd roots
       live = \name -> case hash-map/lookup name possible of
         None -> False
@@ -19,7 +19,7 @@ action-reach indexed fwd bwd roots =
         (edges, callers) -> case hash-map/lookup name indexed of
           None -> pair
           Some d ->
-            let refs = list/filter (\target -> live target && invoked indexed d target) (graph-neighbors fwd name)
+            let refs = list/filter (\target -> live target && invoked rules indexed d target) (graph-neighbors fwd name)
             in (hash-map/insert name refs edges, reverse-graph-edges name refs callers)
       (direct, reverse) = list/foldl step (hash-map/empty, hash-map/empty) names
       (reach, _) = graph-walk reverse roots

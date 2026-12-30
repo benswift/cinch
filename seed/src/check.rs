@@ -8375,8 +8375,10 @@ struct Checker {
     /// Each logical definition's logical references, for the mutual
     /// recursion check (a looping function must not inhabit a `Prop`).
     logical_refs: HashMap<(String, String), Vec<(String, String)>>,
-    /// Verified result fields and list elements, indexed by helper identity.
+    /// Replayed contracts and checked bodies for the runtime projection.
+    imported_invocations: HashMap<String, String>,
     effect_bodies: HashMap<String, EffectBody>,
+    /// Verified result fields and list elements, indexed by helper identity.
     list_contracts: HashMap<GlobalId, (usize, ListContract)>,
     structural_results: HashMap<GlobalId, (usize, ResultFacts)>,
     /// Per-definition arity and outgoing logical call-site origins for
@@ -9757,6 +9759,7 @@ impl Checker {
             pending_refs: Vec::new(),
             definition_refs: HashMap::new(),
             logical_refs: HashMap::new(),
+            imported_invocations: HashMap::new(),
             effect_bodies: HashMap::new(),
             list_contracts: HashMap::new(),
             structural_results: HashMap::new(),
@@ -29235,6 +29238,7 @@ include!("check_result_facts.rs");
 include!("check_list_metrics.rs");
 include!("check_invocation.rs");
 include!("check_progress.rs");
+include!("check_producer.rs");
 include!("check_decls.rs");
 #[path = "check_slots.rs"]
 mod slots;

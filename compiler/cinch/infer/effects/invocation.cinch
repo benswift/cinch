@@ -3,11 +3,13 @@
 
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (
-  CAlternative, CAlternativesEnd, CApply, CApplyEff, CCase, CEInstance, CIf, CLambda,
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CEInstance, CIf, CInt, CLambda, CPrimitive, CUnit,
   CLet, CLocal, CMethod, CPConstructor, CPVar, CPWild, CQualifiedUse, CUse,
   CorePattern, CoreTerm, any-runtime-child
 )
+import cinch/effect-contract (omitted)
 import cinch/export-type (defining-name)
+import cinch/infer/effects/producer (finite-steps)
 import cinch/infer/termination/arith (unwrap-app)
 import cinch/logical/results (spec-ctor-head-symbol)
 import cinch/nominal (GlobalSymbol, interface-identity)
@@ -17,13 +19,14 @@ import data/hash-map as hash-map
 import data/list as list
 import data/option (from)
 
-export invoked, demanded, shape
+export invoked
 
 data Target
   | Binding: String -> Target
   | Formal: Nat -> Target
 
 data Query = {
+  rules: HashMap String String,
   defs: HashMap String CoreDefinition,
   active: List String,
   target: Target,
@@ -48,10 +51,9 @@ matches target term = case target of
 shape: List (Nat, String) -> CoreTerm -> String
 shape env term = case unwrap-app term of
   (CLocal _ _ id _ _, []) -> from "" (list/lookup id env)
-  (head, []) -> case spec-ctor-head-symbol head of
+  (head, args) -> case spec-ctor-head-symbol head of
     Some symbol -> defining-name symbol
     _ -> ""
-  _ -> ""
 
 bind: List CorePattern -> List String -> List (Nat, String)
 bind pats shapes = case (pats, shapes) of
@@ -87,6 +89,23 @@ empty-fold head position facts = position == 0 && (case facts of
       _ -> False
   _ -> False)
 
+-- Only discharge the execution of a freshly delayed body. In particular
+-- a strict computation returning a task still has to run before launch.
+fresh-task: CoreTerm -> Bool
+fresh-task term = case term of
+  CPrimitive _ _ "thunk-delay" (CArgument _ (CLambda _ _ _ _) (CArgumentsEnd _)) -> True
+  CLambda _ _ _ _ -> True
+  _ -> False
+
+-- A constant result gives race an independent winner. A cooperative
+-- loop in each branch would give shutdown but no reason for a request.
+immediate: CoreTerm -> Bool
+immediate task = case task of
+  CPrimitive _ _ "thunk-delay" (CArgument _ value (CArgumentsEnd _)) -> immediate value
+  CLambda _ _ _ (CInt _ _ _) -> True
+  CLambda _ _ _ (CUnit _ _) -> True
+  _ -> False
+
 -- Try each feasible clause. A missing binder or an arity mismatch is
 -- not evidence that the actual argument can be discarded.
 #[diverges]
@@ -96,13 +115,21 @@ needs q env term =
   case term of
     CLet _ _ id _ _ rhs body ->
       let next = (id, shape env rhs) : env in
-      needs q next body || (visit rhs && (not (delayed q rhs) || needs (Query q.defs q.active (Formal id)) next body))
+      needs q next body || (visit rhs && (not (delayed q rhs) || needs (Query q.rules q.defs q.active (Formal id)) next body))
     CCase _ _ value arms -> visit value || alternatives q env (shape env value) arms
     CIf _ _ test yes no ->
       visit test || (case shape env test of
         "True" -> visit yes
         "False" -> visit no
         _ -> visit yes || visit no)
+    -- Every scope is checked independently by check-shutdown. Retain
+    -- the region, foreground, duration and all construction obligations.
+    CPrimitive _ _ op (CArgument _ r (CArgument _ a (CArgument _ b (CArgumentsEnd _)))) ->
+      visit r || (case op of
+        "conc-with-background" | fresh-task a -> visit b
+        "conc-timeout" | fresh-task b -> visit a
+        "conc-race" | fresh-task a && fresh-task b && (immediate a || immediate b) -> False
+        _ -> visit a || visit b)
     CApply _ _ _ _ -> query-call q env term
     CApplyEff _ _ _ _ _ -> query-call q env term
     _ -> matches q.target term || any-runtime-child visit term
@@ -120,7 +147,10 @@ alternatives q env evidence arms = case arms of
 
 query-call: Query -> List (Nat, String) -> CoreTerm -> Bool
 query-call q env term = case unwrap-app term of
-  (head, args) -> needs q env head || arguments q env head (list/map (shape env) args) 0 args
+  (head, args) ->
+    let facts = list/map (shape env) args in
+    (needs q env head && not (finite-steps q.defs head args)) || (if checked-fold q env head args then arguments q env head facts 1 (list/drop 1 args)
+      else arguments q env head facts 0 args)
 
 arguments: Query -> List (Nat, String) -> CoreTerm -> List String -> Nat -> List CoreTerm -> Bool
 arguments q env head facts position args = case args of
@@ -131,30 +161,78 @@ arguments q env head facts position args = case args of
 
 consumes: Query -> List (Nat, String) -> CoreTerm -> Nat -> List String -> Bool
 consumes q env head position facts =
-  if empty-fold head position facts then False else case head of
+  if empty-fold head position facts || skips-continuation head position facts then False else case head of
     CLambda _ _ (CPVar _ _ id _) body | position == 0 ->
-      needs (Query q.defs q.active (Formal id)) env body
+      needs (Query q.rules q.defs q.active (Formal id)) env body
     CLambda _ _ (CPWild _ _) _ | position == 0 -> False
     _ -> case global head of
       Some name | not (list/elem name q.active) -> case hash-map/lookup name q.defs of
-        Some d -> demand-in q.defs (name : q.active) d position facts
-        None -> True
+        Some d -> demand-in q.rules q.defs (name : q.active) d position facts
+        None -> not (omitted q.rules name position facts)
       _ -> True
 
-demand-in: HashMap String CoreDefinition -> List String -> CoreDefinition -> Nat -> List String -> Bool
-demand-in defs active d position facts =
+demand-in: HashMap String String -> HashMap String CoreDefinition -> List String -> CoreDefinition -> Nat -> List String -> Bool
+demand-in rules defs active d position facts =
   let check = \clause -> case clause of
         CoreClause _ pats body ->
           list/length-nat pats /= list/length-nat facts || (case list/nth position pats of
-            Some (CPVar _ _ id _) -> needs (Query defs active (Formal id)) (bind pats facts) body
+            Some (CPVar _ _ id _) -> needs (Query rules defs active (Formal id)) (bind pats facts) body
             Some (CPWild _ _) -> False
             _ -> True)
   in list/is-empty d.clauses || list/any check d.clauses
 
-demanded: HashMap String CoreDefinition -> CoreDefinition -> Nat -> List String -> Bool
-demanded defs d position facts = demand-in defs [d.name] d position facts
-
-invoked: HashMap String CoreDefinition -> CoreDefinition -> String -> Bool
-invoked defs d target =
+invoked: HashMap String String -> HashMap String CoreDefinition -> CoreDefinition -> String -> Bool
+invoked rules defs d target =
   list/any (\clause -> case clause of
-    CoreClause _ _ body -> needs (Query defs [d.name] (Binding target)) [] body) d.clauses
+    CoreClause _ _ body -> needs (Query rules defs [d.name] (Binding target)) [] body) d.clauses
+
+-- Postconditions concern a result only when evaluation returns. They do
+-- not discharge evaluation of the condition, let RHS or constructor fields.
+result-case: List (Nat, String) -> CoreTerm -> String
+result-case env value = case value of
+  CIf _ _ test yes no -> case shape env test of
+    "True" -> result-case env yes
+    "False" -> result-case env no
+    _ -> ""
+  CLet _ _ id _ _ rhs body -> result-case ((id, shape env rhs) : env) body
+  _ -> shape env value
+
+-- Propagate constructor predicates along the actual spine. A normal fold
+-- re-establishes the accumulator fact at each step. For fold-until only
+-- a verified Halt cuts off the suffix. Strict arguments are visited by
+-- query-call even when this predicate discharges the callback obligation.
+fold-safe: Query -> List (Nat, String) -> Bool -> Nat -> Nat -> CoreTerm -> String -> CoreTerm -> Bool
+fold-safe q env until acc item body invariant xs = case xs of
+  CApply _ _ (CApply _ _ head x) rest -> case spec-ctor-head-symbol head of
+    Some symbol | defining-name symbol == "data/core.Cons" ->
+      let next = (item, shape env x) : (acc, invariant) : env
+          result = result-case next body in
+      not (needs q next body) && ((until && result == "category/foldable.Halt")
+        || fold-safe q env until acc item body (if until then "" else result) rest)
+    _ -> False
+  _ -> shape env xs == "data/core.Nil"
+
+checked-fold: Query -> List (Nat, String) -> CoreTerm -> List CoreTerm -> Bool
+checked-fold q env head args = case args of
+  [CLambda _ _ (CPVar _ _ acc _) (CLambda _ _ (CPVar _ _ item _) body), seed, xs] ->
+    let prove = \until -> fold-safe q env until acc item body (shape env seed) xs in
+    (case head of
+      CMethod _ _ _ _ slot _ [CEInstance _ _ dict _ _] ->
+        interface-identity dict == "data/list.Foldable_List" && (slot == 1 || slot == 5) && prove (slot == 5)
+      _ -> case global head of
+        Some name -> interface-identity name == "data/list.foldl" && prove False
+        _ -> False)
+  _ -> False
+
+-- The two sequencing providers also expose Monad. The first slot of
+-- Monad and the second slot of the sequencing dictionary are bind.
+skips-continuation: CoreTerm -> Nat -> List String -> Bool
+skips-continuation head position facts = case (head, facts) of
+  (CMethod _ _ _ _ slot _ [CEInstance _ _ dict _ _], [tag, _]) | position == 1 ->
+    (case interface-identity dict of
+      "data/option.Monad_Option" -> slot == 0 && tag == "data/core.None"
+      "data/result.Monad_Result" -> slot == 0 && tag == "data/core.Err"
+      "data/option.SeqOption" -> slot == 1 && tag == "data/core.None"
+      "data/result.SeqResult" -> slot == 1 && tag == "data/core.Err"
+      _ -> False)
+  _ -> False

@@ -17,6 +17,7 @@ import cinch/core/syntax (
   CoreTerm, core-type, fold-explicit-terms, term-children
 )
 import cinch/document (JArr, JNull, JObj, JStr, Json)
+import cinch/effect-contract (effect-imports)
 import cinch/export-type (defining-name)
 import cinch/index (fold-graph-components, graph-neighbors, graph-walk, reverse-graph-edges)
 import cinch/infer/termination/arith (
@@ -1077,7 +1078,7 @@ result-index graph definitions groups index = case groups of
     in result-index graph definitions rest next
 
 -- A failed proof in an annotated SCC makes the entire component
--- potentially divergent. One representative suffices for reverse reachability.
+-- potentially divergent. Retain every member when pruning runtime edges.
 process-sccs: ResultIndex -> (String -> Bool) -> CompileTuning -> String -> list/List Decl -> Store -> CallGraph -> list/List (String, list/List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> list/List (list/List String) -> (list/List String, Store)
 process-sccs results productive tuning home ds st graph helpers all-defs sccs = case sccs of
   [] -> (graph.roots, st)
@@ -1174,8 +1175,9 @@ report-redundant home indexed reach marked st = case marked of
           Some d -> add-error (d.s) ("E-REDUNDANT-DIVERGES: `#[diverges]` on `" <> short-global-name name <> "` in `" <> def-owner-mod home name <> "` is redundant: remove the annotation because termination is proved") st
     in report-redundant home indexed reach rest next
 
-check-termination-and-redundant-diverges: CompileTuning -> String -> list/List Decl -> (String -> Bool) -> list/List String -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> (list/List (String, String), Store)
-check-termination-and-redundant-diverges tuning home ds productive imported specs datas all-defs st =
+check-termination-and-redundant-diverges: CompileTuning -> String -> list/List Decl -> (String -> Bool) -> list/List (String, Json) -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> (list/List (String, String), Store)
+check-termination-and-redundant-diverges tuning home ds productive docs specs datas all-defs st =
+  let imported = imported-diverging docs in
   let skipped = skipped-decl-names ds specs in
   let defs = filter-runtime-defs skipped all-defs in
   let names = map (\d -> (d: CoreDefinition).name) defs in
@@ -1191,8 +1193,8 @@ check-termination-and-redundant-diverges tuning home ds productive imported spec
     (roots, checked) ->
       let marked = collect-initial-div attrs defs
           (reach, _) = graph-walk bwd roots
-          (actions, direct) = action-reach indexed fwd bwd roots
-          reported = report-undeclared-diverges home ds marked actions direct (graph.outside) defs (check-shutdown indexed reach (imported-index imported empty) defs checked)
+          (actions, direct) = action-reach (effect-imports docs) indexed fwd bwd roots
+          reported = report-undeclared-diverges home ds marked actions direct (graph.outside) defs (check-shutdown indexed reach (imported-index imported empty) bwd defs checked)
       in (divergence-facts home reach defs, report-redundant home indexed actions marked reported)
 
 imported-index: list/List String -> HashMap String () -> HashMap String ()
@@ -1264,8 +1266,8 @@ asks-for-declared-diverges decl = case decl of
 
 -- | Where a module or a definition says `deny(undeclared-diverges)`, a
 -- definition that reaches a `#[diverges]` one must carry the marker itself.
--- Reachability starts from every marked definition, proved terminating or
--- not: the marker is what a caller answers to.
+-- Follow only possible invocations. The conservative reference graph
+-- remains authoritative for SCCs and exported opacity.
 report-undeclared-diverges: String -> list/List Decl -> list/List String -> HashMap String (list/List String) -> HashMap String (list/List String) -> list/List (String, list/List String) -> list/List CoreDefinition -> Store -> Store
 report-undeclared-diverges home ds marked reach fwd outside defs st =
   if any asks-for-declared-diverges ds then report-undeclared-in home ds marked reach fwd outside defs st else st
