@@ -99,6 +99,11 @@ pub fn emit_optimized_ir(source: &str) -> Result<String, String> {
 /// Check a separate client using only a serialized module and the base
 /// library. The producer's Main must never be visible to the client.
 pub fn check_package_client(producer: &str, module: &str, client: &str) -> Result<Iface, String> {
+    check_package_document(producer, module, client).map(|(iface, _)| iface)
+}
+
+/// Return the producer's actual wire document before any legacy migration.
+pub fn check_package_document(producer: &str, module: &str, client: &str) -> Result<(Iface, String), String> {
     use cinch_bootstrap::pack_interfaces::{pack, PackedInterfaces};
     let missing = || format!("missing interface for {module}");
     let Some(frontend) = external_frontend::configured()? else {
@@ -111,7 +116,8 @@ pub fn check_package_client(producer: &str, module: &str, client: &str) -> Resul
         let mut scx = cinch::check::StagingCx::default();
         scx.imported.insert(module.into(), restored);
         driver::check_sources_with(client, "Main.cinch", &mut scx).map_err(|e| e.to_string())?;
-        return Ok(api);
+        let original = api.to_json();
+        return Ok((api, original));
     };
     let (api, package) = source_project("Main.cinch", producer, |dir, entry| {
         let api = super::check_interfaces(dir, entry)?.into_iter()
@@ -121,7 +127,8 @@ pub fn check_package_client(producer: &str, module: &str, client: &str) -> Resul
         rows.retain(|(name, _, _)| name == module);
         let base = std::fs::read(&frontend.interfaces).map_err(|e| e.to_string())?;
         rows.extend(PackedInterfaces::parse(&base)?.documents()?);
-        Ok((api, pack(&rows, None)?))
+        let original = rows.iter().find(|r| r.0 == module).ok_or_else(missing)?.2.to_canonical();
+        Ok(((api, original), pack(&rows, None)?))
     })?;
     source_project("Main.cinch", client, |dir, entry| {
         // The normal external fixture driver accepts only base interfaces.

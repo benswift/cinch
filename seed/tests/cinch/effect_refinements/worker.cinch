@@ -1,6 +1,0 @@
-#[diverges]
-worker: Runtime r => Nat -> [Cancel r] Int
-worker n = BODY
-
-main: ROW Int
-main = with-background (do { _ <- worker 0 ; () }) 0

@@ -168,6 +168,11 @@ def check_workers():
         "bypass": ([((0, 1), (0, 1)), poll], {1}, (False, False, False)),
         "callback spins": ([((1,), ()), ((1,), (1,))], {0}, (False, False, False)),
         "cleanup spins": ([((0,), (1,)), ((1,), (1,))], {0}, (False, False, False)),
+        "saved false before delivery": ([((1,), ()), ((0,), (0,))], {0}, (False, True, True)),
+        "saved false reused forever": ([((1,), ()), ((1,), (1,))], {0}, (False, False, False)),
+        "finite cleanup": ([((0,), (1,)), ((), ())], {0}, (False, True, True)),
+        "unverified cleanup wait": ([((0,), (1,)), ((1,), (1,))], {0, 1}, (False, True, False)),
+        "inverted poll": ([((), (0,))], {0}, (False, True, False)),
         "mutual recursion": ([((1,), (1,)), poll], {1}, (False, True, True)),
     }
     for name, (graph, yields, expected) in tests.items():

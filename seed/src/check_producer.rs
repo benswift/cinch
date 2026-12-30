@@ -14,13 +14,25 @@ fn step_variable(t: &ECore, id: LocalId) -> bool {
     matches!(action_term(t), ECore::Var(v) if *v == id)
 }
 
+// Pattern compilation may name the scrutinee before matching it.
+// Recover only that exact binding and check the entire RHS as the
+// input to the case. Never skip an intervening strict let.
+fn step_case(t: &ECore) -> Option<(&ECore, &[CAlt<ECore>])> {
+    match action_term(t) {
+        ECore::Case { scrut, alts } => Some((scrut, alts)),
+        ECore::Let(id, rhs, body) => match action_term(body) {
+            ECore::Case { scrut, alts } if step_variable(scrut, *id) => Some((rhs, alts)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn list_producer(d: &EffectBody) -> Option<()> {
     let [xs] = d.params.as_slice() else {
         return None;
     };
-    let ECore::Case { scrut, alts } = action_term(&d.term) else {
-        return None;
-    };
+    let (scrut, alts) = step_case(&d.term)?;
     if alts.len() != 2 || !step_variable(scrut, *xs) || !d.members.is_empty() {
         return None;
     }
@@ -65,9 +77,7 @@ fn stream_driver(id: &GlobalId, d: &EffectBody) -> Option<()> {
             && step_variable(a, z)
             && step_variable(r, s)
     };
-    let ECore::Case { scrut, alts } = action_term(&d.term) else {
-        return None;
-    };
+    let (scrut, alts) = step_case(&d.term)?;
     let (p, args) = result_head(action_term(scrut));
     let [s] = args.as_slice() else { return None };
     if alts.len() != 3 || !step_variable(p, *next) || !step_variable(s, *state) {
@@ -79,9 +89,10 @@ fn stream_driver(id: &GlobalId, d: &EffectBody) -> Option<()> {
     let ([rest], again) = step_arm(alts, 1)? else {
         return None;
     };
-    let ([x, tail], ECore::Case { scrut, alts }) = step_arm(alts, 2)? else {
+    let ([x, tail], branch) = step_arm(alts, 2)? else {
         return None;
     };
+    let (scrut, alts) = step_case(branch)?;
     if !step_variable(result, *acc) || !recur(again, *acc, *rest) || alts.len() != 2 {
         return None;
     }

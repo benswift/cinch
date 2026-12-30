@@ -1,0 +1,179 @@
+//! Shared runtime-effect decisions and actual interface round trips.
+mod common;
+
+use common::cinch_corpus::source;
+use common::source_frontend::{check_package_document, check_sources};
+
+fn example(name: &str) -> &'static str {
+    source("effect_refinements", name)
+}
+
+fn refuses(name: &str, reason: &str) {
+    let msg = check_sources(example(name), "Main.cinch").expect_err(name);
+    assert!(msg.contains(reason), "{name}: {msg}");
+}
+
+#[test]
+fn application_demand() {
+    check_sources(example("demand"), "Main.cinch").unwrap();
+    refuses("strict", "undeclared-diverges");
+    refuses("unknown", "undeclared-diverges");
+}
+
+#[test]
+fn fold_descent() {
+    check_sources(example("children"), "Main.cinch").unwrap();
+    refuses("parent", "terminat");
+    refuses("strict_seed", "terminat");
+}
+
+// A stage emits the package-only schema. Recompute the original
+// contract identity so that a mutation must fail replay, not hashing.
+fn read_api(doc: &serde_json::Value) -> Result<cinch::interface::Iface, String> {
+    use cinch_bootstrap::{json, module_build::fnv_decimal, pack_interfaces::pack};
+    if doc["schema"] != 10 {
+        return cinch::interface::Iface::from_json(&doc.to_string()).map_err(|e| e.to_string());
+    }
+    let raw = json::parse(&doc.to_string()).unwrap();
+    let mut contract = raw.clone();
+    let fields = contract.as_object_mut().unwrap();
+    for field in ["compiler", "source_hash"] {
+        fields.insert(field.into(), json::Json::Str(String::new()));
+    }
+    fields.insert("units".into(), json::Json::Array(Vec::new()));
+    let hash = fnv_decimal(contract.to_canonical().as_bytes());
+    let bytes = pack(&[("Api".to_string(), hash, raw)], None).unwrap();
+    let dir = common::project("effect-replay", &[]);
+    let path = dir.join("test.cpk");
+    std::fs::write(&path, bytes).unwrap();
+    let read = cinch::interface::read_package(&path);
+    common::cleanup(&dir);
+    read.map(|mut rows| rows.remove(0).0)
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn checked_interface() {
+    let (api, document) =
+        check_package_document(example("package"), "Api", example("client")).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&document).unwrap();
+    let mut renamed = json.clone();
+    let defs = renamed["exports"]["native_module"]["declarations"]
+        .as_array_mut()
+        .unwrap();
+    let ignore = defs
+        .iter_mut()
+        .find(|row| row[0] == "DFun" && row[1] == "i.Api$2eignore")
+        .unwrap();
+    ignore[2][0][0][0][1] = "unusedCallback".into();
+    let same = read_api(&renamed).unwrap();
+    assert_eq!(same.iface_hash(), api.iface_hash());
+    if json["schema"] != 10 {
+        assert_ne!(same.body_hash(), api.body_hash());
+    }
+    let rows = &mut json["exports"]["effect_refinements"];
+    assert_eq!(rows[0], "cinch/invocation/1");
+    assert_eq!(rows[1], serde_json::json!(["Api.forward", "foldl"]));
+    assert_eq!(rows[2], serde_json::json!(["Api.ignore", "unused"]));
+    assert_eq!(rows[3], serde_json::json!(["Api.relay", "Api.forward"]));
+    rows[1][1] = "unused".into();
+    assert!(read_api(&json).is_err());
+    json["exports"]["effect_refinements"][0] = "unknown".into();
+    let future = read_api(&json).unwrap();
+    let migrated = json["schema"] == 10;
+    if !migrated {
+        assert_ne!(future.iface_hash(), api.iface_hash());
+    }
+    json["exports"]
+        .as_object_mut()
+        .unwrap()
+        .remove("effect_refinements");
+    let old = read_api(&json).unwrap();
+    if migrated {
+        assert_eq!(old.iface_hash(), api.iface_hash());
+    } else {
+        assert_ne!(old.iface_hash(), api.iface_hash());
+    }
+}
+
+#[test]
+fn task_shutdown() {
+    use common::cinch_corpus::fill;
+    let stage = common::external_frontend::configured().unwrap().is_some();
+    let (template, poll) = example(if stage { "worker_stage" } else { "worker_seed" })
+        .split_once("-- poll")
+        .unwrap();
+    for (case, expected, wrapped) in [
+        ("poll_exit", true, true),
+        ("poll_both", false, true),
+        ("poll_exit", true, false),
+        ("poll_alias", true, false),
+        ("poll_absent", false, false),
+        ("poll_both", false, false),
+        ("poll_discard", false, false),
+        ("poll_hidden", false, false),
+        ("poll_cleanup", true, false),
+        ("poll_stuck", false, false),
+        ("poll_inverted", false, false),
+        ("poll_unrelated", false, false),
+    ] {
+        let body = fill(example(case), &[("poll", poll.trim())]);
+        let launch = example(if wrapped {
+            "launch_closure"
+        } else {
+            "scope_background"
+        });
+        let text = fill(template, &[("body", &body), ("launch", launch)]);
+        match check_sources(&text, "Main.cinch") {
+            Ok(()) => assert!(expected, "{case} wrongly accepted"),
+            Err(msg) => assert!(
+                !expected && msg.contains("shutdown"),
+                "{case} failed with {msg}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn reachable_actions() {
+    for case in ["elements", "short_circuit"] {
+        check_sources(example(case), "Main.cinch").unwrap_or_else(|e| panic!("{case}: {e}"));
+    }
+    for case in ["more", "element_counterexample", "present"] {
+        refuses(case, "undeclared-diverges");
+    }
+}
+
+#[test]
+fn producer_progress() {
+    for case in ["stream", "skip"] {
+        let result = common::source_frontend::check_project_source(example(case));
+        if case == "stream" {
+            result.unwrap();
+        } else {
+            assert!(result.unwrap_err().contains("undeclared-diverges"));
+        }
+    }
+}
+
+#[test]
+fn scope_progress() {
+    let stage = common::external_frontend::configured().unwrap().is_some();
+    let template = example(if stage { "scope_stage" } else { "scope_seed" });
+    for (name, accepts) in [
+        ("scope_background", true),
+        ("scope_foreground", false),
+        ("scope_timer", true),
+        ("scope_winner", true),
+        ("scope_losers", false),
+    ] {
+        let text = common::cinch_corpus::fill(template, &[("launch", example(name))]);
+        match check_sources(&text, "Main.cinch") {
+            Ok(()) => assert!(accepts, "{name} wrongly accepted"),
+            Err(msg) => assert!(
+                !accepts && msg.contains("undeclared-diverges"),
+                "{name}: {msg}"
+            ),
+        }
+    }
+}

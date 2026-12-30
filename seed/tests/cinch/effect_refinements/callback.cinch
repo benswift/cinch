@@ -14,7 +14,7 @@ forward f xs = list/foldl f 0 xs
 
 #[deny(undeclared-diverges)]
 test: List Nat -> Nat
-test xs = BODY
+test xs = {{body}}
 
 main: Int
 main = 0

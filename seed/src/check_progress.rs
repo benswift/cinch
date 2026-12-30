@@ -22,7 +22,7 @@ struct Progress<'a> {
     may: &'a HashSet<String>,
     waits: HashSet<String>,
     members: HashMap<GlobalId, &'a ECore>,
-    closures: HashMap<LocalId, GlobalId>,
+    closures: HashMap<LocalId, &'a ECore>,
 }
 
 impl Progress<'_> {
@@ -84,7 +84,10 @@ impl Progress<'_> {
             ECore::Var(id) => self
                 .closures
                 .get(id)
-                .is_some_and(|g| self.blocked_call(g, path)),
+                .is_some_and(|definition| match definition {
+                    ECore::MkClos { fn_id, .. } => self.blocked_call(fn_id, path),
+                    value => visit(value),
+                }),
             ECore::Foreign(_)
             | ECore::Prim(PrimOp::Conc(ConcOp::RunBlocking | ConcOp::JoinN(_))) => true,
             ECore::HandleEvidence { .. } if !path.active.is_empty() => true,
@@ -175,13 +178,22 @@ impl Checker {
                                     children.insert(*id, *scope);
                                 }
                             }
-                            let unit = match action_term(rhs) {
-                                ECore::Global(id, _) | ECore::MkClos { fn_id: id, .. } => Some(id),
-                                ECore::Var(v) => progress.closures.get(v),
+                            // A closure created before the launch executes
+                            // in the child. Never carry the parent's poll
+                            // result across that boundary.
+                            let value = action_term(rhs);
+                            let closure = match value {
+                                ECore::Global(..) | ECore::MkClos { .. } | ECore::Lam { .. } => {
+                                    Some(value)
+                                }
+                                ECore::Var(v) => progress.closures.get(v).copied(),
+                                ECore::App(..) if matches!(head, ECore::Prim(PrimOp::Delay)) => {
+                                    Some(value)
+                                }
                                 _ => None,
                             };
-                            if let Some(unit) = unit.cloned() {
-                                progress.closures.insert(*id, unit);
+                            if let Some(closure) = closure {
+                                progress.closures.insert(*id, closure);
                             }
                         }
                         ECore::Prim(PrimOp::Conc(ConcOp::JoinN(_))) => joins += 1,
