@@ -36,14 +36,16 @@ import relation/eq (Eq, (/=), (==))
 import relation/ord (Ord, (<), (<=), (>), (>=))
 
 export Open, Closed, Equiv
-export Table (..), TotalTable (..)
+-- A compiled index can point directly into read-only storage. Keep the
+-- constructors private so clients cannot extract its backing as mutable Bytes.
+export Table, TotalTable
 export WritableTable, writable-table-witness, WritableTable_Open, WritableTable_Equiv
 export ProofStep (..), ProofTrace (..), Eq_ProofStep, Eq_ProofTrace
 export ProvTag (..), QueryInner (..), Query
 export mk-query-raw, mk-query, mk-query-with-traces, query-rows, query-prov, query-traces
 export default-prov-tags, default-base-steps
 export from-rodata, total-from-rodata, lookup-total-dense, total-to-table
-export rows-list, total-rows-list
+export rows-array, total-rows-array, rows-list, total-rows-list
 export equiv-rep-csr, equiv-rep-index, same-equiv-csr?, same-equiv-index?
 export member-csr, member-index
 export csr-magic, csr-hash-bytes, csr-hash-string, csr-hash-u64, csr-hash-i64
@@ -226,13 +228,19 @@ from-rodata rs idxs = MkTable rs idxs
 total-from-rodata: forall k a. Array a -> List (String, Bytes) -> TotalTable k a
 total-from-rodata rs idxs = MkTotalTable rs idxs
 
+rows-array: forall mode a. Table mode a -> Array a
+rows-array tbl = case tbl of
+  MkTable rs _ -> rs
+
+total-rows-array: forall k a. TotalTable k a -> Array a
+total-rows-array tbl = case tbl of
+  MkTotalTable rs _ -> rs
+
 rows-list: forall mode a. Table mode a -> List a
-rows-list tbl = case tbl of
-  MkTable rs _ -> array/to-list rs
+rows-list tbl = array/to-list (rows-array tbl)
 
 total-rows-list: forall k a. TotalTable k a -> List a
-total-rows-list tbl = case tbl of
-  MkTotalTable rs _ -> array/to-list rs
+total-rows-list tbl = array/to-list (total-rows-array tbl)
 
 lookup-total-dense: forall k a. U64 -> TotalTable k a -> a
 lookup-total-dense idx tbl = case tbl of

@@ -47,7 +47,7 @@ import cinch/runtime-ir/llvm (
   scoped-argument-uses, scoped-call-saturated, scoped-callable-arity, scoped-function-alias,
   scoped-let-chain-tail, scoped-next-local, scoped-partial-alias-step, scoped-partial-name,
   scoped-prefix-lets, scoped-prefix-values, shape-description, static-aggregate, static-block,
-  static-constructor, static-header, static-operand, static-pointer-operand, static-prefix-words,
+  immortal-word, static-constructor, static-header, static-operand, static-pointer-operand, static-prefix-words,
   store-fields, store-typed, string-bytes, term-uses, type-param-count, typed-payload, typed-words,
   unsupported, val-size-words, wide-literal, with-descriptor, word-codes
 )
@@ -1661,13 +1661,6 @@ is-rodata-const-term w raw =
         CUse _ _ (GlobalSymbol cname) role actuals ->
           if role == "dictionary" || role == "operation" then False
           else is-rodata-const-call w cname actuals (arguments term [])
-        CMethod _ _ _ _ _ _ [CEInstance _ _ factory _ _] ->
-          let fd = display-global-name factory in
-          if fd == "data/bytes.FromList_Bytes" || string-ends-with "FromList_Bytes" fd then
-            (case arguments term [] of
-              [xs] -> is-some (extract-const-u8-list xs)
-              other -> False)
-          else False
         other -> False)
     other -> False
 
@@ -1675,9 +1668,9 @@ is-rodata-const-term w raw =
 is-rodata-const-call: Writer -> String -> list/List UType -> list/List CoreTerm -> Bool
 is-rodata-const-call w name actuals args =
   let dname = display-global-name name in
-  if (dname == "data/bytes.from-u8s" || name == "data/bytes.from-u8s" || dname == "data/bytes.FromList_Bytes.from-list") then
-    (case args of [xs] -> is-some (extract-const-u8-list xs); other -> False)
-  else if (dname == "data/array.from-list" || name == "data/array.from-list" || dname == "cinch.runtime.arrayFromList" || name == "cinch.runtime.arrayFromList") then
+  -- A Bytes constructor allocates even when its entire input is known.
+  -- No enclosing array or constructor may hoist that allocation.
+  if (dname == "data/array.from-list" || name == "data/array.from-list" || dname == "cinch.runtime.arrayFromList" || name == "cinch.runtime.arrayFromList") then
     (case (actuals, args) of
       ([elem-ty], [xs]) ->
         (case class-vector (w.context) actuals of
@@ -1743,6 +1736,16 @@ set-rodata-const-scope flag w =
   if flag then record-imm-bound "#in-rodata" 1 1 w
   else record-imm-bound "#in-rodata" 0 0 w
 
+-- Only internal binary literals (the table index slab) are static Bytes.
+-- For public Bytes constructors the constant is just the initial data.
+fresh-bytes: Writer -> list/List Nat -> (Writer, String)
+fresh-bytes w u8s =
+  let (one, storage) = fresh-scoped w "bytes.init"
+      size = nat-to-string (length-nat u8s)
+      declared = global-parts one [storage, " = private unnamed_addr constant [", size,
+        " x i8] c\"", hex-escape-u8s u8s, "\", align 8"]
+  in call declared "@cinch_bytes_from_data" [cat ["ptrtoint (ptr ", storage, " to i64)"], size]
+
 binary-literal: Writer -> Array U8 -> (Writer, String)
 binary-literal w buf =
   emit-rodata-bytes w (data-array/length buf) (llvm-bytes (binary/to-bytes buf))
@@ -1784,14 +1787,17 @@ try-rodata-call:
   list/List String ->
   list/List CoreTerm ->
   Option (Writer, String)
-try-rodata-call hooks definitions locals w _ name actuals givens args =
+try-rodata-call hooks definitions locals w sp name actuals givens args =
   if not (can-emit-rodata w) || not (list-null givens) then None else
   let dname = display-global-name name
       prev-scope = in-rodata-const-scope w in
   if (dname == "data/bytes.from-u8s" || name == "data/bytes.from-u8s" || dname == "data/bytes.FromList_Bytes.from-list" || string-starts-with "data/bytes.FromList_Bytes.from-list" name) then
     (case args of
       [xs] -> case extract-const-u8-list xs of
-        Some u8s -> Some (emit-rodata-bytes w (length-nat u8s) (hex-escape-u8s u8s))
+        Some u8s -> case fresh-bytes w u8s of
+          (ready, buffer) | immortal-word buffer ->
+            Some (unsupported ready sp "mutable Bytes constructor returned read-only storage")
+          result -> Some result
         None -> None
       other -> None)
   else if (dname == "data/array.from-list" || name == "data/array.from-list" || dname == "cinch.runtime.arrayFromList" || name == "cinch.runtime.arrayFromList") then

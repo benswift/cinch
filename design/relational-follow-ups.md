@@ -89,6 +89,16 @@ The [relational emitter](../compiler/cinch/rel/engine.cinch) now creates one int
 
 [Runtime IR](../compiler/cinch/runtime-ir/alloc.cinch) emits the same immortal read-only object as before. The program performs no decoding or index construction at startup. The Rust seed lowers its generated literal to the existing `ConstBytes` node.
 
+### Which buffers may live in read-only storage?
+
+A constant initializer tells us what the bytes contain when the program creates a buffer. It says nothing about who can write to it later. Two evaluations of `bytes/from-u8s [97]` must produce independent buffers. Two names for one of those buffers must observe the same edits. This also applies to a list literal typed as `Bytes` and to a buffer nested inside a record or array.
+
+The compiler can store the initial bytes in a private constant and copy them with `cinch_bytes_from_data` on each evaluation. The surrounding aggregate then contains a runtime value. The [mutation tests](../seed/tests/cinch/safe_bytes/fresh_bytes_from_constant_lists.cinch) check both sharing and independence.
+
+For an index, [`prim/rel`](../packages/stdlib/prim/rel.cinch) keeps the table constructors private. Clients can project the rows and probe the index without obtaining its backing buffer. Trying to [extract and edit that buffer](../seed/tests/cinch/cinch_datalog/sealed_index_bytes.cinch) fails during name resolution, even if the eventual write would occur in another function.
+
+As a backstop, the self-hosted compiler rejects an immortal result from a folded mutable constructor and a known static destination at a byte write. For `copy-range`, only the destination needs this check. Once a pointer arrives through an opaque parameter, lowering may no longer know its storage class. The runtime check remains in place.
+
 ### How the planner and encoder preserve meaning
 
 A request names a table and a key. The planner distinguishes a whole row from a field and retains the owner and both field names in projection order for pairs. An empty field name no longer stands for membership. The seed also keeps pairs structured through planning. Both compilers require evidence for the hash function from the declared type. The [alias test](../seed/tests/cinch/cinch_datalog/unspecialized_key.cinch) checks that the planner falls back to a scan for both an empty table and a populated one when it cannot resolve the alias. The existing library ABI still accepts textual labels.

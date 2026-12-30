@@ -6,7 +6,7 @@ import cinch/builtin (
   ScalarOperation, array-plan, fast-bytes-intrinsic, mvar-arity, mvar-optional, mvar-plan,
   platform-intrinsic, scalar-intrinsic
 )
-import cinch/core/ops (CoreClause, CoreDefinition, borrowed-carrier)
+import cinch/core/ops (CoreClause, CoreDefinition, borrowed-carrier, bytes-write-intrinsic)
 import cinch/core/syntax (
   CArgument, CArgumentsEnd, CInt, CLet, CLocal, CPrimitive, CString, CUse, CoreData, CoreTerm,
   OrdinarySlot, ProductSlot, RecordSlot, TransparentData, UnpackedRecord, ValueField,
@@ -51,7 +51,7 @@ import cinch/runtime-ir/foreign (
   val-array-element, value-align-up, wide-array-element, wide-parallel-refusal
 )
 import cinch/runtime-ir/llvm (
-  builtin-classes, class-vector, count-op, data-descriptor, emit-gep-offset, load-word,
+  builtin-classes, class-vector, count-op, data-descriptor, emit-gep-offset, immortal-word, load-word,
   machine-integer-builtin, nat-runtime-extern, request-data, runtime-number, shape-description,
   store-fields, term-uses, unsupported, val-code, wide-code, wrapping-worker-plan
 )
@@ -559,6 +559,13 @@ platform-result w raw result = let sp = Span 0 0 1 1 in
                         let (done, loaded) = fresh joined "%v" in (insn4 done "  " loaded " = load i64, ptr " slot, loaded))
         None -> unsupported w sp "runtime result has no defining Result family")
     other -> unsupported w sp "runtime result has no checked Result constructors"
+-- Check before a worker or partial application hides the destination
+-- behind a parameter. Local aliases can still name the same static word.
+readonly-bytes-write: String -> list/List String -> Bool
+readonly-bytes-write name values = case values of
+  dst : _ -> bytes-write-intrinsic name && immortal-word dst
+  [] -> False
+
 builtin-call: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List String -> list/List CoreTerm -> (Writer, String)
 builtin-call hooks definitions locals w sp name actuals givens args =
   let classes = builtin-classes name
@@ -570,6 +577,8 @@ builtin-call hooks definitions locals w sp name actuals givens args =
       Some mask | any-borrowed-local locals (take-terms count args) mask ->
         let prepared = request-demand (BuiltinBorrowDemand name) w in
         (case (eval-borrow-args hooks) definitions locals prepared (take-terms count args) mask of
+          (ready, values, post-drops) | readonly-bytes-write name values ->
+            unsupported ready sp (cat [name, " cannot write to a read-only Bytes destination"])
           (ready, values, post-drops) -> case typed-call ready (builtin-result-llvm name) (symbol (cat [name, "#borrow"])) (builtin-arguments name values) of
             (called, result) -> hooks.hook-apply-terms definitions locals (drop-locals post-drops called) result (drop-terms count args))
       other -> (builtin-call-owned hooks) definitions locals w sp name classes count supplied givens args)
@@ -581,7 +590,8 @@ builtin-call-owned hooks definitions locals w sp name classes count supplied giv
       missing = count - supplied
   in (case hooks.hook-exprs definitions locals prepared (take-terms missing args) of
     (ready, values) -> let all = givens <> values in
-      if length-nat all < length-nat classes then closure-with sp name classes (builtin-result-class name) (builtin-saved-tys classes all) all ready else
+      if readonly-bytes-write name all then unsupported ready sp (cat [name, " cannot write to a read-only Bytes destination"])
+      else if length-nat all < length-nat classes then closure-with sp name classes (builtin-result-class name) (builtin-saved-tys classes all) all ready else
         (case typed-call ready (builtin-result-llvm name) (symbol name) (builtin-arguments name all) of
           (done, result) -> hooks.hook-apply-terms definitions locals done result (drop-terms missing args)))
 -- | Inline fast path for decoding a tagged immediate Nat to i64 (odd word >> 1), falling back to cinch_nat_to_len.

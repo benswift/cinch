@@ -138,6 +138,13 @@ fn a_copy_range_is_proven() {
 /// conversion out copies, so writing the copy leaves the literal as it
 /// was.
 #[test]
+fn fresh_bytes_from_constant_lists() {
+    for case in ["fresh_bytes_from_constant_lists", "fresh_bytes_from_constant_lists_2"] {
+        expect_run(case, common::cinch_corpus::source("safe_bytes", case), 0);
+    }
+}
+
+#[test]
 fn a_literal_buffer_cannot_be_written() {
     expect_err(
         "string-is-not-bytes",
