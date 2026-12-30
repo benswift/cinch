@@ -1042,7 +1042,7 @@ build-call-graph defs indexed imported graph = case defs of
             bwd = reverse-graph-edges (d.name) refs (graph.callers)
             owners = if local then hash-map/insert (d.name) () (graph.local-owners) else graph.local-owners
             outside = case foreign-refs of [] -> graph.outside; _ -> (d.name, foreign-refs) : graph.outside
-            roots = if has-effect || not (list/is-empty foreign-refs) then (d.name) : graph.roots else graph.roots
+            roots = if has-effect then (d.name) : graph.roots else graph.roots
         in build-call-graph rest indexed imported (CallGraph fwd bwd owners outside roots)
 
 map-scc-defs: list/List String -> HashMap String CoreDefinition -> list/List CoreDefinition
@@ -1193,11 +1193,14 @@ check-termination-and-redundant-diverges tuning home ds productive docs context 
   case process-sccs results productive tuning home attrs st graph all-helpers indexed sccs of
     (roots, checked) ->
       let marked = collect-initial-div attrs defs
-          (reach, candidates) = graph-walk bwd roots
-          (actions, direct) = if list/is-empty marked && not (any asks-for-declared-diverges ds)
-            then (reach, fwd)
-            else action-reach (effect-imports docs) reach indexed fwd candidates roots
-          reported = report-undeclared-diverges home ds marked actions direct (graph.outside) defs (check-shutdown context indexed reach (imported-index imported empty) bwd defs checked)
+          -- Keep every imported reference for opacity and shutdown.
+          -- Only runtime diagnostics may discharge an unused callback.
+          imported-users = map (\pair -> case pair of (name, _) -> name) graph.outside
+          (reach, candidates) = graph-walk bwd (roots <> imported-users)
+          (actions, direct, outside) = if list/is-empty marked && not (any asks-for-declared-diverges ds)
+            then (reach, fwd, graph.outside)
+            else action-reach (effect-imports docs) reach indexed fwd candidates roots graph.outside
+          reported = report-undeclared-diverges home ds marked actions direct outside defs (check-shutdown context indexed reach (imported-index imported empty) bwd defs checked)
       in (divergence-facts home reach defs, report-redundant home indexed actions marked reported)
 
 imported-index: list/List String -> HashMap String () -> HashMap String ()
