@@ -153,6 +153,36 @@ fn ir_body<'a>(ir: &'a str, name: &str) -> &'a str {
         .0
 }
 
+fn calls_to_bytes(body: &str) -> bool {
+    // Library calls can use LLVM's hex-escaped object symbol spelling.
+    let conversion: String = b"data/string.to-bytes"
+        .iter()
+        .map(|b| format!("\\{b:02X}"))
+        .collect();
+    body.contains(&conversion) || body.contains("data/string.to-bytes")
+}
+
+#[test]
+fn interprocedural_bytes() {
+    let source = common::cinch_corpus::source("safe_bytes", "interprocedural_bytes");
+    expect_run("interprocedural_bytes", source, 0);
+    if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
+        let ir = common::source_frontend::emit_ir(source).unwrap();
+        let body = |name: &str| ir_body(&ir, &format!(".Main.{name}"));
+        let copies = |name: &str| body(name).matches("call i64 @cinch_bytes_from_data(").count();
+        for name in ["reader", "temporary"] {
+            assert_eq!(copies(name), 0, "{name}");
+            assert!(body(name).contains("robytes"), "{name}");
+        }
+        assert!(!calls_to_bytes(body("textual")));
+        assert!(body("separate").contains("robytes"));
+        for name in ["separate", "overlap", "returned", "indirect", "partial", "captured"] {
+            assert_eq!(copies(name), 1, "{name}");
+        }
+        assert_eq!(copies("rotated"), 2, "both parameters can reach the write");
+    }
+}
+
 #[test]
 fn constant_bytes_escape() {
     let source = common::cinch_corpus::source("safe_bytes", "constant_bytes_escape");
@@ -172,14 +202,7 @@ fn constant_bytes_escape() {
             assert_eq!(copies(name), 1, "{name}");
         }
 
-        // Library calls use LLVM's hex-escaped object symbol spelling.
-        let conversion: String = b"data/string.to-bytes"
-            .iter()
-            .map(|b| format!("\\{b:02X}"))
-            .collect();
-        let converts = |name: &str| {
-            body(name).contains(&conversion) || body(name).contains("data/string.to-bytes")
-        };
+        let converts = |name: &str| calls_to_bytes(body(name));
         assert!(!converts("first") && !converts("inspect"));
         assert!(converts("change"), "a write through a callee requires an independent copy");
 

@@ -32,6 +32,7 @@ import cinch/object (
 )
 import cinch/ownership (term-is-unique-alloc)
 import cinch/report
+import cinch/runtime-ir/bytes-escape (reader-arguments)
 import cinch/runtime-ir/alloc (
   ExprHooks, allocate, allocate-typed, borrowed-operand, borrowed-projected-field-word, bundled-let,
   captures-from-patterns, closure, closure-with, decimal, demand-worker, emit-load-at, emit-memcmp-eq,
@@ -457,7 +458,8 @@ application definitions locals w sp term f x = case head term of
           (ready, res) -> case emit-yield-guard locals (UFun (UCon "Unit" KType) (UCon "Unit" KType)) res ready of
             (checked, fn-res) -> apply-terms definitions locals checked fn-res (drop-terms arity args)
       else (case expression definitions locals w f of (ready, closure-word) -> apply-terms definitions locals ready closure-word [x])
-      else direct-call definitions locals w sp name actuals (arguments term [])
+      else let args = arguments term [] in
+        direct-call definitions locals w sp name actuals (if role == "value" then reader-arguments w name args else args)
     CLocal at function id name [] ->
       let args = arguments term [] in
       (case lookup-known-worker id locals of

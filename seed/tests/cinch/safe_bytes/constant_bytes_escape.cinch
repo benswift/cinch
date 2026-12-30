@@ -24,7 +24,7 @@ put b = if 0 < bytes/len b then bytes/set b 0 42 else ()
 peek: Bytes -> Nat
 peek b = if 0 < bytes/len b then bytes/get b 0 else 0
 
--- An opaque callee can mutate the buffer, even through an alias.
+-- The visible callee writes through the alias, so the buffer must stay private.
 #[noinline]
 observe: Bool -> Nat
 observe yes =

@@ -520,9 +520,15 @@ eval-let-body-live-inner hooks definitions locals w id ty value is-uniq body =
            case (eval-let-body-u hooks) definitions locals w id ty value is-uniq rhs2 of
             (ready, val2) -> (eval-let-body-u hooks) definitions locals ready id2 ty2 val2 uniq2 body2)
         Some (sp2, id2, ty2, rhs2, body2) | id2 /= id && not (term-uses-id id rhs2) && term-uses-id id body2 && can-move-across-lets definitions locals w id ty value body2 ->
-          (let uniq2 = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs2 in
-           case hooks.hook-expr definitions locals w rhs2 of
-            (ready, val2) -> (eval-let-body-u hooks) definitions ((MovedLocal id ty value) : locals) ready id2 ty2 val2 uniq2 body2)
+          -- Moving the first binding past the second bypasses emit-let.
+          -- A shared second initializer cannot inherit allocation uniqueness.
+          let moved = (MovedLocal id ty value) : locals in
+          case (try-share-binding hooks) definitions locals w id2 rhs2 body2 of
+            Some (ready, val2) -> (eval-let-body-u hooks) definitions moved ready id2 ty2 val2 False body2
+            None ->
+              let uniq2 = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs2 in
+              case hooks.hook-expr definitions locals w rhs2 of
+                (ready, val2) -> (eval-let-body-u hooks) definitions moved ready id2 ty2 val2 uniq2 body2
         other -> case ubody of
           CCase sp2 cty scrut alts | (case unwrap-let-var scrut of Some sid -> sid == id; None -> False) && not (term-uses-id id alts) ->
             hooks.hook-case-value-mode-u definitions locals w ty value True is-uniq alts

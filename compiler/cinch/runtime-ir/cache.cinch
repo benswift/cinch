@@ -131,6 +131,7 @@ data FunctionHints = {
   multiversion: Bool,
 }
 data OwnershipPlan = {
+  byte-readers: HashMap String (list/List Bool),
   borrows: HashMap String (list/List Bool),
   frame-borrows: HashMap String (list/List Bool),
   consumed: HashMap String (list/List Bool),
@@ -144,7 +145,7 @@ data OwnershipPlan = {
 }
 empty-ownership-plan: OwnershipPlan
 empty-ownership-plan = OwnershipPlan {
-  borrows = empty, frame-borrows = empty, consumed = empty, arenas = empty,
+  byte-readers = empty, borrows = empty, frame-borrows = empty, consumed = empty, arenas = empty,
   concurrent = True, returns-unique = empty, local-lowering = False, allow-cross-module = False, has-view-proxies = False
 }
 

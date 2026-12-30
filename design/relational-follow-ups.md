@@ -119,7 +119,7 @@ On x86-64, Clang 20.1.8 at `-O2` retained these numbers of write-side storage-ki
 
 ### When can we skip the initial copy?
 
-[Go’s escape analysis](https://go.dev/src/cmd/compile/internal/escape/escape.go#L362) lets a conversion from a string to a byte slice share storage when the result cannot be mutated. Cinch's [local analysis](../compiler/cinch/runtime-ir/bytes-escape.cinch) checks the uses of a buffer in the residual Core that the backend is about to lower. It follows direct aliases by binder identity, including through nested scopes. Every branch must be safe.
+[Go’s escape analysis](https://go.dev/src/cmd/compile/internal/escape/escape.go#L362) lets a conversion from a string to a byte slice share storage when the result cannot be mutated. Cinch's [escape analysis](../compiler/cinch/runtime-ir/bytes-readers.cinch) checks the uses of a buffer in the residual Core that the backend is about to lower. It follows direct aliases by binder identity, including through nested scopes. Every branch must be safe.
 
 A fully applied byte read consumes its argument without retaining it or exposing its address. This covers length, indexing, fixed-width loads, content comparison and the source of a range copy. Each argument is checked independently. In `bytes/copy-range b b 0 1 1`, the destination still requires a private buffer. Returning the buffer, putting it in an aggregate, capturing it, using it in a partial application or passing it to an unknown function also keeps the copy. A function can write through a borrowed argument even when its effect row is empty.
 
@@ -130,7 +130,17 @@ The [tests](../seed/tests/cinch/safe_bytes/constant_bytes_escape.cinch) exercise
 
 On x86-64, compiling the same fixture against the same library with Clang 20.1.8 at `-O2` reduced calls to `cinch_bytes_from_data` from nine to four and calls to `data/string.to-bytes` from three to one compared with `757d6b239`. The runtime allocation counter fell from 29 blocks to 20. The remaining copies include the destination of an overlapping copy, a returned buffer and a string conversion passed to a mutator.
 
-The proof is local to these uses. There is no runtime ownership test, pointer-identity assumption or new public way to extract string storage. The [copy-on-write fixture](../seed/tests/cinch/cow_sequences/run_mut_and_bytes_with_mut_are_pure_and_leak_free.cinch) separately checks that editing a shared snapshot preserves its predecessor and returns the previous byte.
+### What if the read is inside another function?
+
+For each visible function, the compiler records which `Bytes` parameters it can pass [shared storage](../compiler/cinch/runtime-ir/bytes-escape.cinch). Take `edit target src`, which writes to `target` and reads `src`. The caller can share the second buffer. In `edit b b` the first argument still forces a copy, and both arguments must see the edit.
+
+The analysis starts with every plain byte parameter as a possible reader. It checks every clause against the current summaries and removes permissions for writes, escapes and calls to unproved parameters. It repeats until no permissions change. This computes a greatest fixed point. Each changed round removes at least one permission, so the analysis needs no recursion limit. A recursive loop that only reads keeps its permission. If the loop swaps its arguments before eventually writing to the first, both lose permission.
+
+Only saturated direct calls can use these summaries. Local lowering disables them. Module lowering keeps them within the defining module. Whole-program lowering can also use visible bodies in other modules. An imported signature, a callback type or a partial application supplies no evidence. The [worker cache](../compiler/cinch/runtime-ir/post-pass.cinch) compares the summaries before reusing code, so changing a helper from a reader to a writer invalidates callers.
+
+The [interprocedural fixture](../seed/tests/cinch/safe_bytes/interprocedural_bytes.cinch) keeps the helpers out of line. Compared with the local analysis in `72930e18f`, the same x86-64 build at `-O2` removed three calls to `cinch_bytes_from_data` and one call to `data/string.to-bytes`. Runtime allocations fell from 29 blocks to 25. The two arguments of the recursive swapping helper still require separate copies.
+
+There is no runtime ownership test, pointer-identity assumption or new public way to extract string storage. The [copy-on-write fixture](../seed/tests/cinch/cow_sequences/run_mut_and_bytes_with_mut_are_pure_and_leak_free.cinch) separately checks that editing a shared snapshot preserves its predecessor and returns the previous byte.
 
 ### How the planner and encoder preserve meaning
 
