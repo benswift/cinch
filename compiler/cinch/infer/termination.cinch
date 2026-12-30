@@ -28,6 +28,7 @@ import cinch/infer/termination/arith (
   scheme-param-facts, scheme-param-positions, short-global-name, term-arith, type-bounds-for-var,
   unboxed-int-wrapper-entries, unwrap-app, unwrap-wrappers, with-helpers, with-hyp
 )
+import cinch/infer/effects/progress (check-shutdown)
 import cinch/infer/termination/list-metrics (list-descent)
 import cinch/logical (
   check-local-sct, check-runtime-sct-scc-reason, check-runtime-with-results
@@ -1189,7 +1190,7 @@ check-termination-and-redundant-diverges tuning home ds productive imported spec
     (roots, checked) ->
       let marked = collect-initial-div attrs defs
           (reach, _) = graph-walk bwd roots
-          reported = report-undeclared-diverges home ds marked reach fwd (graph.outside) defs checked
+          reported = report-undeclared-diverges home ds marked reach fwd (graph.outside) defs (check-shutdown indexed reach (imported-index imported empty) defs checked)
       in (divergence-facts home reach defs, report-redundant home indexed reach marked reported)
 
 imported-index: list/List String -> HashMap String () -> HashMap String ()

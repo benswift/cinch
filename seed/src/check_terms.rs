@@ -503,7 +503,7 @@ impl Checker {
                 if child_reaches || !child_unguarded.is_empty() {
                     return Err(Error::at(
                         args[1].span(),
-                        "spawned task may diverge without passing through a `Cancel r` checkpoint (`poll-cancel`, `sleep-or-cancel`, `recv-or-cancel`, or `run-blocking-with-cancel`)",
+                        "spawned task may diverge without passing through a `Cancel r` checkpoint before shutdown (`poll-cancel`, `sleep-or-cancel`, `recv-or-cancel`, or `run-blocking-with-cancel`)",
                     ));
                 }
                 if !(lam && Self::fresh_task_closure(&bcore)) {
@@ -623,7 +623,7 @@ impl Checker {
                     self.cancellable_scope_depth -= 1;
                     return Err(Error::at(
                         args[0].span(),
-                        "background task in `with-background` may diverge without passing through a `Cancel r` checkpoint",
+                        "background task in `with-background` may diverge without passing through a `Cancel r` checkpoint before shutdown",
                     ));
                 }
                 let fg_core = self.check(env, &args[1], &fg_ty);
@@ -704,7 +704,7 @@ impl Checker {
                 if child_reaches || !child_unguarded.is_empty() {
                     return Err(Error::at(
                         args[1].span(),
-                        "computation in `timeout` may diverge without passing through a `Cancel r` checkpoint",
+                        "computation in `timeout` may diverge without passing through a `Cancel r` checkpoint before shutdown",
                     ));
                 }
                 // The computation runs on a child task (concurrency
@@ -782,7 +782,7 @@ impl Checker {
                     if child_reaches || !child_unguarded.is_empty() {
                         return Err(Error::at(
                             arg.span(),
-                            "branch in `race` may diverge without passing through a `Cancel r` checkpoint",
+                            "branch in `race` may diverge without passing through a `Cancel r` checkpoint before shutdown",
                         ));
                     }
                     // Each branch runs on a child task (concurrency

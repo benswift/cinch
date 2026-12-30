@@ -46035,6 +46035,7 @@ fn check_program_multi_full_prepared_core(
     c.check_logical_cycles()?;
     c.emit_unit_wrappers()?;
     c.propagate_uncancellable_diverges()?;
+    c.check_task_shutdown()?;
     c.check_undeclared_diverges()?;
     c.check_redundant_diverges()?;
     c.validate_scheme_and_type_opacity()?;

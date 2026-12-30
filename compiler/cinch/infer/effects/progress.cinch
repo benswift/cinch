@@ -1,0 +1,141 @@
+-- Product of control flow with a sticky cancellation request. The normal
+-- walk enters every reachable unit, including successors of a false read.
+-- At each entry start a fresh pending walk. A cycle in that walk is an
+-- unsolved shutdown obligation. Cutting a cycle requires a fresh poll,
+-- which is also a scheduler opportunity.
+import algebra/semigroup
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CArgument, CArgumentsEnd, CCase, CHandle, CIf, CJoin,
+  CLambda, CLet, CLocal, CMethod, CPConstructor, CPrimitive, CQualifiedUse, CRecursiveBinding,
+  CRecursiveFunctions, CRecursiveValues, CSpawn, CUse, CoreTerm, any-runtime-child,
+  fold-explicit-terms
+)
+import cinch/export-type (defining-name)
+import cinch/infer/termination/arith (unwrap-app)
+import cinch/nominal (GlobalSymbol)
+import cinch/type/syntax (Store, add-error)
+import data/bool (not)
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/list as list
+import text/lex/token (Span)
+
+export check-shutdown
+
+data World = {
+  definitions: HashMap String CoreDefinition,
+  possible: HashMap String (List String),
+  external: HashMap String (),
+}
+
+data Path = {
+  pending: Bool,
+  calls: List String,
+  locals: List (Nat, CoreTerm),
+  entered: List Nat,
+  observed: List Nat,
+}
+
+initial: Bool -> Path
+initial pending = Path pending [] [] [] []
+
+-- PollCancel reads the currently running fiber. A reference to a poll,
+-- an ordinary function with a similar name, a value received from a
+-- sibling and the task's region parameter are all insufficient.
+observes: Path -> CoreTerm -> Bool
+observes path term = case unwrap-app term of
+  (CUse _ _ (GlobalSymbol "b.pollCancel") _ _, [_]) -> True
+  (CQualifiedUse _ _ (GlobalSymbol "b.pollCancel") _ _ _, [_]) -> True
+  (CLocal _ _ id _ _, []) -> list/elem id path.observed
+  _ -> False
+
+members: CoreTerm -> List (Nat, CoreTerm)
+members bindings = case bindings of
+  CRecursiveBinding id _ value rest -> (id, value) : members rest
+  _ -> []
+
+may-loop: World -> String -> Bool
+may-loop world name = case hash-map/lookup name world.possible of
+  Some _ -> True
+  None -> case hash-map/lookup name world.external of
+    Some _ -> True
+    None -> False
+
+-- No false read can remove a successor from the normal walk. A saved
+-- Boolean is local to this invocation and is forgotten at call boundaries.
+#[diverges]
+unsafe: World -> Path -> CoreTerm -> Bool
+unsafe world path term =
+  let visit = unsafe world path in
+  case term of
+    CLet _ _ id _ _ rhs body ->
+      let seen = if path.pending && observes path rhs then id : path.observed else path.observed in
+      visit rhs || unsafe world (Path path.pending path.calls path.locals path.entered seen) body
+    CIf _ _ test yes no ->
+      visit test || visit yes || (not (path.pending && observes path test) && visit no)
+    CCase _ _ value arms | path.pending && observes path value ->
+      visit value || on-request world path arms
+    CRecursiveFunctions _ _ bindings body ->
+      unsafe world (Path path.pending path.calls (members bindings <> path.locals) path.entered path.observed) body
+    CLocal _ _ id _ _ -> case list/lookup id path.locals of
+      None -> False
+      Some value -> if list/elem id path.entered then path.pending else
+        let next = Path path.pending path.calls path.locals (id : path.entered) []
+        in unsafe world next value || (not path.pending && unsafe world (Path True [] path.locals [id] []) value)
+    CUse _ _ (GlobalSymbol name) role _ -> role == "foreign" || unsafe-call world path name
+    CQualifiedUse _ _ (GlobalSymbol name) role _ _ -> role == "foreign" || unsafe-call world path name
+    CMethod _ _ name _ _ _ _ -> unsafe-call world path name
+    CPrimitive _ _ "conc-run-blocking" _ -> True
+    CJoin _ _ _ _ -> True
+    CRecursiveValues _ _ _ _ _ -> True
+    CHandle _ _ _ _ _ _ | not (list/is-empty path.calls) -> True
+    _ -> any-runtime-child visit term
+
+on-request: World -> Path -> CoreTerm -> Bool
+on-request world path arms = case arms of
+  CAlternativesEnd _ -> False
+  CAlternative _ pat body rest ->
+    let possible = case pat of
+          CPConstructor _ _ symbol _ _ _ -> defining-name symbol /= "False"
+          _ -> True
+    in (possible && unsafe world path body) || on-request world path rest
+  _ -> True
+
+unsafe-call: World -> Path -> String -> Bool
+unsafe-call world path name =
+  if not (may-loop world name) then False
+  else if list/elem name path.calls then path.pending
+  else case hash-map/lookup name world.definitions of
+    None -> True
+    Some d ->
+      let next = Path path.pending (name : path.calls) [] [] []
+          fresh = Path True [name] [] [] []
+          bad = \clause -> case clause of
+            CoreClause _ _ body -> unsafe world next body || (not path.pending && unsafe world fresh body)
+      in list/is-empty d.clauses || list/any bad d.clauses
+
+child: World -> Span -> CoreTerm -> Store -> Store
+child world sp task st =
+  if unsafe world (initial False) task || unsafe world (initial True) task then
+    add-error sp "E-TASK-SHUTDOWN: cannot prove task shutdown in cancellable scope. A pending request may reach a cycle or an unverified wait. Return or finish cleanup when this task's pollCancel returns true. Discarding the result only yields control." st
+  else st
+
+boundary: World -> Store -> CoreTerm -> Store
+boundary world st term = case term of
+  CSpawn sp _ _ task -> child world sp task st
+  CPrimitive sp _ op (CArgument _ _ (CArgument _ a (CArgument _ b (CArgumentsEnd _)))) ->
+    case op of
+      "conc-with-background" -> child world sp a st
+      "conc-timeout" -> child world sp b st
+      "conc-race" -> child world sp a (child world sp b st)
+      _ -> st
+  _ -> st
+
+check-shutdown: HashMap String CoreDefinition -> HashMap String (List String) -> HashMap String () -> List CoreDefinition -> Store -> Store
+check-shutdown indexed reach imported defs st =
+  let world = World indexed reach imported
+      scan = \acc d ->
+        let bodies = list/map (\c -> case c of CoreClause _ _ body -> body) (d: CoreDefinition).clauses
+        in fold-explicit-terms (boundary world) acc bodies
+  in list/foldl scan st defs
