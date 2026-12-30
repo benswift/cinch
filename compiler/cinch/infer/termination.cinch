@@ -44,6 +44,7 @@ import cinch/proof (
   AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth,
   Proposition, arithmetic-equal
 )
+import cinch/typing/context (TypingContext)
 import cinch/type (Scheme, mono, scheme-body)
 import cinch/type/subst (refinement-view)
 import cinch/type/syntax (KType, Store, UCon, UError, UType, add-error)
@@ -1175,8 +1176,8 @@ report-redundant home indexed reach marked st = case marked of
           Some d -> add-error (d.s) ("E-REDUNDANT-DIVERGES: `#[diverges]` on `" <> short-global-name name <> "` in `" <> def-owner-mod home name <> "` is redundant: remove the annotation because termination is proved") st
     in report-redundant home indexed reach rest next
 
-check-termination-and-redundant-diverges: CompileTuning -> String -> list/List Decl -> (String -> Bool) -> list/List (String, Json) -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> (list/List (String, String), Store)
-check-termination-and-redundant-diverges tuning home ds productive docs specs datas all-defs st =
+check-termination-and-redundant-diverges: CompileTuning -> String -> list/List Decl -> (String -> Bool) -> list/List (String, Json) -> Option TypingContext -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> (list/List (String, String), Store)
+check-termination-and-redundant-diverges tuning home ds productive docs context specs datas all-defs st =
   let imported = imported-diverging docs in
   let skipped = skipped-decl-names ds specs in
   let defs = filter-runtime-defs skipped all-defs in
@@ -1194,7 +1195,7 @@ check-termination-and-redundant-diverges tuning home ds productive docs specs da
       let marked = collect-initial-div attrs defs
           (reach, _) = graph-walk bwd roots
           (actions, direct) = action-reach (effect-imports docs) indexed fwd bwd roots
-          reported = report-undeclared-diverges home ds marked actions direct (graph.outside) defs (check-shutdown indexed reach (imported-index imported empty) bwd defs checked)
+          reported = report-undeclared-diverges home ds marked actions direct (graph.outside) defs (check-shutdown context indexed reach (imported-index imported empty) bwd defs checked)
       in (divergence-facts home reach defs, report-redundant home indexed actions marked reported)
 
 imported-index: list/List String -> HashMap String () -> HashMap String ()

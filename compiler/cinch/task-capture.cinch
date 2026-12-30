@@ -41,7 +41,7 @@ import text/lex/token (Span)
 import text/scan (string-starts-with)
 import text/show (nat-to-string)
 
-export has-concurrent-requirement, task-capture-module-check, task-capture-module-error
+export forwarded-tasks, has-concurrent-requirement, task-capture-module-check, task-capture-module-error
 
 data ParamUse
   | UseForce: ParamUse
@@ -800,6 +800,20 @@ check-app-crossings context defs ok whole-body params aliases scopes sp term =
         CQualifiedUse _ _ (GlobalSymbol name) _ _ _ -> check-call-concurrent context defs ok whole-body params aliases scopes sp name args
         other -> check-term-crossings context defs ok whole-body params aliases scopes head in
   first-error callee-err (check-children-crossings context defs ok whole-body params aliases scopes args)
+
+-- A Concurrent formal may be launched in another module. Check the
+-- actual at the same application stage where capture evidence is due.
+forwarded-tasks: TypingContext -> HashMap String CoreDefinition -> CoreTerm -> list/List CoreTerm
+forwarded-tasks context defs term =
+  let (head, args) = unwrap-callee-and-args term []
+      supplied = \name -> case lookup-global-scheme-arity context defs name of
+        Some (sc, arity) | length-nat args == arity ->
+          list/filter-map (\pair -> case pair of (pos, _) -> nth pos args) (concurrent-positions sc)
+        _ -> []
+  in case head of
+    CUse _ _ (GlobalSymbol name) _ _ -> supplied name
+    CQualifiedUse _ _ (GlobalSymbol name) _ _ _ -> supplied name
+    _ -> []
 
 check-unapplied-concurrent: TypingContext -> HashMap String CoreDefinition -> Span -> String -> Option (Span, String)
 check-unapplied-concurrent context defs sp name = case lookup-global-scheme-arity context defs name of

@@ -21468,6 +21468,7 @@ impl Checker {
         let outer_recent_field_call_heads = std::mem::take(&mut self.recent_field_call_heads);
         let outer_formal_reads = std::mem::take(&mut *self.ev_formal_reads.borrow_mut());
         let outer_def_edges = std::mem::take(&mut self.cur_def_formal_edges);
+        let outer_tasks = std::mem::take(&mut self.cur_forwarded_tasks);
         let outer_diverges_span = std::mem::replace(
             &mut self.cur_def_diverges_span,
             self.safety_attrs.get(id.as_str()).and_then(|s| s.diverges),
@@ -21572,6 +21573,7 @@ impl Checker {
         self.recent_field_call_heads = outer_recent_field_call_heads;
         let my_formal_reads = std::mem::replace(&mut *self.ev_formal_reads.borrow_mut(), outer_formal_reads);
         let my_def_edges = std::mem::replace(&mut self.cur_def_formal_edges, outer_def_edges);
+        let forwarded = std::mem::replace(&mut self.cur_forwarded_tasks, outer_tasks);
         self.cur_def_diverges_span = outer_diverges_span;
         self.cur_scc_peers = outer_scc_peers;
         self.param_facts = outer_facts;
@@ -21814,7 +21816,7 @@ impl Checker {
                 }
             }
             if !logical {
-                let effects = self.effect_body(&param_ids, &body, &local_rec_members);
+                let effects = self.effect_body(&param_ids, &body, &local_rec_members, forwarded);
                 self.effect_bodies.insert(id.to_string(), effects);
             }
             self.list_contracts.remove(id);

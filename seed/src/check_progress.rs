@@ -109,22 +109,6 @@ impl Progress<'_> {
                 },
             )
     }
-
-    fn scope(&self, term: &ECore) -> bool {
-        use crate::core::ConcOp;
-        if !matches!(term, ECore::App(..)) {
-            return false;
-        }
-        let (head, args) = result_head(term);
-        match (head, args.as_slice()) {
-            (ECore::Prim(PrimOp::Conc(ConcOp::WithBackground)), [child, _]) => self.task(child),
-            (ECore::Prim(PrimOp::Conc(ConcOp::Spawn | ConcOp::Timeout)), [_, child]) => {
-                self.task(child)
-            }
-            (ECore::Prim(PrimOp::Conc(ConcOp::Race)), [a, b]) => self.task(a) || self.task(b),
-            _ => false,
-        }
-    }
 }
 
 // A finite scope may wait for tasks it just created. Each of those
@@ -159,6 +143,7 @@ impl Checker {
         };
         let mut launches = Vec::new();
         for (name, d) in &self.effect_bodies {
+            launches.extend(d.forwarded.iter().map(|task| (name, task)));
             for (id, body) in &d.members {
                 progress.members.insert(id.clone(), body);
             }
@@ -201,18 +186,23 @@ impl Checker {
                         ECore::Foreign(_) | ECore::Prim(PrimOp::Conc(ConcOp::RunBlocking)) => {
                             progress.waits.insert(name.clone());
                         }
-                        ECore::App(..)
-                            if matches!(
-                                result_head(t).0,
-                                ECore::Prim(PrimOp::Conc(
-                                    ConcOp::Spawn
-                                        | ConcOp::Timeout
-                                        | ConcOp::WithBackground
-                                        | ConcOp::Race
-                                ))
-                            ) =>
-                        {
-                            launches.push((name, t));
+                        ECore::App(..) => {
+                            let (head, args) = result_head(t);
+                            let mut launch = |task| launches.push((name, task));
+                            match (head, args.as_slice()) {
+                                (ECore::Prim(PrimOp::Conc(ConcOp::WithBackground)), [task, _])
+                                | (
+                                    ECore::Prim(PrimOp::Conc(ConcOp::Spawn | ConcOp::Timeout)),
+                                    [_, task],
+                                ) => {
+                                    launch(*task);
+                                }
+                                (ECore::Prim(PrimOp::Conc(ConcOp::Race)), [a, b]) => {
+                                    launch(*a);
+                                    launch(*b);
+                                }
+                                _ => {}
+                            }
                         }
                         _ => {}
                     }
@@ -239,7 +229,7 @@ impl Checker {
         }
         let bad = launches
             .into_iter()
-            .filter_map(|(name, term)| progress.scope(term).then_some(name));
+            .filter_map(|(name, term)| progress.task(term).then_some(name));
         if let Some(name) = bad.min() {
             return Err(Error::plain(format!(
                 "E-TASK-SHUTDOWN: cannot prove task shutdown in cancellable scope in `{name}`. A pending request may reach a cycle or an unverified wait. Return or finish cleanup when this task's poll-cancel returns true. Discarding the result only yields control."

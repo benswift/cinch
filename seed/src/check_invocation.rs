@@ -5,6 +5,7 @@ struct EffectBody {
     params: Vec<LocalId>,
     term: ECore,
     members: Vec<(GlobalId, ECore)>,
+    forwarded: Vec<ECore>,
 }
 
 #[derive(Clone, Copy)]
@@ -37,6 +38,7 @@ impl Checker {
         params: &[LocalId],
         term: &ECore,
         members: &[(GlobalId, ECore)],
+        forwarded: Vec<ECore>,
     ) -> EffectBody {
         let mut term = term.clone();
         let mut pending = vec![&mut term];
@@ -57,6 +59,7 @@ impl Checker {
             params: params.to_vec(),
             term,
             members: members.to_vec(),
+            forwarded,
         }
     }
 

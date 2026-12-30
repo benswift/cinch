@@ -9068,6 +9068,8 @@ struct Checker {
     /// Forwarding edges recorded directly at `Term::App` in the current definition:
     /// `(callee_id, callee_visible_pos, caller_formal)`.
     cur_def_formal_edges: Vec<(GlobalId, usize, usize)>,
+    /// Actual computations supplied to a Concurrent formal in this body.
+    cur_forwarded_tasks: Vec<ECore>,
     pending_fn_formals: HashMap<GlobalId, (HashMap<LocalId, Vec<usize>>, Vec<(LocalId, usize)>, Vec<(GlobalId, usize, usize)>, usize)>,
     /// Visible parameter count (`value_params.len()`) recorded per checked definition.
     def_visible_arity: HashMap<GlobalId, usize>,
@@ -10018,6 +10020,7 @@ impl Checker {
             recent_field_call_heads: Vec::new(),
             ev_formal_reads: RefCell::new(Vec::new()),
             cur_def_formal_edges: Vec::new(),
+            cur_forwarded_tasks: Vec::new(),
             pending_fn_formals: HashMap::new(),
             def_visible_arity: HashMap::new(),
             def_direct_write: HashMap::new(),
@@ -10516,6 +10519,7 @@ impl Checker {
         let saved_ev_uses_len = self.ev_uses.borrow().len();
         let saved_ev_formal_reads_len = self.ev_formal_reads.borrow().len();
         let saved_cur_def_edges_len = self.cur_def_formal_edges.len();
+        let saved_forwarded = self.cur_forwarded_tasks.len();
         let saved_recent_call_head = self.recent_call_head.clone();
         let saved_recent_field_call_heads = self.recent_field_call_heads.clone();
         let saved_ev_derivs = self.ev_derivs.clone();
@@ -10627,6 +10631,7 @@ impl Checker {
         self.ev_uses.borrow_mut().truncate(saved_ev_uses_len);
         self.ev_formal_reads.borrow_mut().truncate(saved_ev_formal_reads_len);
         self.cur_def_formal_edges.truncate(saved_cur_def_edges_len);
+        self.cur_forwarded_tasks.truncate(saved_forwarded);
         self.recent_call_head = saved_recent_call_head;
         self.recent_field_call_heads = saved_recent_field_call_heads;
         self.ev_derivs = saved_ev_derivs;
@@ -10867,6 +10872,7 @@ impl Checker {
         self.recent_field_call_heads.clear();
         self.ev_formal_reads.get_mut().clear();
         self.cur_def_formal_edges.clear();
+        self.cur_forwarded_tasks.clear();
         self.pending_fn_formals.clear();
         self.ev_uses.get_mut().clear();
         self.tactic_memo.get_mut().clear();

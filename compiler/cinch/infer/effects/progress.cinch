@@ -6,7 +6,7 @@
 import algebra/semigroup
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (
-  CAlternative, CAlternativesEnd, CArgument, CArgumentsEnd, CCase, CHandle, CIf, CJoin,
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CHandle, CIf, CJoin,
   CLet, CLocal, CMethod, CPConstructor, CPrimitive, CQualifiedUse, CRecursiveBinding,
   CRecursiveFunctions, CRecursiveValues, CSpawn, CUse, CoreTerm, any-runtime-child,
   fold-explicit-terms
@@ -15,6 +15,8 @@ import cinch/export-type (defining-name)
 import cinch/infer/termination/arith (unwrap-app)
 import cinch/index (graph-walk)
 import cinch/nominal (GlobalSymbol)
+import cinch/task-capture (forwarded-tasks)
+import cinch/typing/context (TypingContext)
 import cinch/type/syntax (Store, add-error)
 import data/bool (not)
 import data/hash-map (HashMap)
@@ -125,29 +127,34 @@ child world locals sp task st =
     add-error sp "E-TASK-SHUTDOWN: cannot prove task shutdown after a prior poll. A reachable continuation can still loop or block if cancellation arrives after the poll returned false." st
   else st
 
-boundary: World -> List (Nat, CoreTerm) -> Store -> CoreTerm -> Store
-boundary world locals st term = case term of
-  CSpawn sp _ _ task -> child world locals sp task st
-  CPrimitive sp _ op (CArgument _ _ (CArgument _ a (CArgument _ b (CArgumentsEnd _)))) ->
-    case op of
-      "conc-with-background" -> child world locals sp a st
-      "conc-timeout" -> child world locals sp b st
-      "conc-race" -> child world locals sp a (child world locals sp b st)
-      _ -> st
-  _ -> st
+-- Keep the source span with each computation. The caller supplies
+-- the body of a Concurrent parameter, even for an imported forwarder.
+launches-at: World -> Option TypingContext -> CoreTerm -> List (Span, CoreTerm)
+launches-at world context term =
+  let supplied = \sp -> case context of
+        Some typed -> list/map (\task -> (sp, task)) (forwarded-tasks typed world.definitions term)
+        None -> []
+  in case term of
+    CApply sp _ _ _ -> supplied sp
+    CApplyEff sp _ _ _ _ -> supplied sp
+    CSpawn sp _ _ task -> [(sp, task)]
+    CPrimitive sp _ op (CArgument _ _ (CArgument _ a (CArgument _ b (CArgumentsEnd _)))) ->
+      case op of
+        "conc-with-background" -> [(sp, a)]
+        "conc-timeout" -> [(sp, b)]
+        "conc-race" -> [(sp, a), (sp, b)]
+        _ -> []
+    _ -> []
 
 -- A scope can capture a worker alias or a recursive group defined
 -- outside the launch. Recover those values by binder identity, never
 -- the Boolean result of a poll that ran in the parent task.
-capture: (List (Nat, CoreTerm), List CoreTerm) -> CoreTerm -> (List (Nat, CoreTerm), List CoreTerm)
-capture pair term = case pair of
+capture: World -> Option TypingContext -> (List (Nat, CoreTerm), List (Span, CoreTerm)) -> CoreTerm -> (List (Nat, CoreTerm), List (Span, CoreTerm))
+capture world context pair term = case pair of
   (locals, launches) -> case term of
     CLet _ _ id _ _ rhs _ -> ((id, rhs) : locals, launches)
     CRecursiveFunctions _ _ bindings _ -> (members bindings <> locals, launches)
-    CSpawn _ _ _ _ -> (locals, term : launches)
-    CPrimitive _ _ op _ | list/elem op ["conc-race", "conc-timeout", "conc-with-background"] ->
-      (locals, term : launches)
-    _ -> pair
+    _ -> (locals, launches-at world context term <> launches)
 
 -- Termination of a finite helper does not imply progress of a foreign
 -- wait. Follow potential waits separately so that the ordinary descent
@@ -177,13 +184,14 @@ wait-root d = list/any (\clause -> case clause of
   CoreClause _ _ body -> case fold-explicit-terms waits (False, []) [body] of
     (found, _) -> found) d.clauses
 
-check-shutdown: HashMap String CoreDefinition -> HashMap String (List String) -> HashMap String () -> HashMap String (List String) -> List CoreDefinition -> Store -> Store
-check-shutdown indexed reach imported callers defs st =
+check-shutdown: Option TypingContext -> HashMap String CoreDefinition -> HashMap String (List String) -> HashMap String () -> HashMap String (List String) -> List CoreDefinition -> Store -> Store
+check-shutdown context indexed reach imported callers defs st =
   let roots = list/map (\d -> (d: CoreDefinition).name) (list/filter wait-root defs)
       (blocked, _) = graph-walk callers roots
       world = World indexed reach imported blocked
       scan = \acc clause -> case clause of
         CoreClause _ _ body ->
-          let (locals, launches) = fold-explicit-terms capture ([], []) [body] in
-          list/foldl (boundary world locals) acc (list/reverse launches)
+          let (locals, launches) = fold-explicit-terms (capture world context) ([], []) [body]
+              verify = \store launch -> case launch of (sp, task) -> child world locals sp task store
+          in list/foldl verify acc (list/reverse launches)
   in list/foldl (\acc d -> list/foldl scan acc (d: CoreDefinition).clauses) st defs

@@ -97,6 +97,28 @@ fn checked_interface() {
 }
 
 #[test]
+fn forwarded_shutdown() {
+    use common::cinch_corpus::fill;
+    let stage = common::external_frontend::configured().unwrap().is_some();
+    let (row, poll) = if stage {
+        ("[Async r, Cancel r, IO r]", "pollCancel")
+    } else {
+        ("[IO r]", "poll-cancel")
+    };
+    for case in ["poll_exit", "poll_both"] {
+        let body = fill(example(case), &[("poll", poll)]);
+        let text = fill(example("forward_worker"), &[("body", &body), ("row", row)]);
+        let result = check_sources(&text, "Main.cinch");
+        if case == "poll_exit" {
+            result.unwrap();
+        } else {
+            let msg = result.unwrap_err();
+            assert!(msg.contains("shutdown"), "{msg}");
+        }
+    }
+}
+
+#[test]
 fn task_shutdown() {
     use common::cinch_corpus::fill;
     let stage = common::external_frontend::configured().unwrap().is_some();
