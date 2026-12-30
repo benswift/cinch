@@ -2,7 +2,9 @@
 
 **Status** · Design proposal based on the compiler at `e252e8f5e`. The examples
 use existing Cinch syntax. Formulas and summary records are compiler notation.
-This document proposes no grammar changes.
+This document proposes no grammar changes. See the
+[implementation record](effect-refinement-implementation.md) for the
+subset checked by both frontends and its validation.
 
 ## Decision
 
