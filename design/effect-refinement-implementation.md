@@ -2,6 +2,7 @@
 
 This is the engineering record for the [design](effect-refinements.md).
 The source language and runtime ABI stay unchanged.
+This record describes the first pass. See [higher-order effects](higher-order-effects.md) for positional contracts, invocation costs and nested cancellation.
 
 ## Reading the implementation
 
