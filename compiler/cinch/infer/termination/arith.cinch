@@ -13,12 +13,14 @@ import cinch/core/syntax (
   core-type, term-children
 )
 import cinch/export-type (defining-name, diagnostic-member-name)
+import cinch/infer/termination/necessary (necessary-cursor)
+import cinch/infer/termination/terms (find-helper, parse-int-literal, unwrap-app)
 import cinch/index (IAdd, IBound, IInteger, IMultiply, IRigid, ISubtract, IndexTerm)
 import cinch/nominal (GlobalSymbol, dotted-member, names-definition)
 import cinch/proof (
   AArgument, AArgumentsEnd, ACall, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast,
   AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth,
-  Proposition, Unequal, exact-add, exact-scale
+  Proposition, Unequal, exact-add
 )
 import cinch/type (Requirement, Scheme, scheme-body, scheme-requirements)
 import cinch/type/subst (refinement-view)
@@ -48,11 +50,11 @@ export MeasureExpr, MLit, MVar, MBytesLen, MStringLen, MArrayLen, MVectorLen, ML
   MSub, MMul
 export TermEnv (..), empty-term-env, with-helpers, with-hyp, bind-given, prove-omega, prove-unsat
 export unboxed-int-wrapper-entries
-export arith-var, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id
+export arith-var, short-global-name, unwrap-wrappers, lookup-let-rhs, resolve-local-id
 export parse-decreases-measures, eval-measure-at, measure-var-names, measures-var-names
 export type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts,
   scheme-binder-facts, scheme-binder-facts-positional, scheme-param-domains, scheme-param-positions
-export head-name, find-helper, term-cond, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, case-rest-facts,
+export head-name, term-cond, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, case-rest-facts,
   guard-measures-in-term
 export cond-branch-facts, has-diverge-effect
 
@@ -278,24 +280,6 @@ unwrap-wrappers term = case term of
   CQualElim _ _ inner _ -> unwrap-wrappers inner
   other -> other
 
-unwrap-app-acc: CoreTerm -> list/List CoreTerm -> (CoreTerm, list/List CoreTerm)
-unwrap-app-acc term args = case term of
-  CForget _ _ inner -> unwrap-app-acc inner args
-  CCast _ _ inner -> unwrap-app-acc inner args
-  CProved _ _ _ inner -> unwrap-app-acc inner args
-  CRefine _ _ _ inner -> unwrap-app-acc inner args
-  CRefineProof _ _ _ inner -> unwrap-app-acc inner args
-  CRequire _ _ inner -> unwrap-app-acc inner args
-  CDischarge _ _ _ _ inner -> unwrap-app-acc inner args
-  CGuard _ _ _ inner -> unwrap-app-acc inner args
-  CDecision _ _ _ inner -> unwrap-app-acc inner args
-  CPolyElim _ _ inner _ -> unwrap-app-acc inner args
-  CQualElim _ _ inner _ -> unwrap-app-acc inner args
-  CApply _ _ f arg -> unwrap-app-acc f (arg : args)
-  CApplyEff _ _ _ f arg -> unwrap-app-acc f (arg : args)
-  CErasedApply _ _ _ f _ -> unwrap-app-acc f args
-  other -> (other, args)
-
 unwrap-app-env-acc: Nat -> TermEnv -> CoreTerm -> list/List CoreTerm -> (TermEnv, CoreTerm, list/List CoreTerm)
 unwrap-app-env-acc fuel env term args =
   if fuel == 0 then (env, unwrap-wrappers term, args) else
@@ -329,9 +313,6 @@ unwrap-app-env-acc fuel env term args =
         Some rhs -> unwrap-app-env-acc f1 env rhs args
         None -> (env, term, args))
     other -> (env, other, args)
-
-unwrap-app: CoreTerm -> (CoreTerm, list/List CoreTerm)
-unwrap-app term = unwrap-app-acc term []
 
 unwrap-app-env: Nat -> TermEnv -> CoreTerm -> (TermEnv, CoreTerm, list/List CoreTerm)
 unwrap-app-env fuel env term = unwrap-app-env-acc fuel env term []
@@ -459,29 +440,6 @@ type-bounds-for-var-in env var ty =
     [] -> case unboxed-type-inner env ty of
       Some inner -> type-bounds-for-var var inner
       None -> []
-
--- Accumulate with the final sign so the most negative word stays exact.
-parse-dec-digits: Bool -> list/List Char -> Int -> Option Int
-parse-dec-digits negative cs acc = case cs of
-  [] -> Some acc
-  ch : rest ->
-    let code = code ch in
-    if code < 48 || code > 57 then None else
-      let digit = to-int (code - 48) in
-      case exact-scale 10 acc of
-        None -> None
-        Some tens -> case exact-add tens (if negative then 0 - digit else digit) of
-          None -> None
-          Some next -> parse-dec-digits negative rest next
-
-parse-int-literal: String -> Option Int
-parse-int-literal raw =
-  let s = string-strip raw in
-  case unpack s of
-    [] -> None
-    ch : rest ->
-      if code ch == 45 then (case rest of [] -> None; _ -> parse-dec-digits True rest 0)
-      else parse-dec-digits False (ch : rest) 0
 
 pow2-nat: Nat -> Option Int
 pow2-nat k =
@@ -1020,10 +978,6 @@ helper-cond f env fn-name actuals = case find-helper fn-name (env.te-helpers) of
       case term-cond f inner body of
         Some prop -> Some (bind-params-prop bound prop)
         None -> None
-find-helper: String -> list/List (String, list/List (Nat, UType), CoreTerm) -> Option (list/List (Nat, UType), CoreTerm)
-find-helper name helpers = case helpers of
-  [] -> None
-  (other, params, body) : rest -> if other == name then Some (params, body) else find-helper name rest
 helper-actuals: Nat -> TermEnv -> list/List (Nat, UType) -> list/List CoreTerm -> Option (list/List (String, Arithmetic))
 helper-actuals f env params actuals = case (params, actuals) of
   ([], []) -> Some []
@@ -1266,12 +1220,19 @@ cond-branch-facts fuel env cond truth =
     other ->
       let (env1, hd, sp) = unwrap-app-env f env other in
       case (head-name env1 hd, sp) of
-        (Some fn-name, [inner]) | short-global-name fn-name == "not" ->
+        (Some fn-name, [inner]) | defining-name fn-name == "data/bool.not" ->
           cond-branch-facts f env1 inner (not truth)
-        other2 ->
-          case term-cond f env cond of
-            Some p -> [if truth then p else negate-prop p]
-            None -> []
+        other2 -> branch-fact f env cond truth
+
+-- A necessary condition is usable only on success. In particular it must
+-- never enter term-cond, which is an equivalence even under negation.
+branch-fact: Nat -> TermEnv -> CoreTerm -> Bool -> list/List Proposition
+branch-fact fuel env cond truth = case term-cond fuel env cond of
+  Some p -> [if truth then p else negate-prop p]
+  None -> if not truth then [] else
+    case necessary-cursor (env.te-helpers) cond of
+      Some (b, i) -> [PCompare Less (arith-var i) (bytes-len-var (resolve-local-id 8 env b))]
+      None -> []
 
 -- ---------------------------------------------------------------------------
 -- Let-binding & parameter / pattern facts
@@ -1582,10 +1543,10 @@ case-arm-facts env scrut pat =
         other -> [] in
   let extra = case (unwrap-wrappers scrut, pat) of
         (s, CPConstructor _ _ cname _ _ _) ->
-          let cond-opt = term-cond 16 env s in
-          (case cond-opt of
-            Some cp -> if ends-with-any cname ["True"] then [cp] else if ends-with-any cname ["False"] then [PNegate cp] else []
-            None -> [])
+          (case defining-name cname of
+            "True" -> branch-fact 16 env s True
+            "False" -> branch-fact 16 env s False
+            _ -> [])
         (CLocal _ _ sid _ _, CPVar _ _ id _) -> [PCompare Equal (arith-var id) (arith-var sid)]
         (CLocal _ _ sid _ _, CPInt _ _ itxt) ->
           (case parse-int-literal itxt of Some iv -> [PCompare Equal (arith-var sid) (AInteger iv)]; None -> [])
@@ -1870,14 +1831,14 @@ synth-from-cond fuel env cond =
     other ->
       let (env1, hd, sp) = unwrap-app-env f env resolved in
       case (head-name env1 hd, sp) of
-        (Some fn-name, [inner]) | short-global-name fn-name == "not" -> synth-from-cond f env1 inner
+        (Some fn-name, [inner]) | defining-name fn-name == "data/bool.not" -> synth-from-cond f env1 inner
         (Some fn-name, [a, b]) ->
           (case synth-from-cmp fn-name env1 a b of
-            [] -> synth-from-prop env1 (term-cond f env1 resolved)
+            [] -> concat-map (synth-from-prop-one env1) (branch-fact f env1 resolved True)
             ms -> ms)
         other2 -> case resolved of
           CPrimitive _ _ op args -> (case args-list args of [a, b] -> synth-from-cmp op env1 a b; other3 -> [])
-          other3 -> synth-from-prop env1 (term-cond f env1 resolved)
+          other3 -> concat-map (synth-from-prop-one env1) (branch-fact f env1 resolved True)
 
 synth-from-prop-one: TermEnv -> Proposition -> list/List Arithmetic
 synth-from-prop-one env prop = case prop of
@@ -1893,11 +1854,6 @@ synth-from-prop-one env prop = case prop of
   PCompare Equal x y -> [AMinus x y, AMinus y x]
   PBoth a b -> synth-from-prop-one env a <> synth-from-prop-one env b
   other -> []
-
-synth-from-prop: TermEnv -> Option Proposition -> list/List Arithmetic
-synth-from-prop env prop-opt = case prop-opt of
-  Some p -> synth-from-prop-one env p
-  None -> []
 
 synth-from-cmp: String -> TermEnv -> CoreTerm -> CoreTerm -> list/List Arithmetic
 synth-from-cmp op env a b =

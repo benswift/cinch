@@ -7,7 +7,7 @@ import cinch/core/syntax (
   CQualifiedUse, CUse, CorePattern, CoreTerm
 )
 import cinch/export-type (defining-name)
-import cinch/infer/termination/arith (unwrap-app)
+import cinch/infer/termination/terms (unwrap-app)
 import cinch/logical/results (spec-ctor-head-symbol)
 import cinch/nominal (GlobalSymbol)
 import data/hash-map (HashMap)

@@ -20,6 +20,7 @@ import cinch/document (JArr, JNull, JObj, JStr, Json)
 import cinch/effect-contract (effect-imports)
 import cinch/export-type (defining-name)
 import cinch/index (fold-graph-components, graph-neighbors, graph-walk, reverse-graph-edges)
+import cinch/infer/termination/terms (unwrap-app)
 import cinch/infer/termination/arith (
   MArrayLen, MBytesLen, MListLen, MStringLen, MVar, MVectorLen, MeasureExpr, TermEnv,
   arg-arith-with-facts, arith-var, bind-given, bind-let-facts, case-arm-facts, case-rest-facts, cond-branch-facts,
@@ -27,7 +28,7 @@ import cinch/infer/termination/arith (
   measures-var-names, parse-decreases-measures, pattern-entry-facts, prove-omega, prove-unsat,
   refinement-prop, resolve-local-id, scheme-binder-facts-positional, scheme-param-domains,
   scheme-param-facts, scheme-param-positions, short-global-name, term-arith, type-bounds-for-var,
-  unboxed-int-wrapper-entries, unwrap-app, unwrap-wrappers, with-helpers, with-hyp
+  unboxed-int-wrapper-entries, unwrap-wrappers, with-helpers, with-hyp
 )
 import cinch/infer/effects/progress (check-shutdown)
 import cinch/infer/effects/reach (action-reach)

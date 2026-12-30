@@ -3552,3 +3552,39 @@ fn aggregate_child_provenance() {
         ("aggregate_children_mismatch", false),
     ]);
 }
+
+#[test]
+fn necessary_cursor_when_a_successful_test_excludes_the_default() {
+    let source = common::cinch_corpus::source("termination_regressions", "necessary_cursor_ok");
+    common::source_frontend::check_sources(source, "Main.cinch").unwrap();
+}
+
+fn refuse_cursor(case: &str, needle: &str) {
+    let source = common::cinch_corpus::source("termination_regressions", case);
+    let diagnostic = common::source_frontend::check_sources(source, "Main.cinch")
+        .expect_err(&format!("{case} must be refused"));
+    assert!(diagnostic.contains(needle) && diagnostic.contains("scan"), "{case}: {diagnostic}");
+}
+
+#[test]
+fn necessary_cursor_requires_a_strict_step_on_the_tested_index() {
+    refuse_cursor("necessary_cursor_stuck", "terminat");
+    refuse_cursor("necessary_cursor_wrong_index", "terminat");
+}
+
+#[test]
+fn necessary_cursor_requires_the_default_to_fail() {
+    refuse_cursor("necessary_cursor_default", "terminat");
+    refuse_cursor("necessary_cursor_or", "terminat");
+}
+
+#[test]
+fn necessary_cursor_requires_the_original_predicate_and_positive_polarity() {
+    refuse_cursor("necessary_cursor_false", "terminat");
+    refuse_cursor("necessary_cursor_shadow", "terminat");
+}
+
+#[test]
+fn necessary_cursor_makes_a_divergence_annotation_redundant() {
+    refuse_cursor("necessary_cursor_redundant", "E-REDUNDANT-DIVERGES");
+}

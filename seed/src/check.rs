@@ -29241,6 +29241,7 @@ include!("check_dictionary.rs");
 mod check_dictionary_answers;
 include!("check_handler_loop.rs");
 include!("check_result_facts.rs");
+include!("check_necessary.rs");
 include!("check_list_metrics.rs");
 include!("check_invocation.rs");
 include!("check_invocation_summary.rs");

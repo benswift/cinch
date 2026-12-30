@@ -12,7 +12,7 @@ import cinch/core/syntax (
   fold-explicit-terms
 )
 import cinch/export-type (defining-name)
-import cinch/infer/termination/arith (unwrap-app)
+import cinch/infer/termination/terms (unwrap-app)
 import cinch/index (fold-graph-components, graph-neighbors, graph-walk, reverse-graph-edges)
 import cinch/nominal (GlobalSymbol)
 import cinch/task-capture (forwarded-tasks)

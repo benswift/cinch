@@ -14607,7 +14607,7 @@ impl Checker {
                 .filter_map(|(pos, n)| n.as_ref().map(|n| (n.clone(), format!("{SLOT}{pos}"))))
                 .collect();
             let eq_refs: Vec<&ast::Equation> = member.eqs.iter().map(|e| e.as_ref()).collect();
-            for candidate in Self::guard_measure_candidates(&eq_refs) {
+            for candidate in self.guard_measure_candidates(&member.module, &eq_refs) {
                 let Some(shape) = rename(&candidate, &to_slot) else { continue };
                 let mut used = Vec::new();
                 slots_of(&shape, &mut used);
@@ -16046,7 +16046,7 @@ impl Checker {
     /// it (well-founded and strictly decreasing at each recursive call)
     /// before the definition is accepted, exactly as for a written
     /// `#[decreases(...)]`.
-    fn guard_measure_candidates(eqs: &[&ast::Equation]) -> Vec<ast::Term> {
+    fn guard_measure_candidates(&self, module: &str, eqs: &[&ast::Equation]) -> Vec<ast::Term> {
         fn param_names(eqs: &[&ast::Equation]) -> HashSet<String> {
             let mut out = HashSet::new();
             for eq in eqs {
@@ -16173,8 +16173,25 @@ impl Checker {
             matches!(t, ast::Term::Int(..))
                 || matches!(t, ast::Term::Neg(inner, _) if matches!(inner.as_ref(), ast::Term::Int(..)))
         }
+        fn cursor_gap(buffer: &ast::Term, cursor: &ast::Term, span: ast::Span) -> ast::Term {
+            let len = ast::Term::App(
+                Box::new(ast::Term::Var(ast::VarPath {
+                    quals: Vec::new(),
+                    name: {
+                        let (home, member) = crate::known::split_identity("data/bytes.len");
+                        let len = ast::Name::new(member, span);
+                        len.record_binding(ast::RefKind::Value, home, member);
+                        len
+                    },
+                })),
+                vec![buffer.clone()],
+                span,
+            );
+            sub(&len, cursor, span)
+        }
         #[crate::grows_stack]
         fn visit(
+            ctx: (&Checker, &str),
             t: &ast::Term,
             params: &HashSet<String>,
             let_map: &HashMap<String, ast::Term>,
@@ -16325,12 +16342,16 @@ impl Checker {
             }
             match t {
                 ast::Term::If { cond, then, els, .. } => {
-                    visit(cond, params, let_map, out);
-                    visit(then, params, let_map, out);
-                    visit(els, params, let_map, out);
+                    let (checker, module) = ctx;
+                    if let Some((b, i)) = checker.necessary_cursor(module, cond, params) {
+                        out.push(cursor_gap(b, i, cond.span()));
+                    }
+                    visit(ctx, cond, params, let_map, out);
+                    visit(ctx, then, params, let_map, out);
+                    visit(ctx, els, params, let_map, out);
                 }
                 ast::Term::Case(scrut, alts, _) => {
-                    visit(scrut, params, let_map, out);
+                    visit(ctx, scrut, params, let_map, out);
                     // `case checked-add-i64 e 1 of Some next -> f next`
                     // climbs towards the top of the carrier, and the
                     // checked subtraction falls towards its bottom: the
@@ -16356,20 +16377,7 @@ impl Checker {
                         for buffer in &handed {
                             for cursor in &handed {
                                 if var_name(buffer) != var_name(cursor) {
-                                    let len = ast::Term::App(
-                                        Box::new(ast::Term::Var(ast::VarPath {
-                                            quals: Vec::new(),
-                                            name: {
-                                                let (home, member) = crate::known::split_identity("data/bytes.len");
-                                                let len = ast::Name::new(member, *span);
-                                                len.record_binding(ast::RefKind::Value, home, member);
-                                                len
-                                            },
-                                        })),
-                                        vec![(*buffer).clone()],
-                                        *span,
-                                    );
-                                    out.push(sub(&len, cursor, *span));
+                                    out.push(cursor_gap(buffer, cursor, *span));
                                 }
                             }
                         }
@@ -16406,9 +16414,9 @@ impl Checker {
                                 arm_map.remove(&b);
                             }
                             if let Some(g) = &arm.guard {
-                                visit(g, params, &arm_map, out);
+                                visit(ctx, g, params, &arm_map, out);
                             }
-                            visit(&arm.body, params, &arm_map, out);
+                            visit(ctx, &arm.body, params, &arm_map, out);
                         }
                     }
                 }
@@ -16417,7 +16425,7 @@ impl Checker {
                     for d in decls {
                         match d {
                             ast::LocalDecl::Eq { name, pats, body: rhs, .. } => {
-                                visit(rhs, params, &inner_map, out);
+                                visit(ctx, rhs, params, &inner_map, out);
                                 if pats.is_empty() {
                                     inner_map.insert(name.text.clone(), rhs.clone());
                                 } else {
@@ -16426,7 +16434,7 @@ impl Checker {
                             }
                             ast::LocalDecl::Bind { pat, body: rhs, .. }
                             | ast::LocalDecl::Lazy { pat, body: rhs, .. } => {
-                                visit(rhs, params, &inner_map, out);
+                                visit(ctx, rhs, params, &inner_map, out);
                                 if let ast::Pat::Var(vn, _) = pat {
                                     inner_map.insert(vn.text.clone(), rhs.clone());
                                 } else {
@@ -16440,31 +16448,31 @@ impl Checker {
                             ast::LocalDecl::Sig { .. } => {}
                         }
                     }
-                    visit(body, params, &inner_map, out);
+                    visit(ctx, body, params, &inner_map, out);
                 }
                 ast::Term::Infix(terms, _, _) | ast::Term::Tuple(terms, _) => {
                     for x in terms {
-                        visit(x, params, let_map, out);
+                        visit(ctx, x, params, let_map, out);
                     }
                 }
                 ast::Term::App(head, args, _) => {
-                    visit(head, params, let_map, out);
+                    visit(ctx, head, params, let_map, out);
                     for x in args {
-                        visit(x, params, let_map, out);
+                        visit(ctx, x, params, let_map, out);
                     }
                 }
                 ast::Term::Ann(inner, _, _) | ast::Term::Neg(inner, _) => {
-                    visit(inner, params, let_map, out);
+                    visit(ctx, inner, params, let_map, out);
                 }
                 // A loop body under a lexical supply (`with (add =
                 // WrappingAddI64) in ...`) or a representation selection is
                 // still the loop body.
                 ast::Term::With { value, body, .. } => {
-                    visit(value, params, let_map, out);
-                    visit(body, params, let_map, out);
+                    visit(ctx, value, params, let_map, out);
+                    visit(ctx, body, params, let_map, out);
                 }
                 ast::Term::WithRepr { body, .. } => {
-                    visit(body, params, let_map, out);
+                    visit(ctx, body, params, let_map, out);
                 }
                 // A `do` block sequences the same guards: its statements are
                 // read in order, a `let` or a variable bind extending the
@@ -16473,12 +16481,12 @@ impl Checker {
                     let mut inner_map = let_map.clone();
                     for st in stmts {
                         match st {
-                            ast::DoStmt::Expr { term, .. } => visit(term, params, &inner_map, out),
+                            ast::DoStmt::Expr { term, .. } => visit(ctx, term, params, &inner_map, out),
                             ast::DoStmt::Bind { pat, term, .. } | ast::DoStmt::Using { pat, term, .. } => {
                                 if let ast::DoStmt::Using { close: Some(close), .. } = st {
-                                    visit(close, params, &inner_map, out);
+                                    visit(ctx, close, params, &inner_map, out);
                                 }
-                                visit(term, params, &inner_map, out);
+                                visit(ctx, term, params, &inner_map, out);
                                 let mut bound = Vec::new();
                                 collect_pat_vars_shallow(pat, &mut bound);
                                 for b in bound {
@@ -16489,7 +16497,7 @@ impl Checker {
                                 for d in decls {
                                     match d {
                                         ast::LocalDecl::Eq { name, pats, body: rhs, .. } => {
-                                            visit(rhs, params, &inner_map, out);
+                                            visit(ctx, rhs, params, &inner_map, out);
                                             if pats.is_empty() {
                                                 inner_map.insert(name.text.clone(), rhs.clone());
                                             } else {
@@ -16498,7 +16506,7 @@ impl Checker {
                                         }
                                         ast::LocalDecl::Bind { pat, body: rhs, .. }
                                         | ast::LocalDecl::Lazy { pat, body: rhs, .. } => {
-                                            visit(rhs, params, &inner_map, out);
+                                            visit(ctx, rhs, params, &inner_map, out);
                                             if let ast::Pat::Var(vn, _) = pat {
                                                 inner_map.insert(vn.text.clone(), rhs.clone());
                                             } else {
@@ -16520,6 +16528,7 @@ impl Checker {
                 _ => {}
             }
         }
+        let ctx = (self, module);
         let params = param_names(eqs);
         let mut out = Vec::new();
         for eq in eqs {
@@ -16527,20 +16536,20 @@ impl Checker {
             for d in &eq.locals {
                 match d {
                     ast::LocalDecl::Eq { name, pats, body: rhs, .. } if pats.is_empty() => {
-                        visit(rhs, &params, &eq_map, &mut out);
+                        visit(ctx, rhs, &params, &eq_map, &mut out);
                         eq_map.insert(name.text.clone(), rhs.clone());
                     }
                     ast::LocalDecl::Bind { pat: ast::Pat::Var(vn, _), body: rhs, .. } => {
-                        visit(rhs, &params, &eq_map, &mut out);
+                        visit(ctx, rhs, &params, &eq_map, &mut out);
                         eq_map.insert(vn.text.clone(), rhs.clone());
                     }
                     _ => {}
                 }
             }
             if let Some(g) = &eq.guard {
-                visit(g, &params, &eq_map, &mut out);
+                visit(ctx, g, &params, &eq_map, &mut out);
             }
-            visit(&eq.body, &params, &eq_map, &mut out);
+            visit(ctx, &eq.body, &params, &eq_map, &mut out);
         }
         let mut seen = HashSet::new();
         out.retain(|t| seen.insert(format!("{t:?}")));
@@ -17579,6 +17588,15 @@ impl Checker {
                     if let Some(p) = cond_prop(t, rd) {
                         push_pterm_hyps(&if holds { p } else { PTerm::Not(Box::new(p)) }, out);
                         return;
+                    }
+                    if holds {
+                        if let Some((b, i)) = rd.checker.necessary_cursor(rd.module, t, rd.locals) {
+                            if let (Some(buffer), Some(cursor)) = (term_to_iterm(b, rd), term_to_iterm(i, rd)) {
+                                let length = ITerm::App(Box::new(ITerm::Fn("<builtin>.length".into())), vec![buffer]);
+                                out.push(PTerm::Cmp(IdxCmp::Lt, Box::new(cursor), Box::new(length)));
+                                return;
+                            }
+                        }
                     }
                     // A comparison against a truncating or wrapping form
                     // (`16 <= n && i <= wrapping-sub-i64 n 16`) is the
@@ -21904,7 +21922,7 @@ impl Checker {
                                         let fallback_ok = self.list_descent(id, &term_params, &doms_safety, term_body)
                                             || structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
                                             || sct_termination_proof_for(eqs, &doms_safety, &facts, &display).is_ok()
-                                            || Self::guard_measure_candidates(eqs).iter().any(|m| {
+                                            || self.guard_measure_candidates(&module, eqs).iter().any(|m| {
                                                 self.verify_decreases_attribute(
                                                     &module,
                                                     name,
@@ -21994,7 +22012,7 @@ impl Checker {
                                 let fallback_ok = self.list_descent(id, &term_params, &doms_safety, term_body)
                                     || structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
                                     || sct_termination_proof_for(eqs, &doms_safety, &facts, &display).is_ok()
-                                    || Self::guard_measure_candidates(eqs).iter().any(|m| {
+                                    || self.guard_measure_candidates(&module, eqs).iter().any(|m| {
                                         self.verify_decreases_attribute(
                                             &module,
                                             name,

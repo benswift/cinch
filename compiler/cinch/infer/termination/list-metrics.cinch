@@ -8,8 +8,9 @@ import cinch/core/syntax (
   CPVar, CPolyElim, CQualElim, CQualifiedUse, CTuple, CUse, CorePattern, CoreTerm, fold-explicit-terms
 )
 import cinch/export-type (defining-name)
+import cinch/infer/termination/terms (find-helper, unwrap-app)
 import cinch/infer/termination/arith (
-  TermEnv, empty-term-env, find-helper, head-name, term-arith, term-cond, unwrap-app
+  TermEnv, empty-term-env, head-name, term-arith, term-cond
 )
 import cinch/logical/results (spec-ctor-head-symbol)
 import cinch/nominal (GlobalSymbol)

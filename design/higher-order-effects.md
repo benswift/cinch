@@ -308,21 +308,64 @@ python3 tooling/effect-refinements.py "$STAGE" --interfaces "$BASE_CPK" --object
 The [baseline census](divergence-census.md) and its [ledger](divergence-census.tsv)
 cover 3,663 annotations in 523 source files. Stage 3 explicitly rejected
 63 library annotations in unchanged dependencies. Other checks blocked
-a direct verdict on 313 library sites. Those categories overlap. None of
-the library markers was removed in this pass. A cleanup should check
-each defining package and its consumers in both frontends.
+a direct verdict on 313 library sites. Those categories overlap. The ledger
+describes the original sources. Recheck each defining package and its
+consumers before cleaning up its annotations.
 
-The next proof rule worth testing is a **conditional postcondition
-for a Boolean helper**. On the final Stage 3 build, the controlled
-`text/cookie.skip-digits` example from the census still needs an
-explicit `i < len b` guard. The original `digit-at b i` already
-implies this bound because the out-of-bounds sentinel is zero and
-a digit must be at least 48. With the explicit guard and `i + 1`
-the proof succeeds. Keeping the same index fails, as required.
+### A bound from a successful Boolean test
 
-Start with a checked implication on immutable arguments and the true
-return branch. Instantiate it only at the exact call and preserve the
-cost and obligations of evaluating the helper. Require negative tests
-where the sentinel falls in the accepted range, the index changes
-before use, or a previous call's return is reused for different
-arguments. Reuse the termination checker's existing inequalities.
+The first follow-up removes the divergence annotation on
+[`text/cookie.skip-digits`](../packages/stdlib/text/cookie.cinch).
+Its original loop already contains the evidence needed for termination.
+
+```cinch
+at b i = if i < len b then get b i else 0
+digit-at b i = at b i >= 48 && at b i <= 57
+skip-digits b i = if digit-at b i then skip-digits b (i + 1) else i
+```
+
+If `digit-at b i` returns true, the first conjunct holds. The fallback
+value zero fails that comparison, so the accessor must have taken its
+in-bounds branch. This establishes `i < len b` for exactly that buffer and
+index. The existing arithmetic checker can now prove that `len b - i`
+is positive before the recursive call and decreases by one. The proof
+requires no assumption about what `get` returns.
+
+A space is in bounds and fails the digit test. Treating the implication
+as an equivalence would let the checker infer that the index is out of
+bounds in the `else` branch. Both the
+[seed](../seed/src/check_necessary.rs) and the
+[self-hosted checker](../compiler/cinch/infer/termination/necessary.cinch)
+keep the implication separate. A successful test supplies a candidate
+measure and a branch hypothesis. The checker still verifies every
+recursive call and preserves the effects of evaluating the predicate.
+
+The rule inspects a local binary predicate and a guarded accessor, each
+with one variable-only clause. It follows true conjunctions, checks the
+selected natural-number comparison against a literal fallback and
+resolves the byte length operation by identity. Each helper maps its
+formals back to the caller's variables by position. This handles reordered
+arguments without sharing binder IDs across definitions. A disjunction,
+a shadowed helper or a computed argument supplies no such evidence.
+The checker never recursively unfolds the helper graph or adds an
+interface field. The next generalization would carry the implication
+through a let-bound Boolean while retaining its original arguments.
+
+The `necessary_cursor_` cases in
+[termination regressions](../seed/tests/termination_regressions.rs) cover
+`if`, `case`, a qualifying fallback, disjunction, negative polarity,
+shadowing, a different cursor, a stationary call and a redundant marker.
+Run the same cases in both frontends.
+
+```sh
+(cd seed && cargo test --offline --test termination_regressions necessary_cursor)
+tooling/run-stage-targets.sh --stage 3 --out "$OUT" --filter necessary_cursor termination_regressions
+```
+
+For a local cost comparison, two resident compilers compiled the cookie
+module five times each in alternating order against the same base. The
+previous compiler (`65ad714c8`) used the marked source. The new Stage 2
+used the unmarked source. Median worker CPU time was 2.40 and 2.41 seconds,
+respectively. Peak resident memory was 327,336 and 327,776 KiB. All ten
+LLVM IR hashes agreed. These trials shared a machine with the bootstrap
+and only measure this module.
