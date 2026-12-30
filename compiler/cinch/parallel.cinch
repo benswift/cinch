@@ -41,6 +41,7 @@ export tuning-with-target-profile
 export tuning-is-latency, tuning-is-throughput, tuning-is-release, tuning-lowering-scope
 export strategy-name, parse-compile-strategy, parse-nat-word
 export tuning-chunk-size, chunk-list, flatten-lists, apply-worker-budget
+export with-phase-arena-option, with-phase-arena-list
 
 data CompileStrategy
   | Latency: CompileStrategy
@@ -217,3 +218,28 @@ apply-worker-budget: Nat -> Unit
 apply-worker-budget count =
   if count == 0 then ()
   else parWorkers count
+
+foreign import ccall "cinch.runtime.arenaEnterPhase" phase-arena-enter: I64 -> I64
+foreign import ccall "cinch.runtime.arenaExitPhase" phase-arena-exit: I64 -> I64
+
+-- Run a pure check returning `Option e` inside a short-lived phase arena.
+-- `None` carries no heap pointer, so on the happy path every intermediate
+-- block is reclaimed wholesale on exit. On the rare `Some _` error path,
+-- the arena is exited first and `f x` is recomputed on the counted heap.
+with-phase-arena-option: forall a e. I64 -> (a -> Option e) -> a -> Option e
+with-phase-arena-option bytes f x =
+  case phase-arena-enter bytes of
+    h -> case f x of
+      None -> (case phase-arena-exit h of _ -> None)
+      Some _ -> (case phase-arena-exit h of _ -> f x)
+
+-- Run a pure check returning `List e` inside a short-lived phase arena.
+-- `[]` carries no heap pointer, so on the happy path every intermediate
+-- block is reclaimed wholesale on exit. On the rare non-empty error path,
+-- the arena is exited first and `f x` is recomputed on the counted heap.
+with-phase-arena-list: forall a e. I64 -> (a -> list/List e) -> a -> list/List e
+with-phase-arena-list bytes f x =
+  case phase-arena-enter bytes of
+    h -> case f x of
+      [] -> (case phase-arena-exit h of _ -> [])
+      _ : _ -> (case phase-arena-exit h of _ -> f x)

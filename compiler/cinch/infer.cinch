@@ -98,7 +98,10 @@ import cinch/logical (check-runtime-sct-reason, check-specification, check-speci
 import cinch/mutation-core (MutationSymbols, quotation-representation)
 import cinch/nominal (GlobalSymbol)
 import cinch/nominal (global-data-core-list, global-data-core-option)
-import cinch/parallel (CompileTuning, default-tuning)
+import cinch/parallel (
+  CompileTuning, chunk-list, default-tuning, flatten-lists, tuning-chunk-size,
+  with-phase-arena-list
+)
 import cinch/promote
 import cinch/proof (Proposition)
 import cinch/report (Diagnostic)
@@ -123,8 +126,9 @@ import cinch/temporal-mc/types (
 )
 import cinch/total
 import cinch/type (
-  Scheme, add-diagnostics, mono, scheme-body, store-collect-goals, store-current-decl,
-  store-intrinsic-origins, store-pattern-warnings, store-proof-goals, with-current-decl
+  Scheme, add-diagnostics, mono, scheme-body, store-clear-errors, store-collect-goals,
+  store-current-decl, store-intrinsic-origins, store-pattern-warnings, store-proof-goals,
+  with-current-decl
 )
 import cinch/type/subst (
   borrow-type-parts, fresh-meta, normalize, refinement-view, store-errors, unify
@@ -596,11 +600,19 @@ check-global-allocator-rules indexed ds defs st =
               else add-error main-sp ("`#[global-allocator(\"pool\")]` requires `" <> main-name <> "` to carry a verified allocation bound (`#[no-alloc]`, `#[alloc(\"in-place\")]`, `#[alloc(\"once\")]`, or `#[alloc(\"bounded(n)\")]`), or specify an explicit capacity with `#[global-allocator(\"pool(N)\")]`") s3)
     other -> s3
 
-check-value-rules: Nat -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> Store
-check-value-rules word-bits ds datas core st =
-  let indexed = allocation-index ds in
-  let reused-map = compute-in-place-reused-params indexed datas core in
-  check-global-allocator-rules indexed ds core (check-value-defs word-bits indexed reused-map datas core st)
+check-value-rules: CompileTuning -> Nat -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> Store
+check-value-rules tuning word-bits ds datas core st =
+  let indexed = allocation-index ds
+      reused-map = compute-in-place-reused-params indexed datas core
+      empty-st = store-clear-errors st
+      total = length-nat core
+      errs =
+        if tuning.workers == 1 || total < 16 then
+          with-phase-arena-list 65536 (\batch -> store-errors (check-value-defs word-bits indexed reused-map datas batch empty-st)) core
+        else
+          let chunks = chunk-list (tuning-chunk-size tuning total) core
+          in flatten-lists (parMap (with-phase-arena-list 65536 (\batch -> store-errors (check-value-defs word-bits indexed reused-map datas batch empty-st))) chunks)
+  in check-global-allocator-rules indexed ds core (add-diagnostics errs st)
 
 finish-module-context-native-inner: Bool -> CompileTuning -> ElaborationImports -> Bool -> String -> PreparedModule -> (Elaboration, list/List McMachineReport, Option (Nat, String))
 finish-module-context-native-inner inspect-models tuning imports retain home (PreparedModule unkinded original-declarations original-specs original-plan original-classes method-kinds method-store refinements repr-specs) =
@@ -635,7 +647,7 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
   let (datas, raw-layout-store) = case store-errors usage-store of
         [] -> check-unpacked-records ds (check-layouts-with-lookup word-bits ds runtime-data by-name usage usage-store)
         other -> (runtime-data, usage-store) in
-  let layout-store = case store-errors raw-layout-store of [] -> check-value-rules word-bits ds datas core raw-layout-store; other -> raw-layout-store in
+  let layout-store = case store-errors raw-layout-store of [] -> check-value-rules tuning word-bits ds datas core raw-layout-store; other -> raw-layout-store in
   let sampler = LawSampling (LawEnvironment instances (env-body-context env) (core <> native-primitive-definitions env)) datas in
   let (source-laws, source-sampled) = case store-errors layout-store of
         [] -> check-law-instances classes linked-kinds families env sampler instances ds layout-store

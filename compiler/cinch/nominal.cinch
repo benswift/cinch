@@ -322,15 +322,31 @@ interface-identity name =
     (case raw-interface-global name of Some identity -> identity; None -> name)
   else name
 
--- Scan the immutable string directly. A size pass counts one output byte
--- per escape, including on malformed input. Only the writer admits a name.
-#[decreases(fuel)]
-raw-identity-size: Nat -> Bytes -> I64 -> I64 -> I64 -> I64
-raw-identity-size fuel input end at size =
-  if fuel == 0 || at >= end then size
+-- Scan the immutable string directly using SIMD `find-byte-from` for `$`
+-- escapes: each `$` consumes 3 input bytes and produces 1 output byte (net -2).
+#[diverges]
+raw-identity-size-simd: String -> I64 -> I64 -> I64 -> I64
+raw-identity-size-simd input end at size =
+  if at >= end || at < 0 then size
   else
-    let step = if byte-at input at == 36 then 3 else 1 in
-    raw-identity-size (fuel - 1) input end (wrapping-add-i64 at step) (wrapping-add-i64 size 1)
+    let hit = find-byte-from input at end 36 in
+    if hit < at || hit >= end then
+      wrapping-add-i64 size (wrapping-sub-i64 end at)
+    else
+      let plain = wrapping-sub-i64 hit at
+          next-size = wrapping-add-i64 size (wrapping-add-i64 plain 1)
+          next-at = wrapping-add-i64 hit 3
+      in if next-at <= at || next-at >= end then next-size
+         else raw-identity-size-simd input end next-at next-size
+
+all-plain-identity-bytes: I64 -> Bytes -> I64 -> I64 -> Bool
+all-plain-identity-bytes separator raw end at =
+  if at < end then
+    let code = byte-at raw at in
+    if classify-identity-byte code < 256 || (at == separator && code == 46) then
+      all-plain-identity-bytes separator raw end (wrapping-add-i64 at 1)
+    else False
+  else True
 
 raw-identity-hex: U8 -> I64
 raw-identity-hex byte =
@@ -367,38 +383,42 @@ valid-raw-identity-scan fuel name raw end at =
       else case raw-interface-global name of Some _ -> True; None -> False
     else False
 
-#[decreases(fuel)]
-write-raw-identity: Nat -> Bool -> I64 -> Bytes -> I64 -> I64 -> Bytes -> I64 -> Bool
-write-raw-identity fuel canonical separator input end at output pos =
-  if at == end then pos == len-i64 output
-  else if fuel == 0 || at > end then False
-  else if 0 <= pos && pos < len-i64 output then
-    let code = byte-at input at in
-    if classify-identity-byte code < 256 || (at == separator && code == 46) then
-      let written = set-u8-at output pos code in
-      write-raw-identity (fuel - 1) canonical separator input end (wrapping-add-i64 at 1) output (wrapping-add-i64 pos 1)
-    else if code == 36 && wrapping-add-i64 at 2 < end then
-      let byte = unescape-byte canonical input at in
-      if byte < 0 then False else
-        let written = set-u8-at output pos (wrapping-i64-to-u8 byte) in
-        write-raw-identity (fuel - 1) canonical separator input end (wrapping-add-i64 at 3) output (wrapping-add-i64 pos 1)
+write-raw-identity: Bool -> I64 -> Bytes -> I64 -> I64 -> Bytes -> I64 -> Bool
+write-raw-identity canonical separator input end at output pos =
+  if at < end then
+    if 0 <= pos && pos < len-i64 output then
+      let code = byte-at input at in
+      if classify-identity-byte code < 256 || (at == separator && code == 46) then
+        let written = set-u8-at output pos code in
+        write-raw-identity canonical separator input end (wrapping-add-i64 at 1) output (wrapping-add-i64 pos 1)
+      else if code == 36 && wrapping-add-i64 at 2 < end then
+        let byte = unescape-byte canonical input at in
+        if byte < 0 then False else
+          let written = set-u8-at output pos (wrapping-i64-to-u8 byte) in
+          write-raw-identity canonical separator input end (wrapping-add-i64 at 3) output (wrapping-add-i64 pos 1)
+      else False
     else False
-  else False
+  else at == end && pos == len-i64 output
 
 decoded-identity: Bool -> I64 -> String -> Result String String
 decoded-identity canonical separator input =
   let raw = to-bytes input
       end = len-i64 raw
-      fuel = byte-length input
-      size = raw-identity-size fuel raw end 2 0
-  in if 0 <= size then
-      let output = new (from-i64 size) in
-      if write-raw-identity fuel canonical separator raw end 2 output 0 then
-        (case from-bytes output of
-          Some decoded -> Ok decoded
-          None -> Err "invalid encoded defining identity")
-      else Err "invalid encoded defining identity"
-     else Err "invalid encoded defining identity"
+  in if end < 2 then Err "invalid encoded defining identity"
+     else if find-byte-from input 2 end 36 < 0 then
+       if all-plain-identity-bytes separator raw end 2 then
+         Ok (slice-bytes input 2 (from-i64 end))
+       else Err "invalid encoded defining identity"
+     else
+       let size = raw-identity-size-simd input end 2 0
+       in if 0 <= size then
+            let output = new (from-i64 size) in
+            if write-raw-identity canonical separator raw end 2 output 0 then
+              (case from-bytes output of
+                Some decoded -> Ok decoded
+                None -> Err "invalid encoded defining identity")
+            else Err "invalid encoded defining identity"
+          else Err "invalid encoded defining identity"
 
 -- A dot is one ASCII byte and cannot occur inside a UTF-8 scalar.
 -- Scan forward with SIMD `find-byte-from` (zero-copy, avoiding per-byte

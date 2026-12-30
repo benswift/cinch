@@ -49,7 +49,10 @@ import cinch/native-mutation (
   native-core-demands, native-definition-roots, native-mutation-definition-roots
 )
 import cinch/nominal (interface-global, resolved-nominals, resolved-text)
-import cinch/parallel (CompileTuning, chunk-list, default-tuning, flatten-lists, tuning-chunk-size)
+import cinch/parallel (
+  CompileTuning, chunk-list, default-tuning, flatten-lists, tuning-chunk-size,
+  with-phase-arena-list
+)
 import cinch/prim-verify/types (
   MkSpecDef, MkSpecRecordDef, SBool, SBv, SSRecord, SSScalar, SSUnit, SpecDef, SpecRecordDef,
   SpecShape
@@ -664,10 +667,20 @@ check-core-batch: TypingContext -> list/List CoreDefinition -> list/List (Option
 check-core-batch globals definitions backwards = case definitions of
   [] -> reverse backwards
   d : rest -> check-core-batch globals rest ((checked-definition-error globals d) : backwards)
+check-core-errors-acc: TypingContext -> list/List CoreDefinition -> list/List (Span, String) -> list/List (Span, String)
+check-core-errors-acc globals definitions backwards = case definitions of
+  [] -> reverse backwards
+  d : rest -> case checked-definition-error globals d of
+    Some err -> check-core-errors-acc globals rest (err : backwards)
+    None -> check-core-errors-acc globals rest backwards
+check-core-errors-batch: TypingContext -> list/List CoreDefinition -> list/List (Span, String)
+check-core-errors-batch globals definitions = check-core-errors-acc globals definitions []
 apply-core-errors: list/List (Option (Span, String)) -> Store -> Store
 apply-core-errors results st = foldl (\st entry -> case entry of
   Some (sp, message) -> add-error sp message st
   None -> st) st results
+apply-core-error-pairs: list/List (Span, String) -> Store -> Store
+apply-core-error-pairs results st = foldl (\st (sp, message) -> add-error sp message st) st results
 check-core-closed: TypingContext -> list/List CoreDefinition -> Store -> Store
 check-core-closed globals definitions st = check-core-closed-tuned default-tuning globals definitions st
 check-core-closed-tuned: CompileTuning -> TypingContext -> list/List CoreDefinition -> Store -> Store
@@ -678,10 +691,12 @@ check-core-closed-tuned tuning globals definitions st =
         None -> st in
   let checked-globals = append-typing-forwarders ("#oneshot-checked" : oneshot-keys) globals in
   let total = length-nat definitions in
-  if total < 4 || tuning.workers == 1 then apply-core-errors (check-core-batch checked-globals definitions []) with-capture
+  if total < 4 || tuning.workers == 1 then
+    apply-core-error-pairs (with-phase-arena-list 65536 (check-core-errors-batch checked-globals) definitions) with-capture
   else
-    let results = parMap (checked-definition-error checked-globals) definitions
-    in apply-core-errors results with-capture
+    let chunks = chunk-list (tuning-chunk-size tuning total) definitions
+        results = flatten-lists (parMap (with-phase-arena-list 65536 (check-core-errors-batch checked-globals)) chunks)
+    in apply-core-error-pairs results with-capture
 check-field-globals: TypingContext -> list/List CoreDictionaryField -> Store -> Store
 check-field-globals globals fields st = foldl (\st field -> check-core-closed globals [field.field-definition] st) st fields
 check-instance-globals: TypingContext -> list/List CoreInstance -> Store -> Store

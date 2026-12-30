@@ -32,14 +32,18 @@ import cinch/infer/termination/inhabited (check-inhabited)
 import cinch/logical (check-local-sct, check-runtime-sct-reason, check-runtime-sct-scc-reason)
 import cinch/nominal (GlobalSymbol, dotted-member, dotted-owner)
 import cinch/nominal (interface-global)
-import cinch/parallel (CompileTuning, chunk-list, tuning-chunk-size)
+import cinch/parallel (
+  CompileTuning, chunk-list, default-tuning, flatten-lists, tuning-chunk-size,
+  with-phase-arena-list
+)
 import cinch/proof (
   AArgument, AArgumentsEnd, ACall, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast,
   AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth,
   Proposition, arithmetic-equal
 )
-import cinch/type (Scheme, mono, scheme-body)
-import cinch/type/subst (refinement-view)
+import cinch/report (Diagnostic)
+import cinch/type (Scheme, add-diagnostics, mono, scheme-body, store-clear-errors)
+import cinch/type/subst (refinement-view, store-errors)
 import cinch/type/syntax (KType, Store, UCon, UError, UType, add-error)
 import data/array as array
 import data/bool
@@ -1136,39 +1140,101 @@ marked-diverges marked raw =
     Some _ -> True
     None -> case hash-map/lookup-str (dotted-member name) marked of Some _ -> True; None -> False
 
--- Probe each definition & check non-diverges ones
+build-productive-set: (String -> Bool) -> list/List (list/List String) -> HashMap String () -> HashMap String ()
+build-productive-set productive sccs acc = case sccs of
+  [] -> acc
+  members : rest -> build-productive-set productive rest (foldl (\m name -> if productive name then hash-map/insert-str name () m else m) acc members)
+
+is-productive-name: HashMap String () -> String -> Bool
+is-productive-name productive-set name =
+  if hash-map/is-empty productive-set then False
+  else case hash-map/lookup-str name productive-set of
+    Some _ -> True
+    None -> False
+
+report-corec-diverges-set: HashMap String () -> HashMap String () -> list/List CoreDefinition -> Store -> Store
+report-corec-diverges-set productive-set marked defs st =
+  report-corec-diverges (is-productive-name productive-set) marked defs st
+
+-- Check one SCC against an error-cleared base store, returning its candidates,
+-- proved members, and diagnostics without mutating shared state.
+process-one-scc: HashMap String () -> HashMap String () -> CompileTuning -> String -> list/List Decl -> Store -> CallGraph -> list/List (String, list/List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> list/List String -> (list/List CandidateInfo, list/List String, list/List Diagnostic)
+process-one-scc marked productive-set tuning home ds base-st graph helpers all-defs members =
+  let scc-defs = map-scc-defs members all-defs
+      st1b = report-corec-diverges-set productive-set marked scc-defs base-st
+      any-div = any-def-diverges marked scc-defs
+      st2 = if any-div && any-def-jpl tuning home ds scc-defs then report-jpl-diverges marked scc-defs st1b else st1b
+  in if not any-div then
+       let hd = head-def scc-defs
+           -- Module preparation checks productivity before removing DCorec.
+           -- Use its exact binding index for the outer cycle only. Mixed
+           -- groups and local recursive helpers still need termination.
+           reason-opt = if all (\d -> is-productive-name productive-set ((d: CoreDefinition).name)) scc-defs then None
+                        else verify-scc-terminates tuning st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs
+       in case reason-opt of
+         Some reason -> ([], [], store-errors (add-error (hd.s) reason st2))
+         None ->
+           if check-all-local-groups st2 (graph.local-owners) scc-defs then ([], [], store-errors st2)
+           else ([], [], store-errors (add-error (hd.s) ("local recursive function in `" <> short-global-name (hd.name) <> "` must terminate (add `#[decreases(...)]` or `#[diverges]`)") st2))
+     else
+       -- Non-fatal probe for #[diverges] members in this SCC.
+       -- Matches seed: non-#[diverges] members in a mixed non-cancellable SCC
+       -- are allowed because #[diverges] breaks the mutual recursion cycle.
+       let scc-ok = case verify-scc-terminates tuning st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs of None -> True; Some _ -> False
+           locals-ok = check-all-local-groups st2 (graph.local-owners) scc-defs
+       in if scc-ok && locals-ok then
+            let new-cands = make-candidates home marked scc-defs True
+            in (new-cands, members, store-errors st2)
+          else
+            ([], [], store-errors st2)
+
+-- Collect diagnostics for a batch inside a phase arena when error-free.
+process-scc-errors-batch: HashMap String () -> HashMap String () -> CompileTuning -> String -> list/List Decl -> Store -> CallGraph -> list/List (String, list/List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> list/List (list/List String) -> list/List Diagnostic
+process-scc-errors-batch marked productive-set tuning home ds base-st graph helpers all-defs batch =
+  case batch of
+    [] -> []
+    members : rest ->
+      let more = process-scc-errors-batch marked productive-set tuning home ds base-st graph helpers all-defs rest
+          (_, _, errs) = process-one-scc marked productive-set tuning home ds base-st graph helpers all-defs members
+      in more <> errs
+
+process-scc-batch: HashMap String () -> HashMap String () -> CompileTuning -> String -> list/List Decl -> Store -> CallGraph -> list/List (String, list/List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> list/List (list/List String) -> (list/List CandidateInfo, list/List String, list/List Diagnostic)
+process-scc-batch marked productive-set tuning home ds base-st graph helpers all-defs batch =
+  case batch of
+    [] -> ([], [], [])
+    members : rest ->
+      let (more-cands, more-proved, more-errs) = process-scc-batch marked productive-set tuning home ds base-st graph helpers all-defs rest
+          (cands, proved, errs) = process-one-scc marked productive-set tuning home ds base-st graph helpers all-defs members
+      in (cands <> more-cands, proved <> more-proved, more-errs <> errs)
+
+merge-scc-results: list/List (list/List CandidateInfo, list/List String, list/List Diagnostic) -> (list/List CandidateInfo, list/List String, list/List Diagnostic)
+merge-scc-results results = case results of
+  [] -> ([], [], [])
+  (cands, proved, errs) : rest ->
+    let (mc, mp, me) = merge-scc-results rest
+    in (cands <> mc, proved <> mp, me <> errs)
+
+-- Probe each definition & check non-diverges ones.
+-- When `CINCH_PAR_WORKERS > 1`, parallelizes across SCC batches while keeping
+-- candidate, proved, and diagnostic order identical to the serial right-fold.
 process-sccs: HashMap String () -> (String -> Bool) -> CompileTuning -> String -> list/List Decl -> Store -> CallGraph -> list/List (String, list/List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> list/List (list/List String) -> (list/List CandidateInfo, list/List String, Store)
-process-sccs marked productive tuning home ds st graph helpers all-defs sccs = case sccs of
-  [] -> ([], [], st)
-  members : rest ->
-    let (more-cands, more-proved, st1) = process-sccs marked productive tuning home ds st graph helpers all-defs rest in
-    let scc-defs = map-scc-defs members all-defs in
-    let st1b = report-corec-diverges productive marked scc-defs st1 in
-    let any-div = any-def-diverges marked scc-defs in
-    let st2 = if any-div && any-def-jpl tuning home ds scc-defs then report-jpl-diverges marked scc-defs st1b else st1b in
-    if not any-div then
-      let hd = head-def scc-defs in
-      -- Module preparation checks productivity before removing DCorec.
-      -- Use its exact binding index for the outer cycle only. Mixed
-      -- groups and local recursive helpers still need termination.
-      let reason-opt = if all (\d -> productive ((d: CoreDefinition).name)) scc-defs then None
-                       else verify-scc-terminates tuning st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs in
-      case reason-opt of
-        Some reason -> (more-cands, more-proved, add-error (hd.s) reason st2)
-        None ->
-          if check-all-local-groups st2 (graph.local-owners) scc-defs then (more-cands, more-proved, st2)
-          else (more-cands, more-proved, add-error (hd.s) ("local recursive function in `" <> short-global-name (hd.name) <> "` must terminate (add `#[decreases(...)]` or `#[diverges]`)") st2)
-    else
-      -- Non-fatal probe for #[diverges] members in this SCC.
-      -- Matches seed: non-#[diverges] members in a mixed non-cancellable SCC
-      -- are allowed because #[diverges] breaks the mutual recursion cycle.
-      let scc-ok = case verify-scc-terminates tuning st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs of None -> True; Some _ -> False in
-      let locals-ok = check-all-local-groups st2 (graph.local-owners) scc-defs in
-      if scc-ok && locals-ok then
-        let new-cands = make-candidates home marked scc-defs True in
-        (new-cands <> more-cands, members <> more-proved, st2)
-      else
-        (more-cands, more-proved, st2)
+process-sccs marked productive tuning home ds st graph helpers all-defs sccs =
+  let total = length-nat sccs
+      base-st = store-clear-errors st
+      productive-set = build-productive-set productive sccs empty
+  in if tuning.workers == 1 || total < 4 then
+       let (cands, proved, errs) = process-scc-batch marked productive-set tuning home ds base-st graph helpers all-defs sccs
+       in (cands, proved, add-diagnostics errs st)
+     else if hash-map/is-empty marked then
+       let chunks = chunk-list (tuning-chunk-size tuning total) sccs
+           err-lists = parMap (with-phase-arena-list 65536 (process-scc-errors-batch marked productive-set tuning home ds base-st graph helpers all-defs)) chunks
+           errs = flatten-lists (reverse err-lists)
+       in ([], [], add-diagnostics errs st)
+     else
+       let chunks = chunk-list (tuning-chunk-size tuning total) sccs
+           results = parMap (process-scc-batch marked productive-set tuning home ds base-st graph helpers all-defs) chunks
+           (cands, proved, errs) = merge-scc-results results
+       in (cands, proved, add-diagnostics errs st)
 
 -- The definitions a call can be read through: one clause whose patterns
 -- are all plain variables.
@@ -1284,7 +1350,7 @@ check-termination-and-redundant-diverges tuning home ds productive imported spec
   case process-sccs marked productive tuning home attrs st graph all-helpers indexed sccs of
     (cands, proved, checked) ->
       let init-div = if hash-map/is-empty marked then [] else collect-marked marked defs
-          outside = outside-callers imported defs
+          outside = outside-callers-tuned tuning imported defs
           entry = map (\(name, _) -> name) outside
           (reach, _) = graph-walk bwd (divergence-roots defs (init-div <> entry))
           reported = report-undeclared-diverges home ds init-div reach fwd outside defs checked
@@ -1303,14 +1369,25 @@ check-termination-and-redundant-diverges tuning home ds productive imported spec
 -- | The definitions that refer to an imported diverging one, each with the
 -- imported names it refers to. Imported definitions are not vertices of the
 -- call graph, so their callers enter the reachability walk as roots.
-outside-callers: list/List String -> list/List CoreDefinition -> list/List (String, list/List String)
-outside-callers imported defs = case imported of
+outside-callers-batch: HashMap String CoreDefinition -> list/List CoreDefinition -> list/List (String, list/List String)
+outside-callers-batch index batch =
+  filter-map (\d -> case collect-clauses-refs index ((d: CoreDefinition).clauses) (CallSummary [] empty False) of
+    CallSummary [] _ _ -> None
+    CallSummary edges _ _ -> Some (d.name, edges)) batch
+
+outside-callers-tuned: CompileTuning -> list/List String -> list/List CoreDefinition -> list/List (String, list/List String)
+outside-callers-tuned tuning imported defs = case imported of
   [] -> []
   other ->
-    let index = imported-index imported empty in
-    filter-map (\d -> case collect-clauses-refs index ((d: CoreDefinition).clauses) (CallSummary [] empty False) of
-      CallSummary [] _ _ -> None
-      CallSummary edges _ _ -> Some (d.name, edges)) defs
+    let index = imported-index imported empty
+        total = length-nat defs
+    in if tuning.workers == 1 || total < 32 then outside-callers-batch index defs
+       else
+         let chunks = chunk-list (tuning-chunk-size tuning total) defs
+         in flatten-lists (parMap (outside-callers-batch index) chunks)
+
+outside-callers: list/List String -> list/List CoreDefinition -> list/List (String, list/List String)
+outside-callers imported defs = outside-callers-tuned default-tuning imported defs
 
 imported-index: list/List String -> HashMap String CoreDefinition -> HashMap String CoreDefinition
 imported-index names acc = case names of

@@ -693,10 +693,17 @@ library-emission source-request tuning caps inlining checked provider roots =
       selected = library-selected-roots roots
       (bindings, anf-bundle) = index-bindings-and-anf checked definitions
       info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) synced-instances bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
-      plan = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info
+      datas = elaboration-data typed
+      (plan, lss-map) =
+        if tuning.workers == 1 then
+          (inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info,
+           lss-compute-export-summaries datas roots provider definitions)
+        else
+          parBoth
+            (\() -> inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info)
+            (\() -> lss-compute-export-summaries datas roots provider definitions)
       exports = checked-c-exports (elaboration-bindings typed)
       export-filter = contexts-export-filter (typed.contexts) hash-map/empty hash-map/empty
-      lss-map = lss-compute-export-summaries (elaboration-data typed) roots provider definitions
   in case library-bridges export-filter lss-map definitions roots [] (foreign-export-bridges exports (settled-workers-with-plan-tuned-anf (Some anf-bundle) tuning plan definitions (selected <> foreign-export-roots exports) info)) of
     (bridged, base-units) -> case library-dictionary-bridges synced-instances bridged base-units of
       (dict-bridged, units) -> (workers definitions dict-bridged, units, info, definitions)
