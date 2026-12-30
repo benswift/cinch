@@ -36,8 +36,8 @@ import cinch/logical (
 import cinch/nominal (GlobalSymbol, dotted-member, dotted-owner)
 import cinch/nominal (interface-global)
 import cinch/parallel (
-  CompileTuning, chunk-list, default-tuning, flatten-lists, tuning-chunk-size,
-  with-phase-arena-chunked
+  CompileTuning, chunk-list, compare-indexed-pair, default-tuning, flatten-lists, lpt-bin-count,
+  lpt-pack-bins, tuning-chunk-size, with-phase-arena-chunked
 )
 import cinch/proof (
   AArgument, AArgumentsEnd, ACall, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast,
@@ -52,13 +52,16 @@ import data/array as array
 import data/bool
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
-import data/list (all, any, concat-map, filter, filter-map, foldl, length-nat, map, reverse, take)
+import data/list (all, any, concat-map, filter, filter-map, foldl, length-nat, map, reverse, sort-by, take)
 import data/list as list
+import data/machine (gt-u64, wrapping-add-u64, wrapping-sub-u64)
 import data/nat (to-int)
 import data/option (None, Option, Some)
+import data/ordering (EQ, GT, LT, Ordering)
 import data/result (Err, Ok, Result)
 import data/string (concat-all, length, pack, unpack)
 import effect/sequencing (OptionSequencing)
+import text/lex (span-end, span-start)
 import text/lex/token (Span)
 import text/scan (
   string-contains, string-drop, string-ends-with, string-index-of, string-split-on,
@@ -1232,6 +1235,17 @@ process-scc-errors-batch marked productive-set tuning home ds base-st graph help
           (_, _, errs) = process-one-scc marked productive-set tuning home ds base-st graph helpers all-defs members
       in more <> errs
 
+process-scc-errors-indexed-batch: HashMap String () -> HashMap String () -> CompileTuning -> String -> list/List Decl -> Store -> CallGraph -> list/List (String, list/List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> list/List (Nat, list/List String) -> list/List (Nat, list/List Diagnostic)
+process-scc-errors-indexed-batch marked productive-set tuning home ds base-st graph helpers all-defs batch =
+  case batch of
+    [] -> []
+    (idx, members) : rest ->
+      let more = process-scc-errors-indexed-batch marked productive-set tuning home ds base-st graph helpers all-defs rest
+          (_, _, errs) = process-one-scc marked productive-set tuning home ds base-st graph helpers all-defs members
+      in case errs of
+           [] -> more
+           _ -> (idx, errs) : more
+
 process-scc-batch: HashMap String () -> HashMap String () -> CompileTuning -> String -> list/List Decl -> Store -> CallGraph -> list/List (String, list/List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> list/List (list/List String) -> (list/List CandidateInfo, list/List String, list/List Diagnostic)
 process-scc-batch marked productive-set tuning home ds base-st graph helpers all-defs batch =
   case batch of
@@ -1241,6 +1255,46 @@ process-scc-batch marked productive-set tuning home ds base-st graph helpers all
           (cands, proved, errs) = process-one-scc marked productive-set tuning home ds base-st graph helpers all-defs members
       in (cands <> more-cands, proved <> more-proved, more-errs <> errs)
 
+process-scc-indexed-batch: HashMap String () -> HashMap String () -> CompileTuning -> String -> list/List Decl -> Store -> CallGraph -> list/List (String, list/List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> list/List (Nat, list/List String) -> list/List (Nat, (list/List CandidateInfo, list/List String, list/List Diagnostic))
+process-scc-indexed-batch marked productive-set tuning home ds base-st graph helpers all-defs batch =
+  case batch of
+    [] -> []
+    (idx, members) : rest ->
+      (idx, process-one-scc marked productive-set tuning home ds base-st graph helpers all-defs members)
+        : process-scc-indexed-batch marked productive-set tuning home ds base-st graph helpers all-defs rest
+
+span-weight-u64: Span -> U64
+span-weight-u64 sp =
+  let a = span-start sp
+      b = span-end sp
+  in if gt-u64 b a then wrapping-sub-u64 b a else 1
+
+core-clauses-span-weight: list/List CoreClause -> U64 -> U64
+core-clauses-span-weight cs acc = case cs of
+  [] -> acc
+  CoreClause sp _ _ : rest -> core-clauses-span-weight rest (wrapping-add-u64 acc (span-weight-u64 sp))
+
+scc-span-weight: HashMap String CoreDefinition -> list/List String -> U64 -> U64
+scc-span-weight all-defs members acc = case members of
+  [] -> acc
+  nm : rest ->
+    let w = case hash-map/lookup-str nm all-defs of
+          Some d -> core-clauses-span-weight (d.clauses) 1
+          None -> 1
+    in scc-span-weight all-defs rest (wrapping-add-u64 acc w)
+
+tag-sccs: HashMap String CoreDefinition -> list/List (list/List String) -> Nat -> list/List (Nat, U64, list/List String) -> list/List (Nat, U64, list/List String)
+tag-sccs all-defs sccs idx acc = case sccs of
+  [] -> reverse acc
+  members : rest -> tag-sccs all-defs rest (idx + 1) ((idx, scc-span-weight all-defs members 1, members) : acc)
+
+compare-indexed-desc: forall a. (Nat, a) -> (Nat, a) -> Ordering
+compare-indexed-desc a b = case (a, b) of
+  ((ia, _), (ib, _)) ->
+    if ia > ib then LT
+    else if ia < ib then GT
+    else EQ
+
 merge-scc-results: list/List (list/List CandidateInfo, list/List String, list/List Diagnostic) -> (list/List CandidateInfo, list/List String, list/List Diagnostic)
 merge-scc-results results = case results of
   [] -> ([], [], [])
@@ -1249,8 +1303,8 @@ merge-scc-results results = case results of
     in (cands <> mc, proved <> mp, me <> errs)
 
 -- Probe each definition & check non-diverges ones.
--- When `CINCH_PAR_WORKERS > 1`, parallelizes across SCC batches while keeping
--- candidate, proved, and diagnostic order identical to the serial right-fold.
+-- When `CINCH_PAR_WORKERS > 1`, parallelizes across LPT-balanced SCC bins while
+-- keeping candidate, proved, and diagnostic order identical to the serial right-fold.
 process-sccs: HashMap String () -> HashMap String () -> CompileTuning -> String -> list/List Decl -> Store -> CallGraph -> list/List (String, list/List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> list/List (list/List String) -> (list/List CandidateInfo, list/List String, Store)
 process-sccs marked productive-set tuning home ds st graph helpers all-defs sccs =
   let total = length-nat sccs
@@ -1259,14 +1313,16 @@ process-sccs marked productive-set tuning home ds st graph helpers all-defs sccs
        let (cands, proved, errs) = process-scc-batch marked productive-set tuning home ds base-st graph helpers all-defs sccs
        in (cands, proved, add-diagnostics errs st)
      else if hash-map/is-empty marked then
-       let chunks = chunk-list (tuning-chunk-size tuning total) sccs
-           err-lists = parMap (with-phase-arena-chunked 65536 8 (process-scc-errors-batch marked productive-set tuning home ds base-st graph helpers all-defs)) chunks
-           errs = flatten-lists (reverse err-lists)
+       let tagged = tag-sccs all-defs sccs 0 []
+           bins = lpt-pack-bins (lpt-bin-count tuning total) tagged
+           err-batches = flatten-lists (parMap (with-phase-arena-chunked 65536 8 (process-scc-errors-indexed-batch marked productive-set tuning home ds base-st graph helpers all-defs)) bins)
+           errs = flatten-lists (map (\(_, es) -> es) (sort-by compare-indexed-desc err-batches))
        in ([], [], add-diagnostics errs st)
      else
-       let chunks = chunk-list (tuning-chunk-size tuning total) sccs
-           results = parMap (process-scc-batch marked productive-set tuning home ds base-st graph helpers all-defs) chunks
-           (cands, proved, errs) = merge-scc-results results
+       let tagged = tag-sccs all-defs sccs 0 []
+           bins = lpt-pack-bins (lpt-bin-count tuning total) tagged
+           indexed = flatten-lists (parMap (process-scc-indexed-batch marked productive-set tuning home ds base-st graph helpers all-defs) bins)
+           (cands, proved, errs) = merge-scc-results (map (\(_, r) -> r) (sort-by compare-indexed-pair indexed))
        in (cands, proved, add-diagnostics errs st)
 
 -- The definitions a call can be read through: one clause whose patterns

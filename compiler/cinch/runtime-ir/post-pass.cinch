@@ -26,7 +26,7 @@ import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string)
 import text/scan (string-split-on, string-starts-with, string-ends-with, string-contains)
-import prim/machine (gt-u32, le-u32, lt-i64, lt-u32, wrapping-add-i64, wrapping-add-u32, wrapping-sub-u32)
+import prim/machine (gt-u32, le-u32, lt-i64, lt-u32, u32-to-u64, wrapping-add-i64, wrapping-add-u32, wrapping-sub-u32)
 import data/string (find-byte-from, find-substring-from, byte-length-i64, byte-length, to-bytes, slice, unpack, Builder, sb-with-capacity, sb-push-str, sb-finish)
 import data/bytes (len, get)
 import text/lex/token (Span)
@@ -34,7 +34,7 @@ import text/lex (span-line as span-line)
 import cinch/ast (DSource)
 import data/array as data-array
 import cinch/lowering-scope (lowering-scope-allows-cross-def, lowering-scope-allows-cross-module)
-import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size, tuning-lowering-scope, chunk-list, flatten-lists)
+import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size, tuning-lowering-scope, chunk-list, flatten-lists, lpt-bin-count, lpt-pack-bins)
 import cinch/anf/ownership (anf-compute-all-ownership)
 import cinch/anf/slab (
   DefId, anf-slab-def, anf-summary-uses-concurrency, anf-summary-uses-par,
@@ -1121,19 +1121,10 @@ demand-weight weights demand =
       Some w -> w
       None -> 1
 
-tag-demands-weight: HashMap String U32 -> list/List Demand -> Nat -> list/List (Nat, U32, Demand) -> list/List (Nat, U32, Demand)
+tag-demands-weight: HashMap String U32 -> list/List Demand -> Nat -> list/List (Nat, U64, Demand) -> list/List (Nat, U64, Demand)
 tag-demands-weight weights ds idx acc = case ds of
   [] -> reverse acc
-  d : rest -> tag-demands-weight weights rest (idx + 1) ((idx, demand-weight weights d, d) : acc)
-
-compare-demand-lpt: (Nat, U32, Demand) -> (Nat, U32, Demand) -> Ordering
-compare-demand-lpt a b = case (a, b) of
-  ((ia, wa, _), (ib, wb, _)) ->
-    if gt-u32 wa wb then LT
-    else if lt-u32 wa wb then GT
-    else if ia < ib then LT
-    else if ia > ib then GT
-    else EQ
+  d : rest -> tag-demands-weight weights rest (idx + 1) ((idx, u32-to-u64 (demand-weight weights d), d) : acc)
 
 compare-indexed-unit: (Nat, EmittedUnit) -> (Nat, EmittedUnit) -> Ordering
 compare-indexed-unit a b = case (a, b) of
@@ -1156,10 +1147,11 @@ workers-frontier-loop tuning definitions plan weights cache dirty-names frontier
             many ->
               let count = length-nat many in
               if count < 2 || tuning.workers == 1 then map (emit-one-demand definitions info plan) many
-              else if count < 4 || hash-map/is-empty weights then parMap (emit-one-demand definitions info plan) many
+              else if hash-map/is-empty weights then parMap (emit-one-demand definitions info plan) many
               else
-                let scheduled = sort-by compare-demand-lpt (tag-demands-weight weights many 0 [])
-                    emitted = parMap (\item -> case item of (idx, _, d) -> (idx, emit-one-demand definitions info plan d)) scheduled
+                let tagged = tag-demands-weight weights many 0 []
+                    bins = lpt-pack-bins (lpt-bin-count tuning count) tagged
+                    emitted = flatten-lists (parMap (\batch -> map (\item -> case item of (idx, d) -> (idx, emit-one-demand definitions info plan d)) batch) bins)
                 in map (\pair -> case pair of (_, unit) -> unit) (sort-by compare-indexed-unit emitted) in
       case merge-frontier-ordered hits fresh-units (state, []) of
         (next-state, next-frontier) ->

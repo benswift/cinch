@@ -97,7 +97,7 @@ import cinch/logical (
 )
 import cinch/nominal (GlobalSymbol)
 import cinch/nominal (global-data-core-list, interface-global)
-import cinch/parallel (CompileTuning, chunk-list, default-tuning, flatten-lists, tuning-chunk-size)
+import cinch/parallel (CompileTuning, chunk-list, compare-indexed-pair, default-tuning, flatten-lists, lpt-bin-count, lpt-pack-bins, tuning-chunk-size)
 import cinch/promote
 import cinch/proof-goals (
   GoalFailed, GoalHole, ProofGoalSnapshot, SiteProofFailure, SiteProofHole, StepFailed,
@@ -131,10 +131,12 @@ import data/array as array
 import data/bool as bool
 import data/hash-map (HashMap)
 import data/hash-map as hash-map
-import data/list (any, concat-map, elem, filter-map, map)
+import data/list (any, concat-map, elem, filter-map, map, sort-by)
 import data/list as list
+import data/machine (gt-u64, wrapping-add-u64, wrapping-sub-u64)
 import data/nat (to-int)
 import data/string as string
+import text/lex (span-end, span-start)
 import text/lex/token (Span)
 import text/scan (string-starts-with)
 
@@ -714,11 +716,48 @@ source-group-instances declarations = case declarations of [] -> False; DInstanc
 -- Inference workers keep independent stores. Only the ordered evidence
 -- pass sees answers from earlier definitions in this inventory; pure
 -- definition sealing then runs in parallel across workers.
+span-weight-u64: Span -> U64
+span-weight-u64 sp =
+  let a = span-start sp
+      b = span-end sp
+  in if gt-u64 b a then wrapping-sub-u64 b a else 1
+
+expr-clauses-weight: list/List (list/List Pat, Expr) -> U64 -> U64
+expr-clauses-weight cs acc = case cs of
+  [] -> acc
+  (_, body) : rest -> expr-clauses-weight rest (wrapping-add-u64 acc (span-weight-u64 (expr-span body)))
+
+core-clauses-weight: list/List CoreClause -> U64 -> U64
+core-clauses-weight cs acc = case cs of
+  [] -> acc
+  CoreClause sp _ _ : rest -> core-clauses-weight rest (wrapping-add-u64 acc (span-weight-u64 sp))
+
+tag-body-work: HashMap String (list/List (list/List Pat, Expr)) -> list/List BodyWork -> Nat -> list/List (Nat, U64, BodyWork) -> list/List (Nat, U64, BodyWork)
+tag-body-work clauses work idx acc = case work of
+  [] -> reverse acc
+  item : rest ->
+    let w = case item of
+          CheckMissingWork _ _ -> 1
+          CheckFunctionWork _ name -> expr-clauses-weight (indexed-clauses name clauses) 1
+    in tag-body-work clauses rest (idx + 1) ((idx, w, item) : acc)
+
+tag-resolved-items: list/List (Option CoreDefinition, Store) -> Nat -> list/List (Nat, U64, (Option CoreDefinition, Store)) -> list/List (Nat, U64, (Option CoreDefinition, Store))
+tag-resolved-items items idx acc = case items of
+  [] -> reverse acc
+  item : rest ->
+    let w = case item of
+          (Some def, _) -> core-clauses-weight (def.clauses) 1
+          (None, _) -> 1
+    in tag-resolved-items rest (idx + 1) ((idx, w, item) : acc)
+
 check-body-work-parallel: CompileTuning -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> HashMap String (list/List (list/List Pat, Expr)) -> Store -> list/List BodyWork -> DictTable -> (list/List BodyOutcome, DictTable)
 check-body-work-parallel tuning classes kinds families env clauses st work table =
   let total = length-nat work
       inferred = if total < 4 || tuning.workers == 1 then map (infer-body-item classes kinds families env clauses st) work else
-        flatten-lists (parMap (\batch -> map (infer-body-item classes kinds families env clauses st) batch) (chunk-list (tuning-chunk-size tuning total) work))
+        let tagged = tag-body-work clauses work 0 []
+            bins = lpt-pack-bins (lpt-bin-count tuning total) tagged
+            results = flatten-lists (parMap (\batch -> map (\(idx, item) -> (idx, infer-body-item classes kinds families env clauses st item)) batch) bins)
+        in map (\(_, res) -> res) (sort-by compare-indexed-pair results)
   in finish-body-items-tuned tuning classes kinds env (env-inventory env) inferred table
 data BodyWork
   | CheckFunctionWork: Span -> String -> BodyWork
@@ -765,7 +804,10 @@ finish-body-items-tuned tuning classes kinds env inventory items table =
         if total < 4 || tuning.workers == 1 then
           map (finalize-body-item kinds env) resolved
         else
-          flatten-lists (parMap (\batch -> map (finalize-body-item kinds env) batch) (chunk-list (tuning-chunk-size tuning total) resolved))
+          let tagged = tag-resolved-items resolved 0 []
+              bins = lpt-pack-bins (lpt-bin-count tuning total) tagged
+              results = flatten-lists (parMap (\batch -> map (\(idx, item) -> (idx, finalize-body-item kinds env item)) batch) bins)
+          in map (\(_, res) -> res) (sort-by compare-indexed-pair results)
   in (outcomes, next-table)
 
 finish-body-items: list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> InstanceInventory -> list/List (Option CoreDefinition, Store) -> DictTable -> list/List BodyOutcome -> (list/List BodyOutcome, DictTable)

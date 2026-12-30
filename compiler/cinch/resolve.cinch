@@ -1313,22 +1313,10 @@ prepend-rev-list items acc = case items of
   [] -> acc
   first : rest -> prepend-rev-list rest (first : acc)
 
-flatten-renamed-chunks: list/List (list/List Decl, list/List Diagnostic) -> list/List Decl -> list/List Diagnostic -> (list/List Decl, list/List Diagnostic)
-flatten-renamed-chunks chunks decls-acc errs-acc = case chunks of
-  [] -> (reverse decls-acc, reverse errs-acc)
-  (ds, es) : rest -> flatten-renamed-chunks rest (prepend-rev-list ds decls-acc) (prepend-rev-list es errs-acc)
-
 #[diverges]
 rename-decls: MachineIndex -> String -> Visible -> list/List Decl -> (list/List Decl, list/List Diagnostic)
 rename-decls machines home visible ds =
-  let methods = method-scopes ds
-      n = list/length-nat ds
-  in if n < 24 then rename-decls-with machines home visible ds methods ds
-     else
-       let width = if n <= 64 then 4 else 8
-           chunks = chunk-decls-loop width width ds [] []
-           renamed = parMap (\batch -> rename-decls-with machines home visible ds methods batch) chunks
-       in flatten-renamed-chunks renamed [] []
+  rename-decls-with machines home visible ds (method-scopes ds) ds
 #[diverges]
 rename-decls-with: MachineIndex -> String -> Visible -> list/List Decl -> HashMap String (list/List String) -> list/List Decl -> (list/List Decl, list/List Diagnostic)
 rename-decls-with machines home visible all methods ds = case ds of

@@ -17,7 +17,7 @@ import cinch/layout (fixed-array-parts, is-value-repr)
 import cinch/load (InterfaceSet, LoadedInterface, admitted-packed-function, contract-usage-nominals)
 import cinch/native-mutation (NativePool, native-materialized-value-contracts)
 import cinch/nominal (
-  interface-global, qualify-resolved, resolved-entry-valid, resolved-measures, resolved-nominals,
+  interface-global, qualify-resolved, resolved-entry-valid, resolved-entry-valid-cached, resolved-measures, resolved-nominals,
   resolved-text
 )
 import cinch/nominal (global-stage-declarations, global-stage-name, stage-private-owner)
@@ -611,19 +611,54 @@ collect-nominal-row sp name row kinds st = case imported-kinds kinds (field "par
           other -> kind-arrow qs in
     case register-nominal-kind sp name expected kinds parsed of
       (registered, checked) -> register-private-refinement sp name row registered checked
-collect-nominal-kinds: NominalIndex -> list/List Decl -> TypeContext -> Store -> (TypeContext, Store)
-collect-nominal-kinds index ds kinds st = case ds of
+nominal-memo-in-list: Json -> list/List Json -> Bool
+nominal-memo-in-list row rows = case rows of
+  [] -> False
+  prior : rest -> json-eq prior row || nominal-memo-in-list row rest
+
+nominal-memo-has: String -> Json -> HashMap String (list/List Json) -> Bool
+nominal-memo-has identity row memo = case hash-map/lookup identity memo of
+  Some rows -> nominal-memo-in-list row rows
+  None -> False
+
+nominal-memo-insert: String -> Json -> HashMap String (list/List Json) -> HashMap String (list/List Json)
+nominal-memo-insert identity row memo = case hash-map/lookup identity memo of
+  Some rows -> hash-map/insert identity (row : rows) memo
+  None -> hash-map/insert identity [row] memo
+
+collect-nominal-rows-memo: Span -> Json -> TypeContext -> Store -> HashMap String (list/List Json) -> (TypeContext, Store, HashMap String (list/List Json))
+collect-nominal-rows-memo sp rows kinds st memo = case rows of
+  JArr row rest -> case field "identity" row of
+    JStr identity ->
+      if nominal-memo-has identity row memo then
+        collect-nominal-rows-memo sp rest kinds st memo
+      else
+        let before-errs = store-error-count st in
+        case collect-nominal-row sp (interface-global identity) row kinds st of
+          (more, done) ->
+            let next-memo = if store-error-count done == before-errs then nominal-memo-insert identity row memo else memo in
+            collect-nominal-rows-memo sp rest more done next-memo
+    other -> (kinds, add-error sp "invalid resolved nominal identity" st, memo)
+  JArrEnd -> (kinds, st, memo)
+  other -> (kinds, add-error sp "invalid resolved nominal contracts" st, memo)
+
+collect-nominal-kinds-memo: NominalIndex -> list/List Decl -> TypeContext -> Store -> HashMap String (list/List Json) -> (TypeContext, Store)
+collect-nominal-kinds-memo index ds kinds st memo = case ds of
   [] -> (kinds, st)
   (DExternal s name category scheme metadata) : rest -> case resolved-text metadata of
-    None -> collect-nominal-kinds index rest kinds st
-    Some text -> if resolved-entry-valid metadata then
-      (case collect-nominal-rows s (resolved-nominals metadata) kinds st of (ks, sk) -> collect-nominal-kinds index rest ks sk)
-      else collect-nominal-kinds index rest kinds (add-error s "invalid resolved nominal contract" st)
+    None -> collect-nominal-kinds-memo index rest kinds st memo
+    Some text -> if resolved-entry-valid-cached memo metadata then
+      (case collect-nominal-rows-memo s (resolved-nominals metadata) kinds st memo of
+        (ks, sk, next-memo) -> collect-nominal-kinds-memo index rest ks sk next-memo)
+      else collect-nominal-kinds-memo index rest kinds (add-error s "invalid resolved nominal contract" st) memo
   (DInterface sp name hash metadata) : rest -> case (case hash-map/lookup name (index.projections) of
     Some entry -> interface-nominal-kinds sp (entry.projected-rows) (entry.projected-plan) metadata kinds st
     None -> walk-interface-nominals sp (contract-usage-nominals metadata) metadata kinds st) of
-    (closed, done) -> collect-nominal-kinds index rest closed done
-  d : rest -> collect-nominal-kinds index rest kinds st
+    (closed, done) -> collect-nominal-kinds-memo index rest closed done memo
+  d : rest -> collect-nominal-kinds-memo index rest kinds st memo
+
+collect-nominal-kinds: NominalIndex -> list/List Decl -> TypeContext -> Store -> (TypeContext, Store)
+collect-nominal-kinds index ds kinds st = collect-nominal-kinds-memo index ds kinds st hash-map/empty
 
 interface-nominal-kinds: Span -> list/List Json -> Option (list/List NominalStep) -> Json -> TypeContext -> Store -> (TypeContext, Store)
 interface-nominal-kinds sp rows projected document kinds st = case projected of

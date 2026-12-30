@@ -70,7 +70,7 @@ import data/list as list
 import data/string (slice)
 import data/string as string
 import text/lex/token (Span)
-import text/scan (string-drop, string-split-on, string-starts-with)
+import text/scan (string-drop, string-ends-with, string-split-on, string-starts-with)
 import text/show (nat-to-string)
 
 import cinch/elaboration (lookup-binding)
@@ -1065,10 +1065,7 @@ prepare-module-with-goals-mode allow-native-proof collect-goals imports label or
   in if allow-native-proof then prepare-native-proof-module collect-goals imports label prepared else prepared
 
 ends-with-text: String -> String -> Bool
-ends-with-text s suf =
-  let n = string/length s
-      m = string/length suf
-  in n >= m && string-drop (nat-to-u64-clamped (n - m)) s == suf
+ends-with-text s suf = string-ends-with suf s
 
 parse-decimal-nat-chars: list/List Char -> Nat -> Option Nat
 parse-decimal-nat-chars chars acc = case chars of

@@ -18,12 +18,12 @@ import data/int as int
 import data/list (foldl, reverse, sort-by)
 import data/list as list
 import data/machine (
-  eq-u32, eq-u64, ge-i64, gt-u64, le-i64, le-u64, lt-u64, u32-to-u64, wrapping-add-i64,
-  wrapping-add-u64, wrapping-i64-to-u64, wrapping-mul-u64, wrapping-shr-u64, wrapping-sub-i64,
+  eq-u32, eq-u64, ge-i64, gt-u64, le-u64, lt-u64, u32-to-u64, wrapping-add-i64,
+  wrapping-add-u64, wrapping-i64-to-u64, wrapping-mul-u64, wrapping-shr-u64,
   wrapping-sub-u32, wrapping-sub-u64, wrapping-u64-to-i64, wrapping-u64-to-u32
 )
 import data/nat (from-int, to-i64)
-import data/string (Builder, byte-length-i64, sb-finish-bytes, sb-push-str, sb-with-capacity)
+import data/string (Builder, byte-length-i64, sb-finish-bytes, sb-push-str, sb-with-capacity, to-bytes)
 import data/string as string
 import effect/sequencing (ResultSequencing)
 
@@ -39,37 +39,85 @@ max-words-u64: U64
 max-words-u64 = 1073741823
 
 data WordTape = {
-  wt-rev: list/List U32,
+  wt-buf: Bytes,
+  wt-cap: U64,
   wt-count: U64,
   wt-overflow: Bool,
 }
 
 empty-tape: WordTape
-empty-tape = WordTape [] 0 False
+empty-tape = WordTape (to-bytes "") 0 0 False
 
 tape-with-capacity: U64 -> WordTape
-tape-with-capacity _ = empty-tape
+tape-with-capacity cap =
+  if eq-u64 cap 0 then empty-tape
+  else if gt-u64 cap max-words-u64 then WordTape (to-bytes "") 0 0 True
+  else WordTape (alloc-bytes-u64 (wrapping-mul-u64 4 cap)) cap 0 False
 
 tape-count: WordTape -> U64
-tape-count tape = case tape of WordTape _ cnt _ -> cnt
+tape-count tape = case tape of WordTape _ _ cnt _ -> cnt
 
 tape-overflow: WordTape -> Bool
-tape-overflow tape = case tape of WordTape _ _ ov -> ov
+tape-overflow tape = case tape of WordTape _ _ _ ov -> ov
+
+tape-ensure-cap: U64 -> Bytes -> U64 -> U64 -> (Bytes, U64)
+tape-ensure-cap need buf cap cnt =
+  if le-u64 need cap then (buf, cap)
+  else
+    let doubled = if eq-u64 cap 0 then (64: U64) else wrapping-mul-u64 cap 2
+        next-cap = if lt-u64 doubled need then need else doubled
+        new-buf = alloc-bytes-u64 (wrapping-mul-u64 4 next-cap)
+        _ = if gt-u64 cnt 0 then copy-bytes-u64 new-buf buf 0 0 (wrapping-mul-u64 4 cnt) else ()
+    in (new-buf, next-cap)
+
+clone-tape: WordTape -> WordTape
+clone-tape tape = case tape of
+  WordTape buf cap cnt ov ->
+    if ov || eq-u64 cnt 0 then WordTape (to-bytes "") 0 cnt ov
+    else
+      let new-cap = if lt-u64 cap cnt then cnt else cap
+          new-buf = alloc-bytes-u64 (wrapping-mul-u64 4 new-cap)
+          _ = copy-bytes-u64 new-buf buf 0 0 (wrapping-mul-u64 4 cnt)
+      in WordTape new-buf new-cap cnt False
 
 append-word: U64 -> WordTape -> WordTape
 append-word word tape = case tape of
-  WordTape rev cnt ov ->
+  WordTape buf cap cnt ov ->
     let next-cnt = wrapping-add-u64 cnt 1 in
-    if ov || gt-u64 word max-u32-u64 then
-      WordTape rev next-cnt True
+    if ov || gt-u64 word max-u32-u64 || gt-u64 next-cnt max-words-u64 then
+      WordTape buf cap next-cnt True
     else
-      WordTape ((wrapping-u64-to-u32 word) : rev) next-cnt False
+      let (b1, c1) = tape-ensure-cap next-cnt buf cap cnt
+          _ = fast-store-le32-at b1 (wrapping-u64-to-i64 (wrapping-mul-u64 4 cnt)) (wrapping-u64-to-u32 word)
+      in WordTape b1 c1 next-cnt False
 
 append-pair: U64 -> U64 -> WordTape -> WordTape
-append-pair first second tape = append-word second (append-word first tape)
+append-pair first second tape = case tape of
+  WordTape buf cap cnt ov ->
+    let next-cnt = wrapping-add-u64 cnt 2 in
+    if ov || gt-u64 first max-u32-u64 || gt-u64 second max-u32-u64 || gt-u64 next-cnt max-words-u64 then
+      WordTape buf cap next-cnt True
+    else
+      let (b1, c1) = tape-ensure-cap next-cnt buf cap cnt
+          off = wrapping-u64-to-i64 (wrapping-mul-u64 4 cnt)
+          _ = fast-store-le32-at b1 off (wrapping-u64-to-u32 first)
+          _ = fast-store-le32-at b1 (wrapping-add-i64 off 4) (wrapping-u64-to-u32 second)
+      in WordTape b1 c1 next-cnt False
 
 append-four: U64 -> U64 -> U64 -> U64 -> WordTape -> WordTape
-append-four a b c d tape = append-pair c d (append-pair a b tape)
+append-four a b c d tape = case tape of
+  WordTape buf cap cnt ov ->
+    let next-cnt = wrapping-add-u64 cnt 4 in
+    if ov || gt-u64 a max-u32-u64 || gt-u64 b max-u32-u64 || gt-u64 c max-u32-u64 || gt-u64 d max-u32-u64 || gt-u64 next-cnt max-words-u64 then
+      WordTape buf cap next-cnt True
+    else
+      let (b1, c1) = tape-ensure-cap next-cnt buf cap cnt
+          off = wrapping-u64-to-i64 (wrapping-mul-u64 4 cnt)
+          _ = fast-store-le32-at b1 off (wrapping-u64-to-u32 a)
+          _ = fast-store-le32-at b1 (wrapping-add-i64 off 4) (wrapping-u64-to-u32 b)
+          _ = fast-store-le32-at b1 (wrapping-add-i64 off 8) (wrapping-u64-to-u32 c)
+          _ = fast-store-le32-at b1 (wrapping-add-i64 off 12) (wrapping-u64-to-u32 d)
+      in WordTape b1 c1 next-cnt False
 
 append-words: list/List U64 -> WordTape -> WordTape
 append-words words tape = case words of
@@ -560,29 +608,17 @@ emit-modules index bodies sorted original state = case (sorted, original, state)
               in emit-modules index bodies rest inputs (Directories directory rows document-tape final))))
   other -> Err "inconsistent packed module count"
 
-store-le32-checked: Bytes -> I64 -> I64 -> U32 -> Unit
-store-le32-checked out limit off w =
-  if ge-i64 off 0 && le-i64 off limit then fast-store-le32-at out off w else ()
-
-write-tape-words: Bytes -> I64 -> I64 -> list/List U32 -> Unit
-write-tape-words out limit off words = case words of
-  [] -> ()
-  w : rest ->
-    let _ = store-le32-checked out limit off w in
-    write-tape-words out limit (wrapping-add-i64 off 4) rest
-
 write-tape: Bytes -> U64 -> WordTape -> Result String Unit
 write-tape out start tape = case tape of
-  WordTape rev cnt ov ->
+  WordTape buf _ cnt ov ->
     if ov || gt-u64 cnt max-words-u64 then Err "packed package exceeds the word range"
     else
       let
         byte-width = wrapping-mul-u64 4 cnt
         end = wrapping-add-u64 start byte-width
-        out-i64 = len-i64 out
-        out-len = wrapping-i64-to-u64 out-i64
+        out-len = wrapping-i64-to-u64 (len-i64 out)
       in if le-u64 end out-len then
-        let _ = if ge-i64 out-i64 4 then write-tape-words out (wrapping-sub-i64 out-i64 4) (wrapping-u64-to-i64 start) (reverse rev) else () in
+        let _ = if gt-u64 byte-width 0 then copy-bytes-u64 out buf start 0 byte-width else () in
         Ok ()
       else Err "packed package exceeds the word range"
 
@@ -666,6 +702,6 @@ finish-package (PreparedPackage strings sections) abi = encode-abi abi strings s
 encode-abi: (seq: ResultSequencing String) => Option Json -> Strings -> list/List WordTape -> Result String Bytes
 encode-abi abi (Strings index count size spans rev-texts) sections = case abi of
   None -> assemble (Strings index count size spans rev-texts) (sections <> [empty-tape])
-  Some document -> case emit-value None 256 document (append-word count (tape-with-capacity 128)) (Strings index count size spans rev-texts) of
+  Some document -> case emit-value None 256 document (append-word count (tape-with-capacity 128)) (Strings index count size (clone-tape spans) rev-texts) of
     EmitError error -> Err error
     Emitted metadata strings -> assemble strings (sections <> [metadata])

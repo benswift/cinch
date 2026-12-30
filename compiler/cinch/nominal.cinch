@@ -28,7 +28,7 @@ export GlobalSymbol (..)
 export definition-home, definition-member, names-definition, dotted-member, dotted-owner,
   source-global, object-global, decode-defining-global
 export interface-global, interface-identity, raw-interface-global, valid-raw-interface-global,
-  encode-identity, decode-identity, resolved-entry-valid, resolved-nominals
+  encode-identity, decode-identity, resolved-entry-valid, resolved-entry-valid-cached, resolved-nominals
 export resolved-text, qualify-resolved, kernel-type-name, qualify-refinement-predicate,
   resolved-measures
 export global-data-core-nil, global-data-core-cons, global-data-core-list, global-data-core-result,
@@ -781,6 +781,53 @@ resolved-entry-valid: Json -> Bool
 resolved-entry-valid metadata = present "resolved" metadata && (case field "resolved" metadata of
   JNull -> True
   row -> nonempty (field "scheme" row) && valid-nominals-small (field "nominals" row) [] 0 && valid-measures (field "measures" row) [])
+json-row-in-list: Json -> list/List Json -> Bool
+json-row-in-list row rows = case rows of
+  [] -> False
+  prior : rest -> json-eq prior row || json-row-in-list row rest
+
+nominal-row-cached: HashMap String (list/List Json) -> String -> Json -> Bool
+nominal-row-cached cache identity row = case hash-map/lookup identity cache of
+  Some rows -> json-row-in-list row rows
+  None -> False
+
+valid-nominals-cached: HashMap String (list/List Json) -> Json -> HashMap String () -> Bool
+valid-nominals-cached cache rows seen = case rows of
+  JArr row rest -> let identity = text (field "identity" row) in
+    not (indexed-name identity seen)
+    && (nominal-row-cached cache identity row || valid-nominal-entry identity row)
+    && valid-nominals-cached cache rest (hash-map/insert identity () seen)
+  JArrEnd -> True
+  other -> False
+
+valid-nominals-small-cached: HashMap String (list/List Json) -> Json -> list/List String -> Nat -> Bool
+valid-nominals-small-cached cache rows seen count = case rows of
+  JArr row rest -> let identity = text (field "identity" row) in
+    not (elem identity seen)
+    && (nominal-row-cached cache identity row || valid-nominal-entry identity row)
+    && (if count >= 12 then valid-nominals-cached cache rest (list-to-unit-map (identity : seen) empty)
+        else valid-nominals-small-cached cache rest (identity : seen) (count + 1))
+  JArrEnd -> True
+  other -> False
+
+valid-measures-cached: HashMap String (list/List Json) -> Json -> list/List String -> Bool
+valid-measures-cached cache rows seen = case rows of
+  JArr row rest -> let identity = text (field "identity" row) in
+    byte-length identity > 0 && not (elem identity seen) && nonempty (field "scheme" (field "resolved" row))
+    && valid-nominals-small-cached cache (field "nominals" (field "resolved" row)) [] 0
+    && (case field "measures" (field "resolved" row) of JNull -> True; JArrEnd -> True; other -> False)
+    && present "total_body" row && (case field "total_body" row of JNull -> False; other -> True)
+    && valid-measures-cached cache rest (identity : seen)
+  JArrEnd -> True
+  JNull -> True
+  other -> False
+
+resolved-entry-valid-cached: HashMap String (list/List Json) -> Json -> Bool
+resolved-entry-valid-cached cache metadata = present "resolved" metadata && (case field "resolved" metadata of
+  JNull -> True
+  row -> nonempty (field "scheme" row)
+    && valid-nominals-small-cached cache (field "nominals" row) [] 0
+    && valid-measures-cached cache (field "measures" row) [])
 resolved-nominals: Json -> Json
 resolved-nominals metadata = case field "resolved" metadata of JNull -> JArrEnd; row -> append-rows (field "nominals" row) (measure-nominals (field "measures" row))
 append-rows: Json -> Json -> Json

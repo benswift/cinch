@@ -860,9 +860,19 @@ imported-machine-bin-op short =
   else if string-starts-with "wrapping-mul-" short then Some ("mul", string-drop 13 short)
   else None
 
+maybe-machine-symbol: String -> Bool
+maybe-machine-symbol sym =
+  string-starts-with "i.data$2fmachine$2e" sym
+    || string-starts-with "i.prim$2fmachine$2e" sym
+    || string-starts-with "m.data$2fmachine." sym
+    || string-starts-with "m.prim$2fmachine." sym
+    || string-starts-with "data/machine." sym
+    || string-starts-with "prim/machine." sym
+
 imported-machine-primitive-operation: String -> UType -> list/List CoreTerm -> Option (String, list/List CoreTerm)
 imported-machine-primitive-operation symbol result-ty arguments =
-  case export-global symbol of
+  if bool/not (maybe-machine-symbol symbol) then None
+  else case export-global symbol of
     Err _ -> None
     Ok pub ->
       if bool/not (string-starts-with "data/machine." pub || string-starts-with "prim/machine." pub) then None

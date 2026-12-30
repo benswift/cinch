@@ -50,8 +50,8 @@ import cinch/native-mutation (
 )
 import cinch/nominal (interface-global, resolved-nominals, resolved-text)
 import cinch/parallel (
-  CompileTuning, chunk-list, default-tuning, flatten-lists, tuning-chunk-size,
-  with-phase-arena-chunked
+  CompileTuning, chunk-list, compare-indexed-pair, default-tuning, flatten-lists, lpt-bin-count,
+  lpt-pack-bins, tuning-chunk-size, with-phase-arena-chunked
 )
 import cinch/prim-verify/types (
   MkSpecDef, MkSpecRecordDef, SBool, SBv, SSRecord, SSScalar, SSUnit, SpecDef, SpecRecordDef,
@@ -91,12 +91,12 @@ import data/array-list (
 import data/bool as bool
 import data/hash-map (HashMap)
 import data/hash-map as hash-map
-import data/list (any, elem, filter-map, find, foldl, length-nat, map, reverse)
+import data/list (any, elem, filter-map, find, foldl, length-nat, map, reverse, sort-by)
 import data/list as list
-import data/machine (eq-u64, wrapping-add-u64)
+import data/machine (eq-u64, gt-u64, wrapping-add-u64, wrapping-sub-u64)
 import data/nat (from-int)
 import data/string as string
-import text/lex (span-col)
+import text/lex (span-col, span-end, span-start)
 import text/lex as lex
 import text/lex/token (Span)
 import text/show (nat-to-string)
@@ -683,6 +683,32 @@ apply-core-errors results st = foldl (\st entry -> case entry of
   None -> st) st results
 apply-core-error-pairs: list/List (Span, String) -> Store -> Store
 apply-core-error-pairs results st = foldl (\st (sp, message) -> add-error sp message st) st results
+span-weight-u64: Span -> U64
+span-weight-u64 sp =
+  let a = span-start sp
+      b = span-end sp
+  in if gt-u64 b a then wrapping-sub-u64 b a else 1
+
+core-clauses-span-weight: list/List CoreClause -> U64 -> U64
+core-clauses-span-weight cs acc = case cs of
+  [] -> acc
+  CoreClause sp _ _ : rest -> core-clauses-span-weight rest (wrapping-add-u64 acc (span-weight-u64 sp))
+
+tag-core-defs: list/List CoreDefinition -> Nat -> list/List (Nat, U64, CoreDefinition) -> list/List (Nat, U64, CoreDefinition)
+tag-core-defs defs idx acc = case defs of
+  [] -> reverse acc
+  d : rest -> tag-core-defs rest (idx + 1) ((idx, core-clauses-span-weight (d.clauses) 1, d) : acc)
+
+check-core-errors-indexed-acc: TypingContext -> list/List (Nat, CoreDefinition) -> list/List (Nat, (Span, String)) -> list/List (Nat, (Span, String))
+check-core-errors-indexed-acc globals items backwards = case items of
+  [] -> reverse backwards
+  (idx, d) : rest -> case checked-definition-error globals d of
+    Some err -> check-core-errors-indexed-acc globals rest ((idx, err) : backwards)
+    None -> check-core-errors-indexed-acc globals rest backwards
+
+check-core-errors-indexed-batch: TypingContext -> list/List (Nat, CoreDefinition) -> list/List (Nat, (Span, String))
+check-core-errors-indexed-batch globals items = check-core-errors-indexed-acc globals items []
+
 check-core-closed: TypingContext -> list/List CoreDefinition -> Store -> Store
 check-core-closed globals definitions st = check-core-closed-tuned default-tuning globals definitions st
 check-core-closed-tuned: CompileTuning -> TypingContext -> list/List CoreDefinition -> Store -> Store
@@ -696,8 +722,10 @@ check-core-closed-tuned tuning globals definitions st =
   if total < 4 || tuning.workers == 1 then
     apply-core-error-pairs (with-phase-arena-chunked 65536 8 (check-core-errors-batch checked-globals) definitions) with-capture
   else
-    let chunks = chunk-list (tuning-chunk-size tuning total) definitions
-        results = flatten-lists (parMap (with-phase-arena-chunked 65536 8 (check-core-errors-batch checked-globals)) chunks)
+    let tagged = tag-core-defs definitions 0 []
+        bins = lpt-pack-bins (lpt-bin-count tuning total) tagged
+        indexed-errs = flatten-lists (parMap (with-phase-arena-chunked 65536 8 (check-core-errors-indexed-batch checked-globals)) bins)
+        results = map (\(_, err) -> err) (sort-by compare-indexed-pair indexed-errs)
     in apply-core-error-pairs results with-capture
 check-field-globals: TypingContext -> list/List CoreDictionaryField -> Store -> Store
 check-field-globals globals fields st = foldl (\st field -> check-core-closed globals [field.field-definition] st) st fields
