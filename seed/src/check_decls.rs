@@ -15004,7 +15004,7 @@ impl Checker {
     fn undeclared_divergence(
         &self,
     ) -> std::collections::BTreeMap<String, ((String, String), std::collections::BTreeSet<String>)> {
-        let (edges, may) = self.may_diverge();
+        let (edges, may) = self.invocation_divergence();
         let mut via = std::collections::BTreeMap::new();
         for (key, caller, callees) in edges {
             if self.diverges_defs.contains(caller.as_str()) || !may.contains(&caller) {

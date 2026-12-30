@@ -178,3 +178,29 @@ fn selected_concrete_method_unit(checker: &Checker, dict: &ECore, slot: usize) -
     Some(GlobalId::from_interned(format!("{}.{}.{method}", info.module, info.name).into()))
 }
 
+
+impl Checker {
+    // Refine only edges already known to reach a divergence root. Leave
+    // conservative interface assertions and logical opacity intact.
+    #[allow(clippy::type_complexity)]
+    fn invocation_divergence(&self) -> (Vec<(&(String, String), String, Vec<String>)>, HashSet<String>) {
+        let (mut edges, possible) = self.may_diverge();
+        let mut may = possible.clone();
+        for (_, caller, callees) in &mut edges {
+            if !self.diverges_defs.contains(caller) && self.effect_bodies.contains_key(caller) {
+                may.remove(caller);
+            }
+            callees.retain(|c| possible.contains(c) && self.invokes(caller, c));
+        }
+        loop {
+            let before = may.len();
+            for (_, caller, callees) in &edges {
+                if !may.contains(caller) && callees.iter().any(|c| may.contains(c)) {
+                    may.insert(caller.clone());
+                }
+            }
+            if may.len() == before { break; }
+        }
+        (edges, may)
+    }
+}

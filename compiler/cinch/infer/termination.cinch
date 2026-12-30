@@ -29,6 +29,7 @@ import cinch/infer/termination/arith (
   unboxed-int-wrapper-entries, unwrap-app, unwrap-wrappers, with-helpers, with-hyp
 )
 import cinch/infer/effects/progress (check-shutdown)
+import cinch/infer/effects/reach (action-reach)
 import cinch/infer/termination/list-metrics (list-descent)
 import cinch/logical (
   check-local-sct, check-runtime-sct-scc-reason, check-runtime-with-results
@@ -1101,8 +1102,8 @@ process-sccs results productive tuning home ds st graph helpers all-defs sccs = 
     else
       case verify-scc-terminates results st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs of
         None -> if check-all-local-groups st2 (graph.local-owners) scc-defs then (roots, st2)
-          else (((head-def scc-defs).name) : roots, st2)
-        Some _ -> (((head-def scc-defs).name) : roots, st2)
+          else (map (\d -> (d: CoreDefinition).name) scc-defs <> roots, st2)
+        Some _ -> (map (\d -> (d: CoreDefinition).name) scc-defs <> roots, st2)
 
 -- The definitions a call can be read through: one clause whose patterns
 -- are all plain variables.
@@ -1190,8 +1191,9 @@ check-termination-and-redundant-diverges tuning home ds productive imported spec
     (roots, checked) ->
       let marked = collect-initial-div attrs defs
           (reach, _) = graph-walk bwd roots
-          reported = report-undeclared-diverges home ds marked reach fwd (graph.outside) defs (check-shutdown indexed reach (imported-index imported empty) defs checked)
-      in (divergence-facts home reach defs, report-redundant home indexed reach marked reported)
+          (actions, direct) = action-reach indexed fwd bwd roots
+          reported = report-undeclared-diverges home ds marked actions direct (graph.outside) defs (check-shutdown indexed reach (imported-index imported empty) defs checked)
+      in (divergence-facts home reach defs, report-redundant home indexed actions marked reported)
 
 imported-index: list/List String -> HashMap String () -> HashMap String ()
 imported-index names acc = case names of
