@@ -4,6 +4,7 @@ import io
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import patch
 
 
 audit = runpy.run_path(str(Path(__file__).with_name("divergence-census.py")))
@@ -117,6 +118,32 @@ d x = let rec loop y = loop y in loop x
         self.assertEqual([r["role"] for r in rows],
                          ["candidate-mutual", "candidate-mutual", "candidate-self", "candidate-local"])
         self.assertEqual(audit["summary"](rows)["components"], 0)
+
+    def test_large_import_closure_is_probed_and_only_target_is_erased(self):
+        tree = "packages/stdlib"
+        dep = audit["Module"](f"{tree}/dep.cinch", tree,
+                              "-- " + "x" * 500_000 + "\n#[diverges]\na: Nat -> Nat\na x = x\n")
+        target = audit["Module"](f"{tree}/use.cinch", tree,
+                                 "import dep\n#[diverges]\nb: Nat -> Nat\nb x = a x\n")
+        calls = []
+
+        def fake_probe(stage, work, metadata, targets, overlay=None):
+            for m in targets:
+                calls.append(m.name)
+                if overlay is None:
+                    yield result(m, "bootstrap.resolve:1:1: missing source module or checked interface: dep")
+                else:
+                    source = overlay(m)
+                    self.assertIn(dep.source, source)
+                    self.assertEqual(source.count("#[diverges]"), 1)
+                    yield result(m, "", 0)
+
+        modules = {m.name: m for m in [dep, target]}
+        capture = audit["capture"]
+        with patch.dict(capture.__globals__, probe=fake_probe):
+            records = list(capture(None, None, {}, {}, modules, [target], 1))
+        self.assertEqual(calls, ["use", "use"])
+        self.assertEqual(records, [result(target, "", 0)])
 
     def test_overlay_checks_origin_and_dependency_hashes(self):
         dep = audit["Module"]("compiler/dep.cinch", "compiler", "#[diverges]\na: Nat -> Nat\na x = x\n")

@@ -234,7 +234,7 @@ def check_types(stage, work, package, source):
     return dict(status=status, diagnostic=diag.read_text() if diag.exists() else "")
 
 
-def probe(stage, work, metadata, targets, overlays=None):
+def probe(stage, work, metadata, targets, overlay=None):
     """Test one module at a time with all markers in that module removed."""
     def check(m, source):
         if m.path == "compiler/programs/Run.Pipeline.cinch":
@@ -262,9 +262,9 @@ def probe(stage, work, metadata, targets, overlays=None):
                 raise RuntimeError("Stage 3 worker did not start")
             for m in targets:
                 print(f"checking {m.path}", file=sys.stderr, flush=True)
-                source = overlays[m.path] if overlays else erase(m.source, m.markers)
+                source = overlay(m) if overlay else erase(m.source, m.markers)
                 result = dict(file=m.path, sha256=m.digest, **check(m, source))
-                if overlays:
+                if overlay:
                     result["overlay"] = digest(source.encode())
                 if m.tree == "compiler" and result["status"] == 0:
                     strict = erase(m.source, m.markers, "#[deny(undeclared-diverges)]")
@@ -326,20 +326,18 @@ def trimmed_checks(stage, work, base, targets):
 
 
 def capture(stage, work, metadata, base, sources, targets, limit):
+    def overlay(m):
+        return imported_sources(m, sources, base)
+
     providers = []
-    overlays = {}
     missing = []
     for m, result in zip(targets, probe(stage, work, metadata, targets), strict=True):
         if m.tree == "packages/stdlib" and blocker(result) == "provider":
             providers.append(m)
         elif limit and m.tree == "packages/stdlib" and blocker(result) == "missing-import":
-            text = imported_sources(m, sources, base)
-            # Bound the cost of large source bundles. Prioritize markers per input character.
-            if len(text) <= 400 * 1024:
-                missing.append((len(text) / len(m.markers), m, result))
-                overlays[m.path] = text
-            else:
-                yield result
+            # Keep only the weight in memory. The largest bundles share
+            # many dependencies and can be several megabytes each.
+            missing.append((len(overlay(m)) / len(m.markers), m, result))
         else:
             yield result
     if providers:
@@ -348,7 +346,7 @@ def capture(stage, work, metadata, base, sources, targets, limit):
         missing.sort(key=lambda t: t[0])
         for _, _, result in missing[limit:]:
             yield result
-        yield from probe(stage, work, metadata, [m for _, m, _ in missing[:limit]], overlays)
+        yield from probe(stage, work, metadata, [m for _, m, _ in missing[:limit]], overlay)
 
 
 def evidence(module, result):

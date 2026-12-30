@@ -8,7 +8,7 @@ changed in the checkout to obtain these counts.
 
 ## What to tackle first
 
-1. **Check the stale markers.** The checker itself rejected 49
+1. **Check the stale markers.** The checker itself rejected 63
    markers in unchanged dependencies during library probes. Start with
    `text/adler32.segments` and `accumulate`. The unmodified module
    produced two `E-REDUNDANT-DIVERGES` diagnostics as an import of
@@ -42,14 +42,14 @@ changed in the checkout to obtain these counts.
 |---|---:|---:|
 | Files with a marker | 249 | 274 |
 | Source markers | 2,058 | 1,605 |
-| Markers named in an unproved component | 1,779 | 918 |
-| Distinct reported components containing a marker | 879 | 791 |
-| Of those, components containing multiple markers | 316 | 76 |
-| Markers in reported singletons | 520 | 659 |
-| Markers in reported mutual groups | 1,259 | 259 |
+| Markers named in an unproved component | 1,779 | 1,057 |
+| Distinct reported components containing a marker | 879 | 927 |
+| Of those, components containing multiple markers | 316 | 77 |
+| Markers in reported singletons | 520 | 789 |
+| Markers in reported mutual groups | 1,259 | 268 |
 | Other markers with a path of resolved references to a reported group | 251 | 10 |
-| Other markers with a path requiring a lexical guess | 4 | 63 |
-| Markers whose file probe was blocked before usable evidence | 0 | 501 |
+| Other markers with a path requiring a lexical guess | 4 | 82 |
+| Markers whose file probe was blocked before usable evidence | 0 | 313 |
 
 Rows overlap. Count one obligation per diagnosed strongly connected
 component (SCC) when estimating solver work. Count sites when estimating
@@ -107,28 +107,28 @@ contract before consolidating markers.
 The initial checks blocked on 1,257 sites. Projecting the checked
 imports into temporary interface packages recovered evidence for
 151 of 239 sites in 39 modules already present in the base
-provider. The source overlays retried 121 modules with
-702 markers and recovered evidence for 605 sites.
+provider. The source overlays retried 162 modules with
+994 markers and recovered evidence for 793 sites.
 This includes mixed files with at least one target termination
 diagnostic. A recovered site can still be outside a named group.
 
 | Final file outcome | Files | Sites |
 |---|---:|---:|
-| Only termination diagnostics | 153 | 818 |
-| Termination plus other diagnostics | 39 | 275 |
-| Accepted with all markers erased | 5 | 11 |
-| Blocked by another failure | 77 | 501 |
+| Only termination diagnostics | 158 | 854 |
+| Termination plus other diagnostics | 62 | 423 |
+| Accepted with all markers erased | 6 | 15 |
+| Blocked by another failure | 48 | 313 |
 
-The 41 source bundles above the audit size limit account for all 292
-sites still lacking imports. Other type checks account for 163,
+Every missing-import probe was retried with source dependencies.
+Other type checks account for 267 blocked sites,
 foreign declarations for 12, object constraints for 11, other resolution
 failures for 10, export constraints for 9 and redundant markers in
 dependencies for 4. A blocked probe has no direct verdict on the target.
 An unchanged dependency can still receive a diagnostic in another probe.
 
-The 140 pairs of marker and importing module identify 49 distinct
-redundant markers across 19 library files. The target probe passed for
-two sites, failed on a different component for 35, and was blocked for
+The 338 pairs of marker and importing module identify 63 distinct
+redundant markers across 26 library files. The target probe passed for
+four sites, failed on a different component for 47, and was blocked for
 12. The last 12 consist of six in `engine/simd/crc32c`, three in
 `engine/simd/mask` and three in `text/checksum`. No marker with an
 explicit redundancy diagnostic was named in an unproved component under
@@ -142,6 +142,28 @@ and `clmul-loop16`. These are confirmed diagnostics in this setup.
 The sweep deliberately left all library sources untouched, so it
 does not establish the result of a package-wide cleanup.
 
+### The 41 largest source bundles
+
+The ledger at `d66355e26` left 292 sites in 41 files blocked on
+missing imports. Rechecking all 41 without the size cutoff produced
+target termination diagnostics in 28 files covering 184 sites. Of these,
+139 were named in 136 unproved components. The remaining 482 original
+file probes were reused unchanged. The new dependency diagnostics
+identified 14 more redundant markers.
+
+The default check accepted `crypto/hpke` with all four markers erased.
+The `effect/crypto` probe reported two of them, `i2osp-from` and
+`seq-limit-from`, as redundant in its unchanged dependency.
+
+The other 12 files accounted for 104 markers. Seven targets (68 sites)
+stopped at a failed `bv_decide` proof in `net/http/client/policy` at
+line 1586. The nine `text/mail` sites encountered an unsupported
+refinement projection in `data/time/duration` at line 327. Effect-row
+errors in `effect/http-test`, `effect/smtp`, `effect/tls` and
+`net/http/server` blocked 27 sites. These errors describe temporary
+probes against the baseline compiler and checked base. They do not
+establish which errors would occur in a normal package build.
+
 ### Overlapping source signals
 
 | Search cue | Compiler | Standard library |
@@ -149,7 +171,7 @@ does not establish the result of a package-wide cleanup.
 | Nested function arrow in argument position | 114 | 82 |
 | Above plus self-reference | 84 | 66 |
 | Function-argument cue plus arithmetic | 27 | 26 |
-| Function-argument cue and membership in a reported component | 94 | 42 |
+| Function-argument cue and membership in a reported component | 94 | 46 |
 | Fuel, budget, depth, limit or remaining | 309 | 162 |
 | Arithmetic or comparison | 474 | 1,076 |
 | Both arithmetic and fuel cues | 120 | 135 |
@@ -261,7 +283,7 @@ git archive 58f90787e compiler/cinch compiler/programs compiler/selfhost package
 stage=/absolute/path/to/build/bootstrap/stage3
 ulimit -s 65536
 python3 -B tooling/divergence-census.py --root "$scratch/src" --stage "$stage" \
-  --probe "$scratch/checks.jsonl" --overlays 121 \
+  --probe "$scratch/checks.jsonl" --overlays 162 \
   --snapshot "$scratch/sites.tsv" --rows "$scratch/sites.jsonl" \
   > "$scratch/summary.json"
 diff -u design/divergence-census.tsv "$scratch/sites.tsv"
@@ -280,13 +302,19 @@ compiler module requests took roughly 562 seconds combined and the
 contention, rounded per request. They exclude the entry program,
 retries, strict controls and report generation. The 39 trimmed checks
 used another 85 seconds of user CPU time and the 14 strict controls
-used 67 seconds. The source retries used roughly 933 seconds of user
-CPU time over three batches. One interrupted request was retried and
-all 121 eligible overlays completed. A live spot check reproduced
-the logs for `cinch/core/arena` (including
-its strict control), `data/mutable/heap` (trimmed), `effect/adler32`
-(overlay) and `text/adler32` (worker). Capture writes a fresh log and
+used 67 seconds. The first 121 source retries took roughly 933 seconds
+of user CPU time across three batches, including one interrupted
+request which was retried. The 41 largest bundles totaled 61.8 million
+input characters with repeated imports. They took about 26 minutes
+with two and then three workers, each checking a single target at a
+time. The largest bundle contained 5,435,540 characters. The
+reproduction command runs serially. Capture writes a fresh log and
 refuses to overwrite an existing one.
+
+Live spot checks reproduced the logs for `cinch/core/arena` (including
+its strict control), `data/mutable/heap` (trimmed), `effect/adler32`
+(overlay), `text/adler32` (worker), and two larger overlays,
+`text/mail` and `crypto/ml-kem`.
 
 ### Procedure and limits
 
@@ -304,11 +332,12 @@ refuses to overwrite an existing one.
    transitive checked imports. For missing imports, optionally retry
    with the missing source closure. Use `-- source: name.cinch`
    headers, dependencies first, and leave all dependency markers intact.
-   A bundle with more than 409,600 characters is skipped. Order the
-   rest by characters per marker, tie-breaking by file traversal order.
-   `--overlays N` controls how many to retry. These limits apply to
-   the audit alone. Selection favors smaller inputs, so avoid
-   extrapolating success rates to the blocked population.
+   Order retries by characters per marker, tie-breaking by file
+   traversal order. `--overlays N` controls the number of retries.
+   The command above covers every missing-import target in this
+   snapshot. A partial run favors smaller inputs. The tool constructs
+   each source bundle on demand to bound memory used by repeated
+   imports.
 4. Use the bootstrap reader for native declaration tables. Validate
    compiler layer digests and compare a module's source hash before
    using its `DFun` and global `EVar` records. A matched table supplied
