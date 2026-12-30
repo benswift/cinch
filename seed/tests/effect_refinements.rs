@@ -1,5 +1,9 @@
 //! Shared runtime-effect decisions and actual interface round trips.
 mod common;
+#[path = "common/nested_progress.rs"]
+mod nested_progress;
+#[path = "common/portable_effects.rs"]
+mod portable_effects;
 
 use common::cinch_corpus::source;
 use common::source_frontend::{check_package_document, check_sources};
@@ -72,11 +76,28 @@ fn checked_interface() {
         assert_ne!(same.body_hash(), api.body_hash());
     }
     let rows = &mut json["exports"]["effect_refinements"];
-    assert_eq!(rows[0], "cinch/invocation/1");
-    assert_eq!(rows[1], serde_json::json!(["Api.forward", "foldl"]));
-    assert_eq!(rows[2], serde_json::json!(["Api.ignore", "unused"]));
-    assert_eq!(rows[3], serde_json::json!(["Api.relay", "Api.forward"]));
-    rows[1][1] = "unused".into();
+    use serde_json::json;
+    assert_eq!(rows[0], "cinch/invocation/2");
+    let arg = |i| json!(["arg", i]);
+    assert_eq!(
+        rows[1],
+        json!([
+            "Api.forward",
+            [
+                2,
+                ["global", "data/list.foldl", [arg(0), ["int", "0"], arg(1)]]
+            ]
+        ])
+    );
+    assert_eq!(rows[2], json!(["Api.ignore", [2, arg(1)]]));
+    assert_eq!(
+        rows[3],
+        json!([
+            "Api.relay",
+            [2, ["global", "Api.forward", [arg(0), arg(1)]]]
+        ])
+    );
+    rows[1][1] = json!([2, arg(1)]);
     assert!(read_api(&json).is_err());
     json["exports"]["effect_refinements"][0] = "unknown".into();
     let future = read_api(&json).unwrap();
@@ -197,5 +218,44 @@ fn scope_progress() {
                 "{name}: {msg}"
             ),
         }
+    }
+}
+
+#[test]
+fn application_results_and_distinct_call_contexts() {
+    check_sources(example("higher_order_pair"), "Main.cinch").unwrap();
+    for case in [
+        "higher_order_safe",
+        "higher_order_beta",
+        "higher_order_beta_bad",
+        "higher_order_pass_bad",
+        "higher_order_changed",
+        "higher_order_split",
+        "higher_order_unknown",
+        "higher_order_strict",
+        "higher_order_named",
+    ] {
+        let program =
+            common::cinch_corpus::fill(example("higher_order"), &[("body", example(case).trim())]);
+        let result = check_sources(&program, "Main.cinch");
+        if matches!(case, "higher_order_safe" | "higher_order_beta") {
+            result.unwrap();
+        } else {
+            let msg = result.expect_err(case);
+            assert!(msg.contains("undeclared-diverges"), "{case}: {msg}");
+        }
+    }
+}
+
+#[test]
+fn same_source_as_the_portable_client() {
+    // Reuse both halves of the interface tests verbatim. The only
+    // change is whether the dependency comes from source or a package.
+    let (api, _) = example("portable_api").split_once("-- entry").unwrap();
+    let check = |client| check_sources(&[api, example(client)].concat(), "Main.cinch");
+    check("portable_client").unwrap();
+    for case in ["portable_bad", "portable_remote_bad"] {
+        let msg = check(case).expect_err(case);
+        assert!(msg.contains("undeclared-diverges"), "{msg}");
     }
 }

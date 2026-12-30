@@ -1,6 +1,7 @@
 -- Keep the SCC proof graph intact. The policy graph is a subgraph for
 -- the runtime invocation judgment only. Never feed it into logical checks.
 import cinch/core/ops (CoreDefinition)
+import cinch/document (Json)
 import cinch/index (graph-neighbors, graph-walk, reverse-graph-edges)
 import cinch/infer/effects/invocation (invoked)
 import data/hash-map (HashMap)
@@ -9,10 +10,9 @@ import data/list as list
 
 export action-reach
 
-action-reach: HashMap String String -> HashMap String CoreDefinition -> HashMap String (List String) -> HashMap String (List String) -> List String -> (HashMap String (List String), HashMap String (List String))
-action-reach rules indexed fwd bwd roots =
-  let (possible, names) = graph-walk bwd roots
-      live = \name -> case hash-map/lookup name possible of
+action-reach: HashMap String Json -> HashMap String (List String) -> HashMap String CoreDefinition -> HashMap String (List String) -> List String -> List String -> (HashMap String (List String), HashMap String (List String))
+action-reach rules possible indexed fwd names roots =
+  let live = \name -> case hash-map/lookup name possible of
         None -> False
         Some _ -> True
       step = \pair name -> case pair of

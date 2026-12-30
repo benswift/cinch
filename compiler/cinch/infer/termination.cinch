@@ -1193,8 +1193,10 @@ check-termination-and-redundant-diverges tuning home ds productive docs context 
   case process-sccs results productive tuning home attrs st graph all-helpers indexed sccs of
     (roots, checked) ->
       let marked = collect-initial-div attrs defs
-          (reach, _) = graph-walk bwd roots
-          (actions, direct) = action-reach (effect-imports docs) indexed fwd bwd roots
+          (reach, candidates) = graph-walk bwd roots
+          (actions, direct) = if list/is-empty marked && not (any asks-for-declared-diverges ds)
+            then (reach, fwd)
+            else action-reach (effect-imports docs) reach indexed fwd candidates roots
           reported = report-undeclared-diverges home ds marked actions direct (graph.outside) defs (check-shutdown context indexed reach (imported-index imported empty) bwd defs checked)
       in (divergence-facts home reach defs, report-redundant home indexed actions marked reported)
 

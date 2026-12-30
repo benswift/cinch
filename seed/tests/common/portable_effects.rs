@@ -107,3 +107,15 @@ fn a_second_invocation_must_use_the_first_result() {
         Ok(_) => panic!("a second invocation can enter the looping branch"),
     }
 }
+
+#[test]
+fn an_imported_callback_can_be_observed() {
+    match check_package_document(
+        example("portable_api"),
+        "Api",
+        example("portable_remote_bad"),
+    ) {
+        Err(message) => assert!(message.contains("undeclared-diverges"), "{message}"),
+        Ok(_) => panic!("a directly invoked imported callback can loop"),
+    }
+}

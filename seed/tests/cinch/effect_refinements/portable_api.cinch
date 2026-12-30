@@ -1,6 +1,10 @@
 module Api
   import data/list as list
-  export apply, twice, choose, decide, relay, reduce, discard
+  export apply, twice, choose, decide, relay, reduce, discard, remote
+  #[diverges]
+  remote: Bool -> Bool
+  remote b = remote b
+
   apply: (Bool -> Bool) -> Bool -> Bool
   apply f x = f x
 
@@ -24,6 +28,7 @@ module Api
   discard: (Bool -> Bool) -> Bool -> Bool
   discard f x = x
 
+-- entry
 module main
   main: Int
   main = 0

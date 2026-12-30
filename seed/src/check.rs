@@ -29243,6 +29243,7 @@ include!("check_handler_loop.rs");
 include!("check_result_facts.rs");
 include!("check_list_metrics.rs");
 include!("check_invocation.rs");
+include!("check_invocation_summary.rs");
 include!("check_progress.rs");
 include!("check_producer.rs");
 include!("check_decls.rs");

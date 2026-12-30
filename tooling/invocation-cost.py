@@ -1,14 +1,15 @@
 """Measure checked higher-order call graphs in fresh Stage 3 processes."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import time
-import os
 
 
-SHAPES = ('chain', 'live', 'diamond', 'worker-diamond', 'worker-stuck')
+SHAPES = ('chain', 'live', 'diamond', 'opaque-diamond', 'worker-diamond', 'worker-stuck',
+          'fanout', 'fanout-live')
 
 
 def worker_source(depth, stuck):
@@ -29,12 +30,33 @@ def source(depth, shape):
     if shape in ('worker-diamond', 'worker-stuck'):
         return worker_source(depth, shape == 'worker-stuck')
 
+    if shape in ('fanout', 'fanout-live'):
+        # The same symbol receives exponentially many distinct actual
+        # vectors. The mutation invokes it only at the last leaf.
+        flags = [f"b{i}" for i in range(depth)]
+        params = " ".join(flags)
+        sig = "Bool -> " * depth + "Nat"
+        seed = ["#[diverges]", "spin: Nat -> Nat", "spin n = spin n"]
+        for i in range(depth + 1):
+            rhs = "0"
+            if i == 0 and shape == 'fanout-live':
+                rhs = "".join(f"if {flag} then 0 else " for flag in flags) + "f 0"
+            if i:
+                def call(tag):
+                    xs = flags[:i-1] + [tag] + flags[i:]
+                    return f"step{i-1} f " + " ".join(xs)
+                rhs = f"if b{i-1} then {call('True')} else {call('False')}"
+            seed.extend([f"step{i}: (Nat -> Nat) -> {sig}", f"step{i} f {params} = {rhs}"])
+        seed.extend(["#[deny(undeclared-diverges)]", f"probe: {sig}",
+                     f"probe {params} = step{depth} spin {params}", "main: Int", "main = 0"])
+        return "\n\n".join(seed) + "\n"
+
     # Both branches share a callee. The last definition ignores its
     # already evaluated argument. No recursive edge can cut this diamond.
     pattern = "Nat -> Nat"
     seed = ["#[diverges]", "spin: Nat -> Nat", "spin n = spin n",
             "step0: (Nat -> Nat) -> Bool -> Nat",
-            "step0 f b = " + ("f 0" if shape == 'live' else "0")]
+            "step0 f b = " + {"live": "f 0", "opaque-diamond": "case (b, b) of (x, y) -> 0"}.get(shape, "0")]
     for i in range(1, depth+1):
         call = f"step{i-1} f b"
         rhs = call if shape == 'chain' else f"if b then {call} else {call}"
@@ -63,7 +85,8 @@ def bench(compiler, interfaces, shape, depth, timeout):
                 time.sleep(.005)
         diag = Path(d) / 'out.ll.diagnostics'
         message = diag.read_text() if diag.exists() else ''
-        refusal = {'live': 'undeclared-diverges', 'worker-stuck': 'E-TASK-SHUTDOWN'}.get(shape)
+        refusal = {'live': 'undeclared-diverges', 'fanout-live': 'undeclared-diverges',
+                   'worker-stuck': 'E-TASK-SHUTDOWN'}.get(shape)
         ok = (proc.returncode > 0 and refusal in message
               if refusal else proc.returncode == 0)
         return dict(shape=shape, depth=depth, success=ok, timeout=expired,
@@ -79,6 +102,8 @@ def main():
     parser.add_argument('--depths', type=int, nargs='+', default=[4, 8, 12, 16, 20])
     parser.add_argument('--timeout', type=float, default=30)
     args = parser.parse_args()
+    if min(args.depths) < 1:
+        parser.error('depths must be positive')
     failed = False
     for shape in args.shapes:
         for depth in args.depths:

@@ -1,6 +1,6 @@
 module Bridge
-  import Api (apply, twice, choose, decide, relay, reduce, discard)
-  export apply, twice, choose, decide, relay, reduce, discard
+  import Api (apply, twice, choose, decide, relay, reduce, discard, remote)
+  export apply, twice, choose, decide, relay, reduce, discard, remote
 module Client
   import Bridge as a
   #[diverges]
@@ -20,6 +20,7 @@ module Client
     let mirrored = a/decide (\x -> False) spin y in
     let reordered = a/relay y spin (\x -> False) in
     let folded = a/reduce 0 Nil step in
+    let remote = a/discard a/remote y in
     a/discard spin y
 module main
   main: Int

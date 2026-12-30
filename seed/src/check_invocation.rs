@@ -11,7 +11,13 @@ struct EffectBody {
 #[derive(Clone, Copy)]
 enum Demand<'a> {
     Binding(&'a str),
-    Formal(LocalId),
+    Alias(LocalId, &'a CallbackProbe<'a>, bool),
+}
+
+impl Demand<'_> {
+    fn can_fallback(self) -> bool {
+        !matches!(self, Self::Alias(_, _, false))
+    }
 }
 
 type Shapes = HashMap<LocalId, usize>;
@@ -99,10 +105,14 @@ impl Checker {
     fn latent_value(&self, value: &ECore) -> bool {
         match action_term(value) {
             ECore::Lam { .. } | ECore::Var(_) => true,
-            ECore::Global(id, _) => self
-                .effect_bodies
-                .get(id.as_str())
-                .is_some_and(|d| !d.params.is_empty()),
+            ECore::Global(id, _) => match self.effect_bodies.get(id.as_str()) {
+                Some(d) => !d.params.is_empty(),
+                None => {
+                    use crate::interface::JsonValue::{Arr, Num};
+                    matches!(self.imported_invocations.get(id.as_str()),
+                        Some(Arr(row)) if matches!(row.first(), Some(Num(n)) if *n > 0))
+                }
+            },
             _ => false,
         }
     }
@@ -171,7 +181,9 @@ impl Checker {
         let visit = |v| self.needs_value(v, target, env, active);
         match action_term(t) {
             ECore::Global(id, _) => matches!(target, Demand::Binding(name) if id.as_str() == name),
-            ECore::Var(id) => matches!(target, Demand::Formal(key) if *id == key),
+            ECore::Var(id) => {
+                matches!(target, Demand::Alias(key, _, _) if *id == key)
+            }
             ECore::Let(id, rhs, body) => {
                 let mut next = env.clone();
                 if let Some(tag) = self.action_shape(env, rhs) {
@@ -180,7 +192,16 @@ impl Checker {
                 self.needs_value(body, target, &next, active)
                     || (visit(rhs)
                         && (!self.latent_value(rhs)
-                            || self.needs_value(body, Demand::Formal(*id), &next, active)))
+                            || self.needs_value(
+                                body,
+                                Demand::Alias(
+                                    *id,
+                                    &|tags| self.callback_use(rhs, tags, target, env, active),
+                                    target.can_fallback(),
+                                ),
+                                &next,
+                                active,
+                            )))
             }
             ECore::If(test, yes, no) => {
                 visit(test)
@@ -207,13 +228,26 @@ impl Checker {
             }
             ECore::App(..) => {
                 let (head, args) = result_head(action_term(t));
-                (visit(head) && self.finite_steps(head, &args).is_none())
+                // A direct beta-redex and the same call behind an
+                // apply wrapper must see identical argument predicates.
+                let head_used = match action_term(head) {
+                    ECore::Lam { .. } | ECore::Global(..) | ECore::Var(_)
+                        if !args.is_empty()
+                            && (matches!(action_term(head), ECore::Lam { .. }) || visit(head)) =>
+                    {
+                        let tags: Vec<_> =
+                            args.iter().map(|arg| self.action_shape(env, arg)).collect();
+                        self.callback_use(head, &tags, target, env, active).0
+                    }
+                    _ => visit(head),
+                };
+                (head_used && self.finite_steps(head, &args).is_none())
                     || args.iter().enumerate().any(|(i, a)| {
                         !Self::joined_child(head, &args, i)
                             && !(i == 0 && self.checked_fold(head, &args, target, env, active))
                             && visit(a)
                             && (!self.latent_value(a)
-                                || self.formal_used(head, &args, i, env, active))
+                                || self.formal_used(head, &args, i, env, active, target))
                     })
             }
             other => {
@@ -313,11 +347,48 @@ impl Checker {
         i: usize,
         env: &Shapes,
         active: &[&str],
+        target: Demand<'_>,
     ) -> bool {
-        if let ECore::Lam { params, body } = action_term(head) {
-            return params
-                .get(i)
-                .is_none_or(|id| self.needs_value(body, Demand::Formal(*id), env, active));
+        if matches!(action_term(head), ECore::Lam { .. }) {
+            // Bind every supplied sibling, including those after the
+            // tracked callback. Keep the caller environment for its probe.
+            let mut body = head;
+            let mut known = env.clone();
+            let mut selected = None;
+            let mut offset = 0;
+            while let ECore::Lam {
+                params,
+                body: inner,
+            } = action_term(body)
+            {
+                if params.is_empty() || offset + params.len() > args.len() {
+                    break;
+                }
+                for id in params {
+                    if offset == i {
+                        selected = Some(*id);
+                    }
+                    if let Some(tag) = self.action_shape(env, args[offset]) {
+                        known.insert(*id, tag);
+                    } else {
+                        known.remove(id);
+                    }
+                    offset += 1;
+                }
+                body = inner;
+            }
+            return selected.is_none_or(|id| {
+                self.needs_value(
+                    body,
+                    Demand::Alias(
+                        id,
+                        &|tags| self.callback_use(args[i], tags, target, env, active),
+                        target.can_fallback(),
+                    ),
+                    &known,
+                    active,
+                )
+            });
         }
         let ECore::Global(id, _) = action_term(head) else {
             return true;
@@ -349,34 +420,31 @@ impl Checker {
         {
             return false;
         }
-        let Some(d) = self.effect_bodies.get(name) else {
-            if i != 0 || args.len() != 2 {
-                return true;
-            }
-            let mut seen = HashSet::new();
-            let mut target = name;
-            while seen.insert(target) {
-                match self.imported_invocations.get(target).map(String::as_str) {
-                    Some("unused") => return false,
-                    Some("foldl") => return self.action_shape(env, args[1]) != Some(0),
-                    Some(next) => target = next,
-                    None => break,
-                }
-            }
-            return true;
+        let probe = |pos: usize, tags: &[Option<usize>]| match args.get(pos) {
+            Some(value) => self.callback_use(value, tags, target, env, active),
+            None => (true, None),
         };
-        if active.contains(&name) || !d.members.is_empty() || d.params.len() != args.len() {
+        if active.contains(&name) {
             return true;
         }
-        let next = d
-            .params
+        let mut query = InvocationQuery {
+            fallback: target.can_fallback(),
+            counts: HashMap::new(),
+            checker: self,
+            tracked: i,
+            apply: &probe,
+            active: HashSet::new(),
+            memo: HashMap::new(),
+        };
+        let facts = args
             .iter()
-            .zip(args)
-            .filter_map(|(id, arg)| Some((*id, self.action_shape(env, arg)?)))
+            .enumerate()
+            .map(|(pos, arg)| (Some(pos), self.action_shape(env, arg)))
             .collect();
-        let mut path = active.to_vec();
-        path.push(name);
-        self.needs_value(&d.term, Demand::Formal(d.params[i]), &next, &path)
+        match query.invoke(name, facts) {
+            Ok(answer) => query.escapes(answer),
+            Err(_) => true,
+        }
     }
 }
 

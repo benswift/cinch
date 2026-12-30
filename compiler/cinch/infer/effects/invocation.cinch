@@ -7,7 +7,8 @@ import cinch/core/syntax (
   CLet, CLocal, CMethod, CPConstructor, CPVar, CPWild, CQualifiedUse, CUse,
   CorePattern, CoreTerm, any-runtime-child
 )
-import cinch/effect-contract (omitted)
+import cinch/document (JArr, JNum, Json)
+import cinch/infer/effects/summary (summary-use)
 import cinch/export-type (defining-name)
 import cinch/infer/effects/producer (finite-steps)
 import cinch/infer/termination/arith (unwrap-app)
@@ -23,12 +24,13 @@ export invoked
 
 data Target
   | Binding: String -> Target
-  | Formal: Nat -> Target
+  | Formal: Nat -> (List String -> (Bool, String)) -> Target
 
 data Query = {
-  rules: HashMap String String,
+  rules: HashMap String Json,
   defs: HashMap String CoreDefinition,
   active: List String,
+  fallback: Bool,
   target: Target,
 }
 
@@ -40,7 +42,7 @@ global term = case term of
 
 matches: Target -> CoreTerm -> Bool
 matches target term = case target of
-  Formal id -> case term of
+  Formal id _ -> case term of
     CLocal _ _ key _ _ -> key == id
     _ -> False
   Binding name -> case term of
@@ -74,7 +76,11 @@ delayed q value = case unwrap-app value of
       Some d -> case d.clauses of
         CoreClause _ (_ : _) _ : _ -> True
         _ -> False
-      _ -> False
+      None -> case head of
+        CQualifiedUse _ _ _ _ _ (_ : _) -> False
+        _ -> case hash-map/lookup name q.rules of
+          Some (JArr (JNum arity) _) -> arity > 0
+          _ -> False
   _ -> False
 
 -- The two roles of a callback differ even when its type is homogeneous.
@@ -115,7 +121,7 @@ needs q env term =
   case term of
     CLet _ _ id _ _ rhs body ->
       let next = (id, shape env rhs) : env in
-      needs q next body || (visit rhs && (not (delayed q rhs) || needs (Query q.rules q.defs q.active (Formal id)) next body))
+      needs q next body || (visit rhs && (not (delayed q rhs) || needs (Query q.rules q.defs q.active q.fallback (Formal id (specialize q env rhs))) next body))
     CCase _ _ value arms -> visit value || alternatives q env (shape env value) arms
     CIf _ _ test yes no ->
       visit test || (case shape env test of
@@ -148,43 +154,103 @@ alternatives q env evidence arms = case arms of
 query-call: Query -> List (Nat, String) -> CoreTerm -> Bool
 query-call q env term = case unwrap-app term of
   (head, args) ->
-    let facts = list/map (shape env) args in
-    (needs q env head && not (finite-steps q.defs head args)) || (if checked-fold q env head args then arguments q env head facts 1 (list/drop 1 args)
-      else arguments q env head facts 0 args)
+    let facts = list/map (shape env) args
+        called = case head of
+          CLambda _ _ _ _ -> case specialize q env head facts of (used, _) -> used
+          _ -> if matches q.target head
+            then (case specialize q env head facts of (used, _) -> used)
+            else needs q env head
+    in (called && not (finite-steps q.defs head args)) || (if checked-fold q env head args then arguments q env head args facts 1 (list/drop 1 args)
+      else arguments q env head args facts 0 args)
 
-arguments: Query -> List (Nat, String) -> CoreTerm -> List String -> Nat -> List CoreTerm -> Bool
-arguments q env head facts position args = case args of
+arguments: Query -> List (Nat, String) -> CoreTerm -> List CoreTerm -> List String -> Nat -> List CoreTerm -> Bool
+arguments q env head all-args facts position args = case args of
   [] -> False
   arg : rest ->
-    (needs q env arg && (not (delayed q arg) || consumes q env head position facts))
-      || arguments q env head facts (position + 1) rest
+    (needs q env arg && (not (delayed q arg) || consumes q env head all-args position facts))
+      || arguments q env head all-args facts (position + 1) rest
 
-consumes: Query -> List (Nat, String) -> CoreTerm -> Nat -> List String -> Bool
-consumes q env head position facts =
-  if empty-fold head position facts || skips-continuation head position facts then False else case head of
-    CLambda _ _ (CPVar _ _ id _) body | position == 0 ->
-      needs (Query q.rules q.defs q.active (Formal id)) env body
-    CLambda _ _ (CPWild _ _) _ | position == 0 -> False
+consumes: Query -> List (Nat, String) -> CoreTerm -> List CoreTerm -> Nat -> List String -> Bool
+consumes q env head all-args position facts =
+  let apply = \i tags -> case list/nth i all-args of
+        Some arg -> specialize q env arg tags
+        None -> (True, "")
+      fallback = \d i tags -> demand-in q d i tags (apply position)
+  in if empty-fold head position facts || skips-continuation head position facts then False else case head of
+    CLambda _ _ _ _ -> lambda-consumes q env position facts (apply position) head None
     _ -> case global head of
-      Some name | not (list/elem name q.active) -> case hash-map/lookup name q.defs of
-        Some d -> demand-in q.rules q.defs (name : q.active) d position facts
-        None -> not (omitted q.rules name position facts)
+      Some name | not (list/elem name q.active) -> summary-use q.rules q.defs name position facts apply fallback
       _ -> True
 
-demand-in: HashMap String String -> HashMap String CoreDefinition -> List String -> CoreDefinition -> Nat -> List String -> Bool
-demand-in rules defs active d position facts =
+-- Peel only the supplied binders. A sibling argument may determine
+-- whether the callback can run, whichever binder comes first.
+lambda-consumes: Query -> List (Nat, String) -> Nat -> List String -> (List String -> (Bool, String)) -> CoreTerm -> Option Nat -> Bool
+lambda-consumes q env pos tags apply term selected = case (term, tags) of
+  (CLambda _ _ (CPVar _ _ id _) body, tag : rest) ->
+    lambda-consumes q ((id, tag) : env) (if pos == 0 then 0 else pos - 1) rest apply body (if selected == None && pos == 0 then Some id else selected)
+  (CLambda _ _ (CPWild _ _) body, _ : rest) ->
+    if selected == None && pos == 0 then False else lambda-consumes q env (if pos == 0 then 0 else pos - 1) rest apply body selected
+  _ -> case selected of
+    Some id -> needs (Query q.rules q.defs q.active q.fallback (Formal id apply)) env term
+    None -> True
+
+-- Call through the original closure environment. A normal return fact
+-- may constrain another application, but cannot cover a discarded call.
+specialize: Query -> List (Nat, String) -> CoreTerm -> List String -> (Bool, String)
+specialize q env value tags = case (value, tags) of
+  (CLambda _ _ (CPVar _ _ id _) body, tag : rest) -> lambda-result q ((id, tag) : env) body rest
+  (CLambda _ _ (CPWild _ _) body, _ : rest) -> lambda-result q env body rest
+  (CLocal _ _ id _ _, _) -> case q.target of
+    Formal key apply | id == key -> apply tags
+    _ -> (False, "")
+  _ -> case global value of
+    Some name -> case hash-map/lookup name q.defs of
+      Some d -> case d.clauses of
+        [CoreClause _ pats body] | list/length-nat pats == list/length-nat tags ->
+          (case immediate-return (bind pats tags) body of
+            Some result -> (False, result)
+            None -> (matches q.target value, ""))
+        _ -> (matches q.target value, "")
+      _ -> (matches q.target value, "")
+    None -> (needs q env value, "")
+
+lambda-result: Query -> List (Nat, String) -> CoreTerm -> List String -> (Bool, String)
+lambda-result q env body tags = case tags of
+  [] -> (needs q env body, result-case env body)
+  _ -> case body of
+    CLambda _ _ _ _ -> specialize q env body tags
+    _ -> (needs q env body, "")
+
+demand-in: Query -> CoreDefinition -> Nat -> List String -> (List String -> (Bool, String)) -> Bool
+demand-in q d position facts apply =
   let check = \clause -> case clause of
         CoreClause _ pats body ->
           list/length-nat pats /= list/length-nat facts || (case list/nth position pats of
-            Some (CPVar _ _ id _) -> needs (Query rules defs active (Formal id)) (bind pats facts) body
+            Some (CPVar _ _ id _) -> needs (Query q.rules q.defs (d.name : q.active) False (Formal id apply)) (bind pats facts) body
             Some (CPWild _ _) -> False
             _ -> True)
-  in list/is-empty d.clauses || list/any check d.clauses
+  in not q.fallback || list/elem d.name q.active || list/is-empty d.clauses || list/any check d.clauses
 
-invoked: HashMap String String -> HashMap String CoreDefinition -> CoreDefinition -> String -> Bool
+-- A named callback may itself be the edge being checked. Eliminate
+-- that edge only on a path made entirely of inert terms. The ordinary
+-- conditional result judgment would not justify dropping the call.
+immediate-return: List (Nat, String) -> CoreTerm -> Option String
+immediate-return env body = case body of
+  CIf _ _ test yes no -> case immediate-return env test of
+    Some "True" -> immediate-return env yes
+    Some "False" -> immediate-return env no
+    _ -> None
+  CLocal _ _ id _ _ -> list/lookup id env
+  CUnit _ _ -> Some ""
+  CInt _ _ _ -> Some ""
+  _ -> case spec-ctor-head-symbol body of
+    Some symbol -> Some (defining-name symbol)
+    None -> None
+
+invoked: HashMap String Json -> HashMap String CoreDefinition -> CoreDefinition -> String -> Bool
 invoked rules defs d target =
   list/any (\clause -> case clause of
-    CoreClause _ _ body -> needs (Query rules defs [d.name] (Binding target)) [] body) d.clauses
+    CoreClause _ _ body -> needs (Query rules defs [d.name] True (Binding target)) [] body) d.clauses
 
 -- Postconditions concern a result only when evaluation returns. They do
 -- not discharge evaluation of the condition, let RHS or constructor fields.
