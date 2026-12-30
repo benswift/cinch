@@ -26,6 +26,7 @@ import cinch/nominal (
 )
 import cinch/parse/type (parse-scheme)
 import cinch/report (Diagnostic)
+import data/array as array
 import data/bool as bool
 import data/hash-map as hash-map
 import data/list as list
@@ -34,7 +35,7 @@ import data/string as string
 import algebra/semigroup
 import cinch/document
 import data/hash-map (HashMap, empty)
-import data/list (any, concat-map, elem, filter, filter-map, foldr, length-nat, map, sort-by)
+import data/list (any, concat-map, elem, filter, filter-map, foldr, length-nat, map, reverse, sort-by)
 import data/nat (from-int)
 import text/lex/token (Span)
 import text/parse (Failed, Outcome, Parsed)
@@ -418,36 +419,96 @@ effect-needed refs kind metadata =
     (JStr "effect", JStr identity) -> operation-used refs (nominal-owner identity) (field "fields" metadata)
     _ -> False
 
--- Prefix rows originate in NativeMutation's actual additions. A retained
--- deferred header becomes an extension only at its actual activation below.
-materialize-external-origins: Bool -> HashMap String Bool -> HashMap String (list/List String) -> Nat -> list/List Decl -> (list/List Decl, list/List Decl, list/List Diagnostic)
-materialize-external-origins native references seen fresh ds = case ds of
-  [] -> ([], [], [])
+data MatPlanItem
+  | MatKeep: Bool -> Decl -> MatPlanItem
+  | MatParse: Bool -> Span -> String -> String -> Json -> MatPlanItem
+
+data MatParseItem
+  | MatParseItem: Span -> String -> String -> Json -> MatParseItem
+
+chunk-mat-items: forall a. Nat -> Nat -> list/List a -> list/List a -> list/List (list/List a) -> list/List (list/List a)
+chunk-mat-items width remaining items group acc = case items of
+  [] -> case group of
+    [] -> reverse acc
+    _ -> reverse (reverse group : acc)
+  first : rest ->
+    if remaining <= 1 then chunk-mat-items width width rest [] (reverse (first : group) : acc)
+    else chunk-mat-items width (remaining - 1) rest (first : group) acc
+
+prepend-all-rev: forall a. list/List a -> list/List a -> list/List a
+prepend-all-rev items acc = case items of
+  [] -> acc
+  first : rest -> prepend-all-rev rest (first : acc)
+
+flatten-mat-chunks: forall a. list/List (list/List a) -> list/List a -> list/List a
+flatten-mat-chunks chunks acc = case chunks of
+  [] -> reverse acc
+  first : rest -> flatten-mat-chunks rest (prepend-all-rev first acc)
+
+plan-materialize-externals: Bool -> HashMap String Bool -> HashMap String (list/List String) -> Nat -> list/List Decl -> list/List MatPlanItem -> list/List MatParseItem -> Nat -> (list/List MatPlanItem, list/List MatParseItem, Nat)
+plan-materialize-externals native references seen fresh ds plan-rev parse-rev parse-count = case ds of
+  [] -> (reverse plan-rev, reverse parse-rev, parse-count)
   original : rest ->
     let d = if native then restore-external original else original in
     let next = if fresh == 0 then 0 else fresh - 1 in
+    let is-fresh = fresh /= 0 in
     let restored = case original of DExternal sp name "native-deferred" syntax metadata -> native; other -> False in
     case d of
       DExternal s name kind scheme metadata ->
-        if kind == "native-contract" then native-materialized-output (fresh /= 0) d [] (materialize-external-origins native references seen next rest)
-        else if seen-entry name kind seen then materialize-external-origins native references seen next rest
+        if kind == "native-contract" then
+          plan-materialize-externals native references seen next rest (MatKeep is-fresh d : plan-rev) parse-rev parse-count
+        else if seen-entry name kind seen then
+          plan-materialize-externals native references seen next rest plan-rev parse-rev parse-count
         else if bool/not (referenced name references || effect-needed references kind metadata) then
-          if native then native-materialized-output (fresh /= 0) (defer-external d) [] (materialize-external-origins native references seen next rest)
-          else materialize-external-origins native references seen next rest
+          if native then
+            plan-materialize-externals native references seen next rest (MatKeep is-fresh (defer-external d) : plan-rev) parse-rev parse-count
+          else
+            plan-materialize-externals native references seen next rest plan-rev parse-rev parse-count
         else if kind == "stage-primitive" && (name == global-stage-str-nat || name == global-stage-str-append || name == global-stage-nat-str || name == global-stage-str-len) then
-          native-materialized-output (fresh /= 0 || restored) d [] (materialize-external-origins native references (seen-add name kind seen) next rest)
+          plan-materialize-externals native references (seen-add name kind seen) next rest (MatKeep (is-fresh || restored) d : plan-rev) parse-rev parse-count
         else if kind == "stage-primitive" && (name == global-stage-name-operation || name == global-stage-name-to-sym-operation || name == global-stage-rename-operation || name == global-stage-reify-type-operation || name == global-stage-parse-declarations-operation || name == global-stage-append-declarations-operation || name == global-stage-empty-declarations-operation)
           && (case (scheme, metadata) of (Some syntax, JNull) -> True; other -> False) then
           -- Preserve syntax, not authority: Infer checks the real local
           -- quotation descriptors and the complete closed signature.
-          native-materialized-output (fresh /= 0 || restored) d [] (materialize-external-origins native references (seen-add name kind seen) next rest)
-        else case external-type s name kind metadata of
-          (ty, errors) -> native-materialized-output (fresh /= 0 || restored) (DExternal s name kind ty metadata) errors
-            (materialize-external-origins native references (seen-add name kind seen) next rest)
-      other -> native-materialized-output (fresh /= 0) d [] (materialize-external-origins native references seen next rest)
-native-materialized-output: Bool -> Decl -> list/List Diagnostic -> (list/List Decl, list/List Decl, list/List Diagnostic) -> (list/List Decl, list/List Decl, list/List Diagnostic)
-native-materialized-output fresh declaration errors remaining = case remaining of
-  (rest, extension, more) -> (declaration : rest, if fresh then declaration : extension else extension, errors <> more)
+          plan-materialize-externals native references (seen-add name kind seen) next rest (MatKeep (is-fresh || restored) d : plan-rev) parse-rev parse-count
+        else
+          plan-materialize-externals native references (seen-add name kind seen) next rest
+            (MatParse (is-fresh || restored) s name kind metadata : plan-rev)
+            (MatParseItem s name kind metadata : parse-rev)
+            (parse-count + 1)
+      other ->
+        plan-materialize-externals native references seen next rest (MatKeep is-fresh d : plan-rev) parse-rev parse-count
+
+splice-materialize-plan: list/List MatPlanItem -> list/List (Option TypeExpr, list/List Diagnostic) -> list/List Decl -> list/List Decl -> list/List Diagnostic -> (list/List Decl, list/List Decl, list/List Diagnostic)
+splice-materialize-plan plan parsed mat-rev ext-rev errs-rev = case plan of
+  [] -> (reverse mat-rev, reverse ext-rev, reverse errs-rev)
+  MatKeep is-fresh decl : rest ->
+    splice-materialize-plan rest parsed (decl : mat-rev) (if is-fresh then decl : ext-rev else ext-rev) errs-rev
+  MatParse is-fresh s name kind metadata : rest -> case parsed of
+    (ty, errors) : more-parsed ->
+      let decl = DExternal s name kind ty metadata in
+      splice-materialize-plan rest more-parsed (decl : mat-rev) (if is-fresh then decl : ext-rev else ext-rev) (prepend-all-rev errors errs-rev)
+    [] -> splice-materialize-plan rest [] mat-rev ext-rev errs-rev
+
+parse-one-mat: MatParseItem -> (Option TypeExpr, list/List Diagnostic)
+parse-one-mat item = case item of
+  MatParseItem s name kind metadata -> external-type s name kind metadata
+
+parse-mat-items: Nat -> list/List MatParseItem -> list/List (Option TypeExpr, list/List Diagnostic)
+parse-mat-items parse-count parse-items =
+  if parse-count < 24 then map parse-one-mat parse-items
+  else
+    let width = if parse-count >= 192 then 12 else 8
+        chunks = chunk-mat-items width width parse-items [] []
+        parts = parMap (\batch -> map parse-one-mat batch) chunks
+    in flatten-mat-chunks parts []
+
+-- Prefix rows originate in NativeMutation's actual additions. A retained
+-- deferred header becomes an extension only at its actual activation below.
+materialize-external-origins: Bool -> HashMap String Bool -> HashMap String (list/List String) -> Nat -> list/List Decl -> (list/List Decl, list/List Decl, list/List Diagnostic)
+materialize-external-origins native references seen fresh ds =
+  let (plan, parse-items, parse-count) = plan-materialize-externals native references seen fresh ds [] [] 0
+  in splice-materialize-plan plan (parse-mat-items parse-count parse-items) [] [] []
 
 -- The materialized set is a table by name whose value is the kinds the
 -- name was materialized as: an identity carries one kind, and the pair

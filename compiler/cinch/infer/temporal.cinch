@@ -109,7 +109,7 @@ import cinch/infer/alloc (
   DataGraph, add-families, cache-body-context, checked-data, checked-data-declaration,
   closed-conditional-scheme, collect-source-classes, conditional-precondition, data-graph,
   env-body-bindings, extend-external-families, families-of, imported-families, register-with-verify,
-  registration-index, source-class-kinds, source-default-definitions
+  register-with-verify-parallel, registration-index, source-class-kinds, source-default-definitions
 )
 import cinch/infer/bisim (index-record-scopes)
 import cinch/infer/body (
@@ -317,7 +317,7 @@ source-check-declarations tuning imports classes families all declarations prepa
       let base = source-plan-base plan in
       let kinds = retain-quotation-sources body-declarations (run.run-kinds) in
       let graph = data-graph all in
-      let (values, registered) = register-with-verify vcfg graph rows classes kinds base (run.run-bindings) (run.run-store) in
+      let (values, registered) = register-with-verify-parallel (tuning.workers > 1) vcfg graph rows classes kinds base (run.run-bindings) (run.run-store) in
       let (ordinary, imported) = register-implicit-instances transitions classes kinds base values None registered in
       let (conditional, conditional-store) = register-conditional-instances transitions rows classes kinds base ordinary imported in
       let bv = MkBvContext (tuning.word-size) spec-defs (collect-spec-record-defs (tuning.word-size) kinds all) (tuning.proof-cache) in

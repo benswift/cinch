@@ -18,8 +18,7 @@
 
 import algebra/semigroup
 import cinch/soa/index (
-  ExtraPool, ExtraRange, extra-empty, extra-push-all, nat-to-u64-clamped,
-  u64-to-nat-clamped
+  ExtraPool, ExtraRange, extra-empty, extra-push-all, nat-to-u64-clamped
 )
 import cinch/soa/storable (
   ArenaIndex, ColBuilder, DenseCol, PackedCol, Proxy, Storable, cbuild-get-or-keep, cbuild-push,
@@ -51,13 +50,12 @@ import cinch/type/syntax (
 )
 import data/bool as bool
 import data/hash (Hash, hash)
-import data/hash-map (HashMap, empty, insert-nat, lookup-nat)
 import data/list (Cons, List, Nil, reverse)
 import data/machine (
   bit-and-u16, bit-and-u64, bit-or-u16, bit-or-u64, bit-xor-u64, eq-u16, eq-u32, eq-u64, eq-u8,
-  ge-u32, gt-u32, le-u32, lt-u32, lt-u64, ne-u16, ne-u32, u16-to-u64, u32-to-u64, u8-to-u64,
-  wrapping-add-i64, wrapping-add-u32, wrapping-add-u64, wrapping-mul-u64, wrapping-shl-u64,
-  wrapping-shr-u64, wrapping-sub-u64, wrapping-u64-to-u32
+  ge-u32, gt-u32, gt-u64, le-i64, le-u32, lt-i64, lt-u32, lt-u64, ne-u16, ne-u32, u16-to-u64,
+  u32-to-u64, u8-to-u64, wrapping-add-i64, wrapping-add-u32, wrapping-add-u64, wrapping-mul-u64,
+  wrapping-shl-u64, wrapping-shr-u64, wrapping-sub-u64, wrapping-u64-to-u32
 )
 import data/option (None, Option, Some)
 import data/string (from-u64)
@@ -272,6 +270,157 @@ instance Storable_TypeRow: Storable TypeRow
     in u5
 
 -- ------------------------------------------------------------------
+-- Unboxed U64-keyed AVL dedup table (zero Nat conversions, inline single-slot)
+-- ------------------------------------------------------------------
+
+data TypeDedup
+  | TDTip: TypeDedup
+  | TDBin1: I64 -> U64 -> U32 -> TypeDedup -> TypeDedup -> TypeDedup
+  | TDBinMany: I64 -> U64 -> List U32 -> TypeDedup -> TypeDedup -> TypeDedup
+
+data TypeDedupSlot
+  | TDNone: TypeDedupSlot
+  | TDOne: U32 -> TypeDedupSlot
+  | TDMany: List U32 -> TypeDedupSlot
+
+tdedup-height: TypeDedup -> I64
+tdedup-height t = case t of
+  TDTip -> 0
+  TDBin1 h _ _ _ _ -> h
+  TDBinMany h _ _ _ _ -> h
+
+tdedup-bin1: U64 -> U32 -> TypeDedup -> TypeDedup -> TypeDedup
+tdedup-bin1 d s l r =
+  let hl = tdedup-height l
+      hr = tdedup-height r
+      h = wrapping-add-i64 1 (if lt-i64 hl hr then hr else hl)
+  in TDBin1 h d s l r
+
+tdedup-bin-many: U64 -> List U32 -> TypeDedup -> TypeDedup -> TypeDedup
+tdedup-bin-many d b l r =
+  let hl = tdedup-height l
+      hr = tdedup-height r
+      h = wrapping-add-i64 1 (if lt-i64 hl hr then hr else hl)
+  in TDBinMany h d b l r
+
+tdedup-rotate-right1: U64 -> U32 -> TypeDedup -> TypeDedup -> TypeDedup
+tdedup-rotate-right1 d s l r = case l of
+  TDTip -> tdedup-bin1 d s l r
+  TDBin1 _ d2 s2 ll lr ->
+    if le-i64 (tdedup-height lr) (tdedup-height ll) then
+      tdedup-bin1 d2 s2 ll (tdedup-bin1 d s lr r)
+    else case lr of
+      TDTip -> tdedup-bin1 d s l r
+      TDBin1 _ d3 s3 lrl lrr -> tdedup-bin1 d3 s3 (tdedup-bin1 d2 s2 ll lrl) (tdedup-bin1 d s lrr r)
+      TDBinMany _ d3 b3 lrl lrr -> tdedup-bin-many d3 b3 (tdedup-bin1 d2 s2 ll lrl) (tdedup-bin1 d s lrr r)
+  TDBinMany _ d2 b2 ll lr ->
+    if le-i64 (tdedup-height lr) (tdedup-height ll) then
+      tdedup-bin-many d2 b2 ll (tdedup-bin1 d s lr r)
+    else case lr of
+      TDTip -> tdedup-bin1 d s l r
+      TDBin1 _ d3 s3 lrl lrr -> tdedup-bin1 d3 s3 (tdedup-bin-many d2 b2 ll lrl) (tdedup-bin1 d s lrr r)
+      TDBinMany _ d3 b3 lrl lrr -> tdedup-bin-many d3 b3 (tdedup-bin-many d2 b2 ll lrl) (tdedup-bin1 d s lrr r)
+
+tdedup-rotate-left1: U64 -> U32 -> TypeDedup -> TypeDedup -> TypeDedup
+tdedup-rotate-left1 d s l r = case r of
+  TDTip -> tdedup-bin1 d s l r
+  TDBin1 _ d2 s2 rl rr ->
+    if le-i64 (tdedup-height rl) (tdedup-height rr) then
+      tdedup-bin1 d2 s2 (tdedup-bin1 d s l rl) rr
+    else case rl of
+      TDTip -> tdedup-bin1 d s l r
+      TDBin1 _ d3 s3 rll rlr -> tdedup-bin1 d3 s3 (tdedup-bin1 d s l rll) (tdedup-bin1 d2 s2 rlr rr)
+      TDBinMany _ d3 b3 rll rlr -> tdedup-bin-many d3 b3 (tdedup-bin1 d s l rll) (tdedup-bin1 d2 s2 rlr rr)
+  TDBinMany _ d2 b2 rl rr ->
+    if le-i64 (tdedup-height rl) (tdedup-height rr) then
+      tdedup-bin-many d2 b2 (tdedup-bin1 d s l rl) rr
+    else case rl of
+      TDTip -> tdedup-bin1 d s l r
+      TDBin1 _ d3 s3 rll rlr -> tdedup-bin1 d3 s3 (tdedup-bin1 d s l rll) (tdedup-bin-many d2 b2 rlr rr)
+      TDBinMany _ d3 b3 rll rlr -> tdedup-bin-many d3 b3 (tdedup-bin1 d s l rll) (tdedup-bin-many d2 b2 rlr rr)
+
+tdedup-rotate-right-many: U64 -> List U32 -> TypeDedup -> TypeDedup -> TypeDedup
+tdedup-rotate-right-many d b l r = case l of
+  TDTip -> tdedup-bin-many d b l r
+  TDBin1 _ d2 s2 ll lr ->
+    if le-i64 (tdedup-height lr) (tdedup-height ll) then
+      tdedup-bin1 d2 s2 ll (tdedup-bin-many d b lr r)
+    else case lr of
+      TDTip -> tdedup-bin-many d b l r
+      TDBin1 _ d3 s3 lrl lrr -> tdedup-bin1 d3 s3 (tdedup-bin1 d2 s2 ll lrl) (tdedup-bin-many d b lrr r)
+      TDBinMany _ d3 b3 lrl lrr -> tdedup-bin-many d3 b3 (tdedup-bin1 d2 s2 ll lrl) (tdedup-bin-many d b lrr r)
+  TDBinMany _ d2 b2 ll lr ->
+    if le-i64 (tdedup-height lr) (tdedup-height ll) then
+      tdedup-bin-many d2 b2 ll (tdedup-bin-many d b lr r)
+    else case lr of
+      TDTip -> tdedup-bin-many d b l r
+      TDBin1 _ d3 s3 lrl lrr -> tdedup-bin1 d3 s3 (tdedup-bin-many d2 b2 ll lrl) (tdedup-bin-many d b lrr r)
+      TDBinMany _ d3 b3 lrl lrr -> tdedup-bin-many d3 b3 (tdedup-bin-many d2 b2 ll lrl) (tdedup-bin-many d b lrr r)
+
+tdedup-rotate-left-many: U64 -> List U32 -> TypeDedup -> TypeDedup -> TypeDedup
+tdedup-rotate-left-many d b l r = case r of
+  TDTip -> tdedup-bin-many d b l r
+  TDBin1 _ d2 s2 rl rr ->
+    if le-i64 (tdedup-height rl) (tdedup-height rr) then
+      tdedup-bin1 d2 s2 (tdedup-bin-many d b l rl) rr
+    else case rl of
+      TDTip -> tdedup-bin-many d b l r
+      TDBin1 _ d3 s3 rll rlr -> tdedup-bin1 d3 s3 (tdedup-bin-many d b l rll) (tdedup-bin1 d2 s2 rlr rr)
+      TDBinMany _ d3 b3 rll rlr -> tdedup-bin-many d3 b3 (tdedup-bin-many d b l rll) (tdedup-bin1 d2 s2 rlr rr)
+  TDBinMany _ d2 b2 rl rr ->
+    if le-i64 (tdedup-height rl) (tdedup-height rr) then
+      tdedup-bin-many d2 b2 (tdedup-bin-many d b l rl) rr
+    else case rl of
+      TDTip -> tdedup-bin-many d b l r
+      TDBin1 _ d3 s3 rll rlr -> tdedup-bin1 d3 s3 (tdedup-bin-many d b l rll) (tdedup-bin-many d2 b2 rlr rr)
+      TDBinMany _ d3 b3 rll rlr -> tdedup-bin-many d3 b3 (tdedup-bin-many d b l rll) (tdedup-bin-many d2 b2 rlr rr)
+
+tdedup-balance-many: U64 -> List U32 -> TypeDedup -> TypeDedup -> TypeDedup
+tdedup-balance-many d b l r =
+  let hl = tdedup-height l
+      hr = tdedup-height r
+  in if lt-i64 (wrapping-add-i64 hr 1) hl then tdedup-rotate-right-many d b l r
+  else if lt-i64 (wrapping-add-i64 hl 1) hr then tdedup-rotate-left-many d b l r
+  else
+    let h = wrapping-add-i64 1 (if lt-i64 hl hr then hr else hl)
+    in TDBinMany h d b l r
+
+tdedup-lookup: U64 -> TypeDedup -> TypeDedupSlot
+tdedup-lookup d t = case t of
+  TDTip -> TDNone
+  TDBin1 _ d2 s2 l r ->
+    if lt-u64 d d2 then tdedup-lookup d l
+    else if gt-u64 d d2 then tdedup-lookup d r
+    else TDOne s2
+  TDBinMany _ d2 b l r ->
+    if lt-u64 d d2 then tdedup-lookup d l
+    else if gt-u64 d d2 then tdedup-lookup d r
+    else TDMany b
+
+tdedup-insert: U64 -> U32 -> TypeDedup -> TypeDedup
+tdedup-insert d s t = case t of
+  TDTip -> TDBin1 1 d s TDTip TDTip
+  TDBin1 h d2 s2 l r ->
+    if lt-u64 d d2 then
+      let l1 = tdedup-insert d s l
+          hl = tdedup-height l1
+          hr = tdedup-height r
+      in if lt-i64 (wrapping-add-i64 hr 1) hl then tdedup-rotate-right1 d2 s2 l1 r
+      else TDBin1 (wrapping-add-i64 1 (if lt-i64 hl hr then hr else hl)) d2 s2 l1 r
+    else if gt-u64 d d2 then
+      let r1 = tdedup-insert d s r
+          hl = tdedup-height l
+          hr = tdedup-height r1
+      in if lt-i64 (wrapping-add-i64 hl 1) hr then tdedup-rotate-left1 d2 s2 l r1
+      else TDBin1 (wrapping-add-i64 1 (if lt-i64 hl hr then hr else hl)) d2 s2 l r1
+    else if eq-u32 s s2 then t
+    else TDBinMany h d2 (Cons s (Cons s2 Nil)) l r
+  TDBinMany h d2 b l r ->
+    if lt-u64 d d2 then tdedup-balance-many d2 b (tdedup-insert d s l) r
+    else if gt-u64 d d2 then tdedup-balance-many d2 b l (tdedup-insert d s r)
+    else TDBinMany h d2 (Cons s b) l r
+
+-- ------------------------------------------------------------------
 -- TypePool & Builtin Pre-Seeding (`TypeId 0 .. 22`)
 -- ------------------------------------------------------------------
 
@@ -279,7 +428,7 @@ data TypePool = {
   tpool-rows: PackedCol TypeId TypeRow,
   tpool-heads: PackedCol TypeId U32,
   tpool-extra: ExtraPool,
-  tpool-dedup: HashMap Nat (List U32),
+  tpool-dedup: TypeDedup,
 }
 
 flg-storage-leaf: U16
@@ -384,19 +533,24 @@ find-matching-row rows cands tag rep flags a b = case cands of
         else find-matching-row rows rest tag rep flags a b
       None -> find-matching-row rows rest tag rep flags a b
 
-type-pool-lookup-existing: TypePool -> Nat -> U8 -> U8 -> U16 -> U32 -> U32 -> Option TypeId
-type-pool-lookup-existing pool hkey tag rep flags a b = case pool of
+type-pool-lookup-existing: TypePool -> U64 -> U8 -> U8 -> U16 -> U32 -> U32 -> Option TypeId
+type-pool-lookup-existing pool h64 tag rep flags a b = case pool of
   TypePool rows _ _ dedup ->
-    let bucket = (case lookup-nat hkey dedup of Some xs -> xs; None -> Nil)
-    in case find-matching-row rows bucket tag rep flags a b of
-      Some slot -> Some (TypeId slot)
-      None -> None
+    case tdedup-lookup h64 dedup of
+      TDNone -> None
+      TDOne slot ->
+        case pcol-get rows (TypeId slot) of
+          Some r -> if type-row-eq-key r tag rep flags a b then Some (TypeId slot) else None
+          None -> None
+      TDMany bucket ->
+        case find-matching-row rows bucket tag rep flags a b of
+          Some slot -> Some (TypeId slot)
+          None -> None
 
-type-pool-push-new-row: TypePool -> U64 -> Nat -> U8 -> U8 -> U16 -> U32 -> U32 -> U32 -> TypePool
-type-pool-push-new-row pool h64 hkey tag rep flags a b head-sym = case pool of
+type-pool-push-new-row: TypePool -> U64 -> U8 -> U8 -> U16 -> U32 -> U32 -> U32 -> TypePool
+type-pool-push-new-row pool h64 tag rep flags a b head-sym = case pool of
   TypePool rows heads extra dedup ->
     let
-      bucket = (case lookup-nat hkey dedup of Some xs -> xs; None -> Nil)
       row = TypeRow {
         trow-tag = tag,
         trow-rep = rep,
@@ -407,20 +561,18 @@ type-pool-push-new-row pool h64 hkey tag rep flags a b head-sym = case pool of
       }
       (rows1, tid) = pcol-push rows row
       (heads1, _) = pcol-push heads head-sym
-      dedup1 = insert-nat hkey (Cons (type-id-raw tid) bucket) dedup
+      dedup1 = tdedup-insert h64 (type-id-raw tid) dedup
     in TypePool { tpool-rows = rows1, tpool-heads = heads1, tpool-extra = extra, tpool-dedup = dedup1 }
 
 type-pool-intern-row-with-head: TypePool -> U8 -> U8 -> U16 -> U32 -> U32 -> U32 -> (TypePool, TypeId)
 type-pool-intern-row-with-head pool tag rep flags a b head-sym =
-  let
-    h64 = hash-type-key tag rep flags a b
-    hkey = u64-to-nat-clamped h64
-  in case type-pool-lookup-existing pool hkey tag rep flags a b of
+  let h64 = hash-type-key tag rep flags a b
+  in case type-pool-lookup-existing pool h64 tag rep flags a b of
     Some existing -> (pool, existing)
     None ->
       let
         tid = TypeId (wrapping-u64-to-u32 (type-pool-len pool))
-        pool1 = type-pool-push-new-row pool h64 hkey tag rep flags a b head-sym
+        pool1 = type-pool-push-new-row pool h64 tag rep flags a b head-sym
       in (pool1, tid)
 
 type-pool-intern-row: TypePool -> U8 -> U8 -> U16 -> U32 -> U32 -> (TypePool, TypeId)
@@ -486,7 +638,7 @@ is-closure-usage-wrapper head = case head of
 -- ANF owns both columns until publication. Keep the builder linear even
 -- across reads so intermediate references cannot cause full-column COW.
 data %1 TypeBuilder
-  | TypeBuilder: ColBuilder TypeId TypeRow -> ColBuilder TypeId U32 -> ExtraPool -> HashMap Nat (List U32) -> TypeBuilder
+  | TypeBuilder: ColBuilder TypeId TypeRow -> ColBuilder TypeId U32 -> ExtraPool -> TypeDedup -> TypeBuilder
 
 type-builder-with-capacity: U64 -> TypeBuilder
 type-builder-with-capacity cap =
@@ -494,7 +646,7 @@ type-builder-with-capacity cap =
     actual = if lt-u64 cap 32 then (32: U64) else cap
     rows = cbuild-push-only (cbuild-with-capacity actual) error-type-row
     heads = cbuild-push-only (cbuild-with-capacity actual) sym-raw-none
-    initial = TypeBuilder rows heads extra-empty (insert-nat 1 (Cons 0 Nil) empty)
+    initial = TypeBuilder rows heads extra-empty (TDBin1 1 1 0 TDTip TDTip)
   in seed-type-builder initial builtin-type-specs
 
 seed-type-builder: TypeBuilder %1 -> List (U32, U8, U16) -> TypeBuilder
@@ -543,18 +695,34 @@ builder-intern-row-with-head builder tag rep flags a b head = case builder of
   TypeBuilder rows heads extra dedup ->
     let
       h64 = hash-type-key tag rep flags a b
-      hkey = u64-to-nat-clamped h64
-      bucket = (case lookup-nat hkey dedup of Some xs -> xs; None -> Nil)
       row = TypeRow tag rep flags a b (wrapping-u64-to-u32 h64)
-      (checked, found) = builder-find-row rows bucket row
-    in case found of
-      Some tid -> (TypeBuilder checked heads extra dedup, tid)
-      None ->
+    in case tdedup-lookup h64 dedup of
+      TDNone ->
         let
-          (next, tid) = cbuild-push checked row
+          (next, tid) = cbuild-push rows row
           heads1 = cbuild-push-only heads head
-          index = insert-nat hkey (Cons (type-id-raw tid) bucket) dedup
+          index = tdedup-insert h64 (type-id-raw tid) dedup
         in (TypeBuilder next heads1 extra index, tid)
+      TDOne slot ->
+        let (checked, existing) = cbuild-get-or-keep error-type-row rows (TypeId slot)
+        in if type-row-eq-key existing tag rep flags a b then
+          (TypeBuilder checked heads extra dedup, TypeId slot)
+        else
+          let
+            (next, tid) = cbuild-push checked row
+            heads1 = cbuild-push-only heads head
+            index = tdedup-insert h64 (type-id-raw tid) dedup
+          in (TypeBuilder next heads1 extra index, tid)
+      TDMany bucket ->
+        let (checked, found) = builder-find-row rows bucket row
+        in case found of
+          Some tid -> (TypeBuilder checked heads extra dedup, tid)
+          None ->
+            let
+              (next, tid) = cbuild-push checked row
+              heads1 = cbuild-push-only heads head
+              index = tdedup-insert h64 (type-id-raw tid) dedup
+            in (TypeBuilder next heads1 extra index, tid)
 
 builder-intern-row: TypeBuilder %1 -> U8 -> U8 -> U16 -> U32 -> U32 -> (TypeBuilder, TypeId)
 builder-intern-row builder tag rep flags a b =
