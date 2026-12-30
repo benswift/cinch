@@ -1443,6 +1443,113 @@ fn pin_pool_enabled() -> bool {
     }
 }
 
+/// Fast open-addressing power-of-2 pointer set (linear probing, `0` = empty)
+/// with a 64-bit 2-bit Bloom filter so misses in [`cinch_pin_graph`] exit in
+/// ~1-2 instructions without touching the backing table or SipHash.
+struct PtrSet {
+    bloom: u64,
+    slots: Vec<usize>,
+    len: usize,
+}
+
+impl PtrSet {
+    const INITIAL_CAP: usize = 256;
+
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            bloom: 0,
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline(always)]
+    fn mix(addr: usize) -> u64 {
+        ((addr as u64) >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    #[inline(always)]
+    fn bloom_bits(h: u64) -> u64 {
+        (1u64 << (h >> 58)) | (1u64 << ((h >> 52) & 63))
+    }
+
+    #[inline(always)]
+    fn contains(&self, addr: usize) -> bool {
+        if self.len == 0 {
+            return false;
+        }
+        let h = Self::mix(addr);
+        let b = Self::bloom_bits(h);
+        if (self.bloom & b) != b {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = (h >> 32) as usize & mask;
+        loop {
+            let s = unsafe { *self.slots.get_unchecked(i) };
+            if s == addr {
+                return true;
+            }
+            if s == 0 {
+                return false;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            Self::INITIAL_CAP
+        } else {
+            self.slots.len() * 2
+        };
+        let mut next = vec![0usize; new_cap];
+        let mask = new_cap - 1;
+        for &addr in &self.slots {
+            if addr != 0 {
+                let mut i = (Self::mix(addr) >> 32) as usize & mask;
+                while next[i] != 0 {
+                    i = (i + 1) & mask;
+                }
+                next[i] = addr;
+            }
+        }
+        self.slots = next;
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, addr: usize) -> bool {
+        debug_assert_ne!(addr, 0);
+        if (self.len + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let h = Self::mix(addr);
+        let mask = self.slots.len() - 1;
+        let mut i = (h >> 32) as usize & mask;
+        loop {
+            let slot = unsafe { self.slots.get_unchecked_mut(i) };
+            if *slot == addr {
+                return false;
+            }
+            if *slot == 0 {
+                *slot = addr;
+                self.len += 1;
+                self.bloom |= Self::bloom_bits(h);
+                return true;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+}
+
 /// Session- or request-scoped owner of immutable heap graphs pinned to `RC_IMMORTAL` (`0`).
 ///
 /// Pinned blocks become zero-write no-ops for `cinch_dup`, `cinch_drop`, and
@@ -1461,7 +1568,10 @@ struct PinPool {
     /// Optional set of caller-owned mortal block addresses (e.g. `TargetProfile`,
     /// `CompileTuning`, `ServeObjectRequest`) that must NEVER be pinned into a
     /// shorter-lived per-request pool; treated identically to non-pinnable kinds.
-    protected: std::collections::HashSet<usize>,
+    protected: PtrSet,
+    /// Reusable DFS worklist across [`cinch_pin_pool_protect`] and
+    /// [`cinch_pin_graph`] calls to avoid per-call scratch Vec alloc/free.
+    worklist: Vec<(*mut u8, u64)>,
 }
 
 #[inline]
@@ -1541,7 +1651,8 @@ pub unsafe extern "C" fn cinch_pin_pool_new(cap_hint: i64) -> i64 {
     let pool = Box::new(PinPool {
         blocks: Vec::with_capacity(cap),
         unpinned_refs: Vec::new(),
-        protected: std::collections::HashSet::new(),
+        protected: PtrSet::new(),
+        worklist: Vec::new(),
     });
     encode_pin_pool(Box::into_raw(pool))
 }
@@ -1585,13 +1696,13 @@ pub unsafe extern "C" fn cinch_pin_pool_protect(pool: i64, root: i64) -> i64 {
     }
     let pool = unsafe { &mut *pool_ptr };
     let debug = crate::heap::rc_debug();
-    let mut worklist: Vec<(*const u8, u64)> = Vec::new();
+    pool.worklist.clear();
     let mut count: i64 = 0;
 
     #[inline(always)]
     unsafe fn mark_protected(
-        pool: &mut PinPool,
-        worklist: &mut Vec<(*const u8, u64)>,
+        protected: &mut PtrSet,
+        worklist: &mut Vec<(*mut u8, u64)>,
         count: &mut i64,
         word: i64,
         debug: bool,
@@ -1600,7 +1711,7 @@ pub unsafe extern "C" fn cinch_pin_pool_protect(pool: i64, root: i64) -> i64 {
             return;
         }
         let raw = untag_block(word);
-        let p = raw as usize as *const u8;
+        let p = raw as usize as *mut u8;
         let h = unsafe { block::read_header(p) };
         if debug {
             check(raw, h);
@@ -1611,23 +1722,29 @@ pub unsafe extern "C" fn cinch_pin_pool_protect(pool: i64, root: i64) -> i64 {
         if rc == block::RC_IMMORTAL || rc == block::RC_FRAME || rc == block::RC_FRAME_RELEASED {
             return;
         }
-        if !pool.protected.insert(p as usize) {
+        if !protected.insert(p as usize) {
             return;
         }
         *count += 1;
-        if !unsafe { is_leaf_block(p, h) } {
+        if let Some(m) = unsafe { block::inline_tobj_mask(p, h) } {
+            if m != 0 {
+                worklist.push((p, h));
+            }
+        } else if !unsafe { is_leaf_block(p, h) } {
             worklist.push((p, h));
         }
     }
 
-    unsafe { mark_protected(pool, &mut worklist, &mut count, root, debug) };
+    let protected = &mut pool.protected;
+    let worklist = &mut pool.worklist;
+    unsafe { mark_protected(protected, worklist, &mut count, root, debug) };
     while let Some((cur, ch)) = worklist.pop() {
         if let Some(mut mask) = unsafe { block::inline_tobj_mask(cur, ch) } {
             while mask != 0 {
                 let at = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
                 let w = unsafe { cur.cast::<i64>().add(at).read() };
-                unsafe { mark_protected(pool, &mut worklist, &mut count, w, debug) };
+                unsafe { mark_protected(protected, worklist, &mut count, w, debug) };
             }
         } else {
             let scan = unsafe { Scan::of(cur, ch) };
@@ -1635,7 +1752,7 @@ pub unsafe extern "C" fn cinch_pin_pool_protect(pool: i64, root: i64) -> i64 {
             while let Some((at, _)) = scan.counted_from(next) {
                 next = at + 1;
                 let w = unsafe { cur.cast::<i64>().add(at).read() };
-                unsafe { mark_protected(pool, &mut worklist, &mut count, w, debug) };
+                unsafe { mark_protected(protected, worklist, &mut count, w, debug) };
             }
         }
     }
@@ -1664,12 +1781,15 @@ pub unsafe extern "C" fn cinch_pin_graph(pool: i64, root: i64) -> i64 {
     let pool = unsafe { &mut *pool_ptr };
     let debug = crate::heap::rc_debug();
     let has_protected = !pool.protected.is_empty();
-    let mut worklist: Vec<(*mut u8, u64)> = Vec::new();
+    pool.worklist.clear();
     let mut pinned: i64 = 0;
 
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn visit_word(
-        pool: &mut PinPool,
+        blocks: &mut Vec<*mut u8>,
+        unpinned_refs: &mut Vec<i64>,
+        protected: &PtrSet,
         worklist: &mut Vec<(*mut u8, u64)>,
         pinned: &mut i64,
         word: i64,
@@ -1693,9 +1813,9 @@ pub unsafe extern "C" fn cinch_pin_graph(pool: i64, root: i64) -> i64 {
             return;
         }
         let k = block::kind(h);
-        if !is_pinnable_kind(k) || (has_protected && pool.protected.contains(&(p as usize))) {
+        if !is_pinnable_kind(k) || (has_protected && protected.contains(p as usize)) {
             if from_pinned_parent {
-                pool.unpinned_refs.push(raw);
+                unpinned_refs.push(raw);
             }
             return;
         }
@@ -1705,15 +1825,35 @@ pub unsafe extern "C" fn cinch_pin_graph(pool: i64, root: i64) -> i64 {
         }
         let pinned_h = with_rc(h, block::RC_IMMORTAL);
         debug_assert_eq!(pinned_h, block::header(block::RC_IMMORTAL, k, block::layout(h)));
-        unsafe { block::header_cell(p).store(pinned_h, Ordering::Release) };
-        pool.blocks.push(p);
+        unsafe { block::write_header(p, pinned_h) };
+        blocks.push(p);
         *pinned += 1;
-        if !unsafe { is_leaf_block(p, pinned_h) } {
+        if let Some(m) = unsafe { block::inline_tobj_mask(p, pinned_h) } {
+            if m != 0 {
+                worklist.push((p, pinned_h));
+            }
+        } else if !unsafe { is_leaf_block(p, pinned_h) } {
             worklist.push((p, pinned_h));
         }
     }
 
-    unsafe { visit_word(pool, &mut worklist, &mut pinned, root, false, has_protected, debug) };
+    let blocks = &mut pool.blocks;
+    let unpinned_refs = &mut pool.unpinned_refs;
+    let protected = &pool.protected;
+    let worklist = &mut pool.worklist;
+    unsafe {
+        visit_word(
+            blocks,
+            unpinned_refs,
+            protected,
+            worklist,
+            &mut pinned,
+            root,
+            false,
+            has_protected,
+            debug,
+        )
+    };
     while let Some((cur, ch)) = worklist.pop() {
         if let Some(mut mask) = unsafe { block::inline_tobj_mask(cur, ch) } {
             while mask != 0 {
@@ -1721,7 +1861,17 @@ pub unsafe extern "C" fn cinch_pin_graph(pool: i64, root: i64) -> i64 {
                 mask &= mask - 1;
                 let w = unsafe { cur.cast::<i64>().add(at).read() };
                 unsafe {
-                    visit_word(pool, &mut worklist, &mut pinned, w, true, has_protected, debug)
+                    visit_word(
+                        blocks,
+                        unpinned_refs,
+                        protected,
+                        worklist,
+                        &mut pinned,
+                        w,
+                        true,
+                        has_protected,
+                        debug,
+                    )
                 };
             }
         } else {
@@ -1731,10 +1881,23 @@ pub unsafe extern "C" fn cinch_pin_graph(pool: i64, root: i64) -> i64 {
                 next = at + 1;
                 let w = unsafe { cur.cast::<i64>().add(at).read() };
                 unsafe {
-                    visit_word(pool, &mut worklist, &mut pinned, w, true, has_protected, debug)
+                    visit_word(
+                        blocks,
+                        unpinned_refs,
+                        protected,
+                        worklist,
+                        &mut pinned,
+                        w,
+                        true,
+                        has_protected,
+                        debug,
+                    )
                 };
             }
         }
+    }
+    if pinned > 0 {
+        std::sync::atomic::fence(Ordering::Release);
     }
     pinned
 }
@@ -1821,15 +1984,39 @@ pub unsafe extern "C" fn cinch_pin_pool_destroy(pool: i64) -> i64 {
     }
     let debug = crate::heap::rc_debug();
     let local = crate::small::local();
+    let fast_free = !debug && !recording_disposal_order() && crate::heap::fast_free_enabled();
+    let (range_base, range_len) = crate::small::range_snapshot();
+    let local_ptr = local.map_or(std::ptr::null(), |hp| hp as *const crate::small::Heap);
+    let mut batch = crate::small::RemoteBatch::default();
+    let mut stats = ReleaseBatch {
+        local,
+        blocks: 0,
+        bytes: 0,
+    };
     let freed = pool.blocks.len() as i64;
     for p in pool.blocks.into_iter().rev() {
         let h = unsafe { block::read_header(p) };
-        let live_h = with_rc(h, block::RC_FRESH);
-        let k = block::kind(live_h);
-        unsafe {
-            crate::abi::drop_box_payload(p, k);
-            block::free_in(p, live_h, debug, local);
+        let k = block::kind(h);
+        if fast_free
+            && ((block::kind_has_shape(k) && !block::shape_escaped(block::layout(h)))
+                || (k == block::KIND_BYTES_VIEW && block::layout(h) != block::LAYOUT_BIG)
+                || (k == block::KIND_BYTES
+                    && block::layout(h) != block::LAYOUT_BIG
+                    && unsafe { (*p.cast::<crate::bytes::Bytes>()).is_inline() }))
+        {
+            let base = unsafe { p.sub(block::HEADER_BYTES) };
+            if (base as usize).wrapping_sub(range_base) < range_len {
+                let sz = unsafe { crate::small::free_small_counted(base, local_ptr, &mut batch) };
+                stats.blocks += 1;
+                stats.bytes += sz;
+                continue;
+            }
         }
+        let live_h = with_rc(h, block::RC_FRESH);
+        if !block::kind_has_shape(k) {
+            unsafe { crate::abi::drop_box_payload(p, k) };
+        }
+        unsafe { block::free_in(p, live_h, debug, local) };
     }
     freed
 }
@@ -3156,5 +3343,27 @@ mod tests {
         }
         crate::heap::FORCE_RC_DEBUG.with(|d| d.set(false));
         assert_eq!(crate::heap::local_live_blocks(), base_live);
+    }
+
+    #[test]
+    fn ptr_set_grows_dedups_and_matches_exact_membership() {
+        let mut set = PtrSet::new();
+        assert!(set.is_empty());
+        assert!(!set.contains(0x1000));
+
+        // Insert 600 aligned addresses (> INITIAL_CAP=256, forcing multiple grows).
+        for i in 1..=600usize {
+            let addr = 0x10_0000 + i * 16;
+            assert!(set.insert(addr), "first insert of {addr:#x} must succeed");
+            assert!(!set.insert(addr), "duplicate insert of {addr:#x} must return false");
+        }
+        assert!(!set.is_empty());
+        assert_eq!(set.len, 600);
+        for i in 1..=600usize {
+            let present = 0x10_0000 + i * 16;
+            let absent = present + 8;
+            assert!(set.contains(present), "expected {present:#x} in PtrSet");
+            assert!(!set.contains(absent), "did not expect {absent:#x} in PtrSet");
+        }
     }
 }

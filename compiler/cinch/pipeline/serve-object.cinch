@@ -23,20 +23,22 @@ import cinch/object (RuntimeObject, extend-runtime-object, read-object-unit-root
 import cinch/object/admission (read-runtime-object-config)
 import cinch/package (package-contract, read-package-documents)
 import cinch/parallel (CompileTuning, Release, tuning-with-strategy)
-import cinch/pipeline (emit-served-library-object-tuned)
+import cinch/pipeline (emit-served-library-object-tuned, emit-served-library-object-with-prep)
 import cinch/pipeline/cli (
   EmitWithInterfaces, EndOfInput, InputLine, InvalidEncoding, IrOnly, PipelineMode, arena-leave,
-  arena-new, effective-inlining, emit-object-client-using-tuned, load-object-client,
-  parse-for-tuning, phase-arena-first-chunk, pipeline-bad-args, pipeline-check-refused,
-  pipeline-emit-refused, pipeline-interface-failed, pipeline-ok, pipeline-parse-failed,
-  pipeline-read-failed, pipeline-write-failed, prepare-object-client-cached,
-  provider-matches-profile, read-stdin-line, replace-object-package, target-and-meta-view-io,
-  write-failure
+  arena-new, effective-inlining, emit-object-client-using-tuned, finish-pending-object-check,
+  load-object-client, parse-for-tuning, pending-object-speculative-inputs, phase-arena-first-chunk,
+  pipeline-bad-args, pipeline-check-refused, pipeline-emit-refused, pipeline-interface-failed,
+  pipeline-ok, pipeline-parse-failed, pipeline-read-failed, pipeline-write-failed,
+  prepare-object-client-cached, prepare-object-client-split-cached, provider-matches-profile,
+  read-stdin-line, replace-object-package, target-and-meta-view-io, write-failure
 )
+import cinch/report (render-source-diagnostics)
 import cinch/resolve (
   PreparedScope, ResolutionCache, add-resolution-scope, prepare-interface-scope,
   prepare-resolution-cache
 )
+import cinch/runtime-ir (speculative-prepare-library)
 import cinch/target (TargetProfile)
 import data/bool as bool
 import data/hash-map (HashMap, empty)
@@ -45,7 +47,7 @@ import data/list (map, sort-by)
 import data/list as list
 import data/ordering (EQ, GT, LT, Ordering)
 import data/path (from-string)
-import data/string (compare, length, to-bytes)
+import data/string (compare, from-bytes, length, to-bytes)
 import effect/fs (read)
 import effect/sequencing (OptionSequencing, ResultSequencing)
 import text/parse (Bundle, Failed, Parsed, render-bundle)
@@ -369,15 +371,50 @@ emit-served-module req-pool base contracts req admitted (LayerIndexes provider i
                   _ <- pin-graph req-pool view
                   let ready-contracts = with-nominal-index contracts index
                   _ <- pin-graph req-pool ready-contracts
-                  let check = prepare-object-client-cached scopes ready-contracts tuning profile admitted bytes
-                  case check view of
-                    Err msg -> write-failure ir msg pipeline-check-refused
-                    Ok checked -> do
-                      _ <- pin-graph req-pool checked
-                      case finish-provider provider pending of
-                        Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-interface-failed
-                        Ok ready -> emit-served-library-object-tuned tuning profile inlining requested view
-                          check checked admitted bytes ready ir abi preview
+                  case (tuning.workers /= 1, preview, from-bytes bytes) of
+                    (True, None, Some source-text) ->
+                      let (recheck, start-check) = prepare-object-client-split-cached scopes ready-contracts tuning profile admitted
+                          pending-obj = start-check bytes view
+                      in case pending-object-speculative-inputs pending-obj of
+                        Some spec-in -> do
+                          _ <- pin-graph req-pool spec-in
+                          let (check-raw, spec-prep) = parBoth
+                                (\() -> finish-pending-object-check pending-obj)
+                                (\() -> speculative-prepare-library tuning spec-in)
+                              check-res = case check-raw of
+                                Err errs -> Err (render-source-diagnostics bytes errs)
+                                Ok res -> res
+                          case check-res of
+                            Err msg -> write-failure ir msg pipeline-check-refused
+                            Ok checked -> do
+                              _ <- pin-graph req-pool checked
+                              _ <- pin-graph req-pool spec-prep
+                              case finish-provider provider pending of
+                                Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-interface-failed
+                                Ok ready -> emit-served-library-object-with-prep tuning profile inlining requested view
+                                  (recheck bytes) checked admitted source-text ready spec-prep ir abi
+                        None ->
+                          let check-res = case finish-pending-object-check pending-obj of
+                                Err errs -> Err (render-source-diagnostics bytes errs)
+                                Ok res -> res
+                          in case check-res of
+                            Err msg -> write-failure ir msg pipeline-check-refused
+                            Ok checked -> do
+                              _ <- pin-graph req-pool checked
+                              case finish-provider provider pending of
+                                Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-interface-failed
+                                Ok ready -> emit-served-library-object-tuned tuning profile inlining requested view
+                                  (recheck bytes) checked admitted bytes ready ir abi preview
+                    other ->
+                      let check = prepare-object-client-cached scopes ready-contracts tuning profile admitted bytes
+                      in case check view of
+                        Err msg -> write-failure ir msg pipeline-check-refused
+                        Ok checked -> do
+                          _ <- pin-graph req-pool checked
+                          case finish-provider provider pending of
+                            Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-interface-failed
+                            Ok ready -> emit-served-library-object-tuned tuning profile inlining requested view
+                              check checked admitted bytes ready ir abi preview
               Parsed program errors -> write-failure ir (render-bundle (Bundle name bytes errors)) pipeline-parse-failed
 
 #[diverges]

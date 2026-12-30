@@ -53,7 +53,7 @@ import text/scan (string-drop, string-starts-with)
 export CheckedMutationLaw (..), MutationGlobal (..)
 export CheckedProgram (..), with-generated
 export BindingTable (..), CheckedBinding, CheckedRewrite (..), ConditionalOrigin,
-  ConstructorFamilies (..), DataFamilyInfo (..), Elaboration (..)
+  ConstructorFamilies (..), DataFamilyInfo (..), Elaboration (..), SpeculativeLowerInputs (..)
 export EnvCache (..), FamilyContext (..), FamilyIndex (..), ImportedMethod, MkBodyBinding
 export MkBodyContext, MkBvContext, MkCapabilityBinding, MkCheckedBinding, MkCheckedBodies
 export MkConditionalBinding, MkErasedBinding, MkForeignBinding, MkForeignExport, MkGivenBinding
@@ -448,6 +448,20 @@ data Elaboration = {
   proof-goals: list/List ProofGoalSnapshot,
   mutation-state: MutationState,
   source-profile: Option TargetProfile,
+}
+
+-- Pure Stage-1 elaboration outputs sufficient to speculatively prepare
+-- backend library artifacts while Stage-2 post-check verification runs
+-- concurrently. Always discarded on any Stage-2 diagnostic.
+data SpeculativeLowerInputs = {
+  spec-core: list/List CoreDefinition,
+  spec-data: list/List CoreData,
+  spec-instances: list/List CoreInstance,
+  spec-bindings: list/List CheckedBinding,
+  spec-effects: list/List CoreEffect,
+  spec-fams: FamilyContext,
+  spec-contexts: list/List Json,
+  spec-modules: list/List Module,
 }
 data MutationGlobal = {
   identity: String,

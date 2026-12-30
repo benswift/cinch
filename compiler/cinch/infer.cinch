@@ -17,15 +17,15 @@ import cinch/core/syntax (
   CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CEArgument, CEBoxed, CEInstance,
   CENonempty, CEProperty, CEShare, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs, CPConstructor,
   CPField, CPTuple, CPrimitive, CQualifiedUse, CRecursiveFunctions, CRecursiveValues, CScope,
-  CString, CTuple, CUnit, CUse, CoreData, CoreEvidence, CorePattern, CoreTerm, MkCoreData,
+  CString, CTuple, CUnit, CUse, CoreData, CoreEffect, CoreEvidence, CorePattern, CoreTerm, MkCoreData,
   NicheData, PolyNicheData, TransparentData, UnboxedData, ValueData, ValueField, WithLayout,
   core-data-constructors, core-data-layout, core-type, recursive-member-use, term-children
 )
 import cinch/dictionary (module-dict-table, resolve-inventory-term)
 import cinch/document
 import cinch/eager (check-eager-values)
-import cinch/elaboration (CheckedBinding, ConstructorFamilies, Elaboration)
-import cinch/elaboration (MkBodyBinding)
+import cinch/elaboration (CheckedBinding, ConstructorFamilies, Elaboration, SpeculativeLowerInputs)
+import cinch/elaboration (MkBodyBinding, MkForeignBinding, MkIntrinsicBinding)
 import cinch/elaboration (MkLocalBinding)
 import cinch/elaboration (MutationState)
 import cinch/elaboration (TemporalRow)
@@ -106,7 +106,7 @@ import cinch/parallel (
 import cinch/promote
 import cinch/proof (Proposition)
 import cinch/report (Diagnostic)
-import cinch/represent (lower-represent-program, verify-represent-justifications)
+import cinch/represent (ReprSpec, lower-represent-program, verify-represent-justifications)
 import cinch/temporal (
   ContractKind, Liveness, Recurrence, Safety, Stability, check-contract-shape,
   contract-assumption-rows, contract-formula-row, contract-kind-keyword, contract-renders-formula
@@ -127,9 +127,9 @@ import cinch/temporal-mc/types (
 )
 import cinch/total
 import cinch/type (
-  Scheme, add-diagnostics, mono, scheme-body, store-clear-errors, store-collect-goals,
-  store-current-decl, store-intrinsic-origins, store-pattern-warnings, store-proof-goals,
-  with-current-decl
+  Scheme, add-diagnostics, map-scheme-types, mono, scheme-body, store-clear-errors,
+  store-collect-goals, store-current-decl, store-intrinsic-origins, store-pattern-warnings,
+  store-proof-goals, with-current-decl
 )
 import cinch/type/subst (
   borrow-type-parts, fresh-meta, normalize, refinement-view, store-errors, unify
@@ -155,11 +155,13 @@ import text/lex/token (Span)
 import text/scan (string-drop, string-split-on, string-starts-with)
 import text/show (int-to-string)
 
-export elaborate-for-lsp, elaborate-program, elaborate-with-admitted-interfaces,
-  elaborate-with-admitted-interfaces-tuned, elaborate-with-interfaces,
-  elaborate-with-interfaces-tuned, infer-program, inspect-program-machines,
+export PendingModuleElaboration, elaborate-for-lsp, elaborate-program,
+  elaborate-with-admitted-interfaces, elaborate-with-admitted-interfaces-tuned,
+  elaborate-with-interfaces, elaborate-with-interfaces-tuned, finish-pending-elaboration,
+  infer-program, inspect-program-machines, pending-elaboration-speculative-inputs,
   prepare-admitted-elaboration, prepare-admitted-elaboration-cached,
-  prepare-admitted-elaboration-dynamic, prepare-admitted-elaboration-tuned
+  prepare-admitted-elaboration-dynamic, prepare-admitted-elaboration-split-cached,
+  prepare-admitted-elaboration-tuned
 
 elaborate-module: Bool -> (list/List Decl -> (Result String InterfaceSet, Option PreparedContracts)) -> String -> Module -> Elaboration
 elaborate-module materialized load label m = elaborate-module-tuned default-tuning materialized load label m
@@ -173,8 +175,8 @@ elaborate-module-tuned-goals collect-goals tuning materialized load label m =
   case elaborate-module-inner collect-goals False tuning materialized load label m of
     (elab, _, _) -> elab
 
-elaborate-module-inner: Bool -> Bool -> CompileTuning -> Bool -> (list/List Decl -> (Result String InterfaceSet, Option PreparedContracts)) -> String -> Module -> (Elaboration, list/List McMachineReport, Option (Nat, String))
-elaborate-module-inner collect-goals inspect-models tuning materialized load label m =
+elaborate-module-stage1: Bool -> Bool -> CompileTuning -> Bool -> (list/List Decl -> (Result String InterfaceSet, Option PreparedContracts)) -> String -> Module -> PendingModuleElaboration
+elaborate-module-stage1 collect-goals inspect-models tuning materialized load label m =
   let declarations = module-decls m in
   let (interfaces, prepared) = load declarations in
   let (classes, ordered, nominal-rows, read-usage, carrier-kinds, foreign-rows, instance-syntax, total-instances) = (case prepared of
@@ -189,7 +191,11 @@ elaborate-module-inner collect-goals inspect-models tuning materialized load lab
       families = imported-families declarations
       imports = ElaborationImports interfaces classes (syntax, foreign-rows) ordered families nominal-rows read-usage (carrier-kinds, total-instances)
       prepared-mod = prepare-module-with-goals collect-goals imports label (module-decls m)
-  in finish-module-context-native-inner inspect-models tuning imports True (m.name) prepared-mod
+  in stage1-module-context-native inspect-models tuning imports True (m.name) prepared-mod
+
+elaborate-module-inner: Bool -> Bool -> CompileTuning -> Bool -> (list/List Decl -> (Result String InterfaceSet, Option PreparedContracts)) -> String -> Module -> (Elaboration, list/List McMachineReport, Option (Nat, String))
+elaborate-module-inner collect-goals inspect-models tuning materialized load label m =
+  finish-module-stage2 (elaborate-module-stage1 collect-goals inspect-models tuning materialized load label m)
 #[diverges]
 source-native-proof-signatures: TypeContext -> list/List Decl -> HashMap String Bool -> HashMap String Bool
 source-native-proof-signatures kinds declarations index = case declarations of
@@ -625,8 +631,77 @@ store-meta-unchanged base st =
     && length-nat (st.intrinsic-origins) == length-nat (base.intrinsic-origins)
     && length-nat (store-pattern-warnings st) == length-nat (store-pattern-warnings base)
 
-finish-module-context-native-inner: Bool -> CompileTuning -> ElaborationImports -> Bool -> String -> PreparedModule -> (Elaboration, list/List McMachineReport, Option (Nat, String))
-finish-module-context-native-inner inspect-models tuning imports retain home (PreparedModule unkinded original-declarations original-specs original-plan original-classes method-kinds method-store refinements repr-specs) =
+-- Opaque Stage-1 module elaboration state (all Share algebraic data, zero
+-- closures or ElaborationImports) enabling concurrent speculative backend
+-- preparation alongside Stage-2 post-check verification.
+data PendingModuleElaboration = {
+  pme-inspect-models: Bool,
+  pme-tuning: CompileTuning,
+  pme-imported-div: list/List String,
+  pme-retain: Bool,
+  pme-home: String,
+  pme-unkinded: list/List Decl,
+  pme-repr-specs: list/List ReprSpec,
+  pme-ds: list/List Decl,
+  pme-specs: list/List Decl,
+  pme-classes: list/List (String, Kind),
+  pme-families: ConstructorFamilies,
+  pme-kinds: TypeContext,
+  pme-env: list/List CheckedBinding,
+  pme-descriptions: list/List CoreClass,
+  pme-instances: list/List CoreInstance,
+  pme-effects: list/List CoreEffect,
+  pme-word-bits: Nat,
+  pme-rw-cfg: (Nat, Bool, String, list/List (String, String), Bool),
+  pme-rows: ImportedClasses,
+  pme-ordered-classes: list/List (String, Json),
+  pme-core: list/List CoreDefinition,
+  pme-datas: list/List CoreData,
+  pme-usage: list/List UsageShape,
+  pme-raw-layout-store: Store,
+}
+
+speculative-bindings: Store -> list/List CheckedBinding -> list/List CheckedBinding
+speculative-bindings st bindings = case bindings of
+  [] -> []
+  binding : rest ->
+    let more = speculative-bindings st rest in
+    case binding of
+      MkForeignBinding n sc plan -> binding : more
+      MkIntrinsicBinding n sc symbol -> MkIntrinsicBinding n (map-scheme-types (normalize st) sc) symbol : more
+      other -> more
+
+pending-elaboration-speculative-inputs: list/List Module -> PendingModuleElaboration -> Option SpeculativeLowerInputs
+pending-elaboration-speculative-inputs modules pme =
+  if pme.pme-retain
+    && list/is-empty (pme.pme-specs)
+    && list/is-empty (pme.pme-repr-specs)
+    && bool/not (pme.pme-inspect-models)
+    && bool/not (store-collect-goals (pme.pme-raw-layout-store))
+    && store-error-count (pme.pme-raw-layout-store) == 0
+  then
+    Some (SpeculativeLowerInputs
+      (pme.pme-core)
+      (pme.pme-datas)
+      (pme.pme-instances)
+      (speculative-bindings (pme.pme-raw-layout-store) (pme.pme-env))
+      (pme.pme-effects)
+      ((pme.pme-kinds).family-context)
+      (contexts (pme.pme-ds))
+      modules)
+  else None
+
+finish-pending-elaboration: PendingModuleElaboration -> Elaboration
+finish-pending-elaboration pme = case finish-module-stage2 pme of
+  (elab, _, _) -> Elaboration {
+    ..elab,
+    descriptions = merge-class-contexts (elab.descriptions) (CoreClassContext [] []),
+    fams = elab.fams <> empty-family-context,
+    mutation-state = merge-mutation-state (elab.mutation-state) (MutationState [] [] [] []),
+  }
+
+stage1-module-context-native: Bool -> CompileTuning -> ElaborationImports -> Bool -> String -> PreparedModule -> PendingModuleElaboration
+stage1-module-context-native inspect-models tuning imports retain home (PreparedModule unkinded original-declarations original-specs original-plan original-classes method-kinds method-store refinements repr-specs) =
   let initial-bindings = context-body-bindings method-kinds <> builtins in
   let initial-sources = total-core-sources-with-declarations (tuning.target-profile) [] [] (source-primitive-bindings initial-bindings) in
   let initial-run = SourceBodyRun method-kinds initial-bindings [] initial-sources [] [] method-store [] [] [] [] refinements module-dict-table in
@@ -648,6 +723,9 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
   let rw-cfg = (word-bits, tuning.jpl || module-has-jpl-profile ds, tuning.prim-verify, tuning.proof-cache, tuning.replay-only) in
   let (rows, ordered-classes, nominals, distinct, read-usage) = case imports of
         ElaborationImports admitted signatures syntax ordered external (nominal-rows, unique) reader headers -> (signatures, ordered, nominal-rows, unique, reader) in
+  let imported-div = case imports of
+        ElaborationImports (Ok loaded) _ _ _ _ _ _ _ -> imported-diverging (list/map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
+        other -> [] in
   let admitted = case store-errors (run.run-store) of [] -> check-source-laws classes kinds families env ds (run.run-store); other -> run.run-store in
   let initialized = case store-errors admitted of [] -> check-eager-values ordinary-core admitted; other -> admitted in
   let (declared-data, declared-store) = (run.run-data, initialized) in
@@ -658,6 +736,13 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
   let (datas, raw-layout-store) = case store-errors usage-store of
         [] -> check-unpacked-records ds (check-layouts-with-lookup word-bits ds runtime-data by-name usage usage-store)
         other -> (runtime-data, usage-store) in
+  PendingModuleElaboration inspect-models tuning imported-div retain home unkinded repr-specs ds specs
+    classes families kinds env descriptions instances effects word-bits rw-cfg rows ordered-classes
+    core datas usage raw-layout-store
+
+finish-module-stage2: PendingModuleElaboration -> (Elaboration, list/List McMachineReport, Option (Nat, String))
+finish-module-stage2 (PendingModuleElaboration inspect-models tuning imported-div retain home unkinded repr-specs ds specs classes families kinds env descriptions instances effects word-bits rw-cfg rows ordered-classes core datas usage raw-layout-store) =
+  let linked-kinds = kinds in
   if tuning.workers /= 1
     && list/is-empty specs
     && bool/not inspect-models
@@ -670,9 +755,6 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
     -- order with identical error short-circuiting.
     let empty-st = store-clear-errors raw-layout-store in
     let base-pw-count = length-nat (store-pattern-warnings empty-st) in
-    let imported-div = case imports of
-          ElaborationImports (Ok loaded) _ _ _ _ _ _ _ -> imported-diverging (list/map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
-          other -> [] in
     let (((core-errs, raw-copy-ctx), (rd-rows, div-rows, trm-errs)),
          ((leg-c-store, law-observations, rewrites, repr-assumps),
           ((pt-rows, todo-errs, rp-rows0, pat-errs0),
@@ -818,9 +900,6 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
     -- The canonical Core list already includes retained named theorems.
     -- Replaying their registration log would emit each policy refusal twice.
     let raw-todos = collect-defs-proof-todos core <> collect-instances-proof-todos instances <> spec-todos in
-    let imported-div = case imports of
-          ElaborationImports (Ok loaded) _ _ _ _ _ _ _ -> imported-diverging (list/map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
-          other -> [] in
     let (proof-todo-rows, redundant-div-rows, divergence-rows, redundant-pat-rows, pat-store0) = case store-errors verified of
           [] ->
             if tuning.workers == 1 then
@@ -1008,8 +1087,8 @@ prepare-admitted-elaboration-tuned tuning admitted label =
   \retained program -> run tuning retained program
 prepare-admitted-elaboration-dynamic: ValidatedInterfaces -> String -> (CompileTuning -> Bool -> Program -> Elaboration)
 prepare-admitted-elaboration-dynamic admitted label = prepare-admitted-elaboration-cached empty-contract-cache admitted label
-prepare-admitted-elaboration-cached: ContractCache -> ValidatedInterfaces -> String -> (CompileTuning -> Bool -> Program -> Elaboration)
-prepare-admitted-elaboration-cached cache admitted label =
+prepare-admitted-elaboration-split-cached: ContractCache -> ValidatedInterfaces -> String -> (CompileTuning -> Bool -> Program -> Elaboration, CompileTuning -> Bool -> Module -> PendingModuleElaboration)
+prepare-admitted-elaboration-split-cached cache admitted label =
   let interfaces = admitted.interfaces-members in
   let declarations = list/map (\i -> let iface = (i: LoadedInterface) in DInterface zero iface.name iface.hash iface.doc) interfaces in
   let indexed = (case cache.request-nominals of Some index -> index; None -> project-interfaces interfaces) in
@@ -1023,9 +1102,17 @@ prepare-admitted-elaboration-cached cache admitted label =
   let facts = PreparedContracts (classes, classes.class-rows) distinct usage indexed headers foreign-rows instance-syntax total-instances in
   let import-view = \declarations -> case load (total-interface-inputs declarations) of
         (checked, exact) -> (checked, if exact then Some facts else None) in
-  \tuning retained program -> case resident of
-    Some ready | retained -> elaborate-modules-tuned tuning True (\declarations -> (Ok ready, Some facts)) label (program.modules)
-    other -> elaborate-modules-tuned tuning False import-view label (program.modules)
+  let full = \tuning retained program -> case resident of
+        Some ready | retained -> elaborate-modules-tuned tuning True (\declarations -> (Ok ready, Some facts)) label (program.modules)
+        other -> elaborate-modules-tuned tuning False import-view label (program.modules) in
+  let stage1 = \tuning retained m -> case resident of
+        Some ready | retained -> elaborate-module-stage1 False False tuning True (\declarations -> (Ok ready, Some facts)) label m
+        other -> elaborate-module-stage1 False False tuning False import-view label m in
+  (full, stage1)
+prepare-admitted-elaboration-cached: ContractCache -> ValidatedInterfaces -> String -> (CompileTuning -> Bool -> Program -> Elaboration)
+prepare-admitted-elaboration-cached cache admitted label =
+  case prepare-admitted-elaboration-split-cached cache admitted label of
+    (full, _) -> full
 infer-program: String -> Program -> list/List Diagnostic
 infer-program label p = (elaborate-program label p).errors
 

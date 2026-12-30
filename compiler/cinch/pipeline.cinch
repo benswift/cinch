@@ -95,6 +95,7 @@ import cinch/runtime-ir (
   emit-runtime-library-artifact-for-profile-tuned, emit-runtime-test-harness-for-profile-tuned
 )
 import cinch/runtime-ir (
+  SpeculativeLibraryPrep, emit-runtime-library-artifact-for-profile-tuned-with-prep,
   emit-runtime-library-artifact-for-profile-tuned-with-source, library-partial-facts
 )
 import cinch/runtime-ir (runtime-library-unit-roots)
@@ -133,6 +134,7 @@ import text/parse (Bundle, Failed, Outcome, Parsed, render-bundle)
 import text/scan (string-contains, string-drop, string-starts-with)
 import text/show (nat-to-string)
 
+export emit-served-library-object-with-prep
 export add-object-interfaces, after-check, after-check-artifacts, after-object-client, after-parse
 export after-parse-with, after-resolve, apply-mutation-results, assemble-library-object
 export bench-source-standalone-tuned, bench-source-with-object-tuned, cached-native-ir,
@@ -681,6 +683,32 @@ handle-served-emit-result tuning profile inlining checked provider roots exporte
       else write-failure ir (render-diagnostics errors) pipeline-emit-refused
     Ok (text, units, facts) ->
       finish-served-library-object exported package provider text units facts ir abi
+
+emit-served-library-object-with-prep: CompileTuning -> TargetProfile -> Bool -> list/List (String, list/List Nat) ->
+  Program -> (Program -> Result String CheckedProgram) -> CheckedProgram ->
+  ValidatedInterfaces -> String -> RuntimeObject -> SpeculativeLibraryPrep -> Path -> Path -> [IO] Int
+emit-served-library-object-with-prep tuning profile inlining requested view recheck checked admitted source-text provider prep ir abi =
+  let interfaces = admitted.interfaces-members
+      admitted-indexed = admitted.indexed
+  in case runtime-library-unit-roots checked requested of
+    Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
+    Ok roots ->
+      let (emit-result, export-result) = parBoth
+            (\() -> emit-runtime-library-artifact-for-profile-tuned-with-prep (Some prep) tuning profile False inlining checked (Some provider) roots)
+            (\() -> export-and-prepare-served checked interfaces admitted-indexed (to-bytes source-text))
+      in case export-result of
+        ServedExportFailed code message -> write-failure ir message code
+        ServedExportOk exported package -> case emit-result of
+          Ok (text, units, facts) ->
+            finish-served-library-object exported package provider text units facts ir abi
+          Err errors -> case extract-absent-variant-symbols errors of
+            _ : _ ->
+              let retried = emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked
+              in handle-served-emit-result tuning profile inlining checked provider roots exported package retried ir abi
+            [] ->
+              if library-roots-requested errors then
+                publish-with-root-requests tuning profile inlining checked provider roots exported errors ir abi
+              else write-failure ir (render-diagnostics errors) pipeline-emit-refused
 
 -- Fast in-memory path for `--serve-object` (`object == "-"`): checks exported
 -- interfaces directly against `admitted.indexed` and skips rebuilding the
