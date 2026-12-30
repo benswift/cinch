@@ -29,12 +29,15 @@ import cinch/infer/termination/arith (
   unboxed-int-wrapper-entries, unwrap-app, unwrap-wrappers, with-helpers, with-hyp
 )
 import cinch/infer/termination/inhabited (check-inhabited)
-import cinch/logical (check-local-sct, check-runtime-sct-reason, check-runtime-sct-scc-reason)
+import cinch/logical (
+  check-local-sct, check-runtime-sct-reason, check-runtime-sct-scc-reason,
+  check-runtime-sct-scc-reason-tuned
+)
 import cinch/nominal (GlobalSymbol, dotted-member, dotted-owner)
 import cinch/nominal (interface-global)
 import cinch/parallel (
   CompileTuning, chunk-list, default-tuning, flatten-lists, tuning-chunk-size,
-  with-phase-arena-list
+  with-phase-arena-chunked
 )
 import cinch/proof (
   AArgument, AArgumentsEnd, ACall, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast,
@@ -49,7 +52,7 @@ import data/array as array
 import data/bool
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
-import data/list (all, any, concat-map, filter, filter-map, length-nat, map, reverse, take)
+import data/list (all, any, concat-map, filter, filter-map, foldl, length-nat, map, reverse, take)
 import data/list as list
 import data/nat (to-int)
 import data/option (None, Option, Some)
@@ -63,8 +66,8 @@ import text/scan (
 )
 import text/show (nat-to-string)
 
-export check-termination-and-redundant-diverges, def-owner-mod,
-  imported-diverging, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag
+export check-termination-and-redundant-diverges, check-termination-and-redundant-diverges-set,
+  def-owner-mod, imported-diverging, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag
 
 data CallSite = {
   cs-callee: String,
@@ -967,12 +970,35 @@ try-shapes group frames seen shapes = case shapes of
     else if shape-proves-group group frames shape then True
     else try-shapes group frames (shape : seen) rest
 
+dedup-shapes: list/List Arithmetic -> list/List Arithmetic -> list/List Arithmetic
+dedup-shapes seen shapes = case shapes of
+  [] -> reverse seen
+  shape : rest ->
+    if any (arithmetic-equal shape) seen then dedup-shapes seen rest
+    else dedup-shapes (shape : seen) rest
+
 -- | Some guard-derived measure proves every member of the group terminating.
+synth-group-ok-tuned: CompileTuning -> TermEnv -> list/List CoreDefinition -> Bool
+synth-group-ok-tuned tuning base-env group =
+  let names = map (\d -> (d: CoreDefinition).name) group
+      total = length-nat group
+      frames =
+        if tuning.workers == 1 || total < 4 then
+          concat-map (def-frames names base-env) group
+        else
+          let chunks = chunk-list (tuning-chunk-size tuning total) group
+          in flatten-lists (parMap (concat-map (def-frames names base-env)) chunks)
+      unique-shapes = dedup-shapes [] (take 64 (concat-map frame-shapes frames))
+      shape-count = length-nat unique-shapes
+  in if tuning.workers == 1 || shape-count < 4 then
+       any (shape-proves-group group frames) unique-shapes
+     else
+       let schunks = chunk-list (tuning-chunk-size tuning shape-count) unique-shapes
+           hits = parMap (\batch -> any (shape-proves-group group frames) batch) schunks
+       in any (\b -> b) hits
+
 synth-group-ok: TermEnv -> list/List CoreDefinition -> Bool
-synth-group-ok base-env group =
-  let names = map (\d -> (d: CoreDefinition).name) group in
-  let frames = concat-map (def-frames names base-env) group in
-  try-shapes group frames [] (take 64 (concat-map frame-shapes frames))
+synth-group-ok base-env group = synth-group-ok-tuned default-tuning base-env group
 
 -- ---------------------------------------------------------------------------
 -- Local CRecursiveFunctions verification + top-level SCC verification
@@ -1029,10 +1055,10 @@ verify-scc-terminates tuning st ds base-env fwd scc-defs = case scc-defs of
       Some None -> None
       Some (Some err) -> Some err
       None ->
-        case check-runtime-sct-scc-reason st many of
+        case check-runtime-sct-scc-reason-tuned tuning st many of
           None -> None
           Some reason ->
-            if synth-group-ok base-env many then None
+            if synth-group-ok-tuned tuning base-env many then None
             else Some ("mutually recursive definitions " <> quoted-names many <> " are not proved terminating" <> (if reason == "" then "" else ": " <> reason) <> "; add structural/size-change descent, `#[decreases(...)]`, or mark `#[diverges]`")
 
 -- | The members of a recursive group as a diagnostic names them.
@@ -1070,7 +1096,7 @@ check-mutual-explicit tuning st ds base-env defs =
       in Some (list/find-map (\result -> result) results)
   else case any-def-has-decreases ds defs of
     True ->
-      case check-runtime-sct-scc-reason st defs of
+      case check-runtime-sct-scc-reason-tuned tuning st defs of
         None -> Some None
         Some _ -> Some (Some ("mutually recursive definitions with `#[decreases(...)]` must annotate every member in the cycle"))
     False -> None
@@ -1217,17 +1243,16 @@ merge-scc-results results = case results of
 -- Probe each definition & check non-diverges ones.
 -- When `CINCH_PAR_WORKERS > 1`, parallelizes across SCC batches while keeping
 -- candidate, proved, and diagnostic order identical to the serial right-fold.
-process-sccs: HashMap String () -> (String -> Bool) -> CompileTuning -> String -> list/List Decl -> Store -> CallGraph -> list/List (String, list/List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> list/List (list/List String) -> (list/List CandidateInfo, list/List String, Store)
-process-sccs marked productive tuning home ds st graph helpers all-defs sccs =
+process-sccs: HashMap String () -> HashMap String () -> CompileTuning -> String -> list/List Decl -> Store -> CallGraph -> list/List (String, list/List (Nat, UType), CoreTerm) -> HashMap String CoreDefinition -> list/List (list/List String) -> (list/List CandidateInfo, list/List String, Store)
+process-sccs marked productive-set tuning home ds st graph helpers all-defs sccs =
   let total = length-nat sccs
       base-st = store-clear-errors st
-      productive-set = build-productive-set productive sccs empty
   in if tuning.workers == 1 || total < 4 then
        let (cands, proved, errs) = process-scc-batch marked productive-set tuning home ds base-st graph helpers all-defs sccs
        in (cands, proved, add-diagnostics errs st)
      else if hash-map/is-empty marked then
        let chunks = chunk-list (tuning-chunk-size tuning total) sccs
-           err-lists = parMap (with-phase-arena-list 65536 (process-scc-errors-batch marked productive-set tuning home ds base-st graph helpers all-defs)) chunks
+           err-lists = parMap (with-phase-arena-chunked 65536 8 (process-scc-errors-batch marked productive-set tuning home ds base-st graph helpers all-defs)) chunks
            errs = flatten-lists (reverse err-lists)
        in ([], [], add-diagnostics errs st)
      else
@@ -1335,8 +1360,8 @@ out-edge-reaches-div self-name refs div-set = case refs of
     Some _ | r /= self-name -> True
     other -> out-edge-reaches-div self-name rest div-set
 
-check-termination-and-redundant-diverges: CompileTuning -> String -> list/List Decl -> (String -> Bool) -> list/List String -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> (list/List (String, String), list/List (String, String), Store)
-check-termination-and-redundant-diverges tuning home ds productive imported specs datas all-defs st =
+check-termination-and-redundant-diverges-set: CompileTuning -> String -> list/List Decl -> HashMap String () -> list/List String -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> (list/List (String, String), list/List (String, String), Store)
+check-termination-and-redundant-diverges-set tuning home ds productive-set imported specs datas all-defs st =
   let skipped = skipped-decl-names ds specs in
   let defs = filter-runtime-defs skipped all-defs in
   let names = map (\d -> (d: CoreDefinition).name) defs in
@@ -1347,7 +1372,7 @@ check-termination-and-redundant-diverges tuning home ds productive imported spec
   let sccs = reverse (fold-graph-components fwd bwd names (\_ _ members acc -> members : acc) []) in
   let (attrs, marked) = termination-attributes ds [] empty in
   let all-helpers = unboxed-int-wrapper-entries datas <> helper-table defs in
-  case process-sccs marked productive tuning home attrs st graph all-helpers indexed sccs of
+  case process-sccs marked productive-set tuning home attrs st graph all-helpers indexed sccs of
     (cands, proved, checked) ->
       let init-div = if hash-map/is-empty marked then [] else collect-marked marked defs
           outside = outside-callers-tuned tuning imported defs
@@ -1365,6 +1390,13 @@ check-termination-and-redundant-diverges tuning home ds productive imported spec
           -- marked return types on the original list, including those omitted.
           inhabited = check-inhabited datas (marked-diverges marked) all-defs st2
       in (warnings, divergence-facts home reach defs, inhabited)
+
+check-termination-and-redundant-diverges: CompileTuning -> String -> list/List Decl -> (String -> Bool) -> list/List String -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> (list/List (String, String), list/List (String, String), Store)
+check-termination-and-redundant-diverges tuning home ds productive imported specs datas all-defs st =
+  let skipped = skipped-decl-names ds specs
+      defs = filter-runtime-defs skipped all-defs
+      productive-set = foldl (\m d -> let nm = (d: CoreDefinition).name in if productive nm then hash-map/insert-str nm () m else m) empty defs
+  in check-termination-and-redundant-diverges-set tuning home ds productive-set imported specs datas all-defs st
 
 -- | The definitions that refer to an imported diverging one, each with the
 -- imported names it refers to. Imported definitions are not vertices of the

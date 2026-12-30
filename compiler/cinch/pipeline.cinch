@@ -19,7 +19,9 @@ import cinch/inputs (
   InterfaceInputs, embedded-library-home, interface-package-file, read-interface-inputs,
   read-validated-interfaces
 )
-import cinch/instantiate (emit-with-on-demand-instantiation, library-roots-requested)
+import cinch/instantiate (
+  emit-with-on-demand-instantiation, extract-absent-variant-symbols, library-roots-requested
+)
 import cinch/interface (fnv-source-hash, sha256-hex)
 import cinch/load (LoadedInterface, ValidatedInterfaces, canonical-interface-validation)
 import cinch/mutate (
@@ -645,6 +647,41 @@ announce-interface path exported = case prepare-package (map object-package-row 
         Err message -> Err message
         Ok _ -> case ioWrite (to-bytes "{\"preview\":true}\n") of _ -> Ok package
 
+data ServedExportResult
+  | ServedExportFailed: Int -> String -> ServedExportResult
+  | ServedExportOk: list/List (String, Json) -> PreparedPackage -> ServedExportResult
+
+export-and-prepare-served: CheckedProgram -> list/List LoadedInterface -> HashMap String LoadedInterface -> Bytes -> ServedExportResult
+export-and-prepare-served checked interfaces indexed source =
+  case export-object-interfaces checked interfaces source of
+    Err message -> ServedExportFailed pipeline-emit-refused ("bootstrap.export: " <> message)
+    Ok exported -> case check-served-export-collisions exported indexed of
+      Err message -> ServedExportFailed pipeline-emit-refused ("bootstrap.object: " <> message)
+      Ok _ -> case prepare-package (map object-package-row exported) of
+        Err message -> ServedExportFailed pipeline-write-failed message
+        Ok package -> ServedExportOk exported package
+
+finish-served-library-object: list/List (String, Json) -> PreparedPackage -> RuntimeObject -> String -> Json -> Json -> Path -> Path -> [IO] Int
+finish-served-library-object exported package provider text units facts ir abi =
+  if (case object-field "unpublished_dictionaries" facts of JBool True -> True; other -> False) then
+    write-failure ir "bootstrap.object: reached source dictionaries require physical factory and method metadata" pipeline-emit-refused
+  else case index-object-output-units units provider empty of
+    None -> write-failure ir "bootstrap.object: source and provider symbols collide" pipeline-emit-refused
+    Some indexed -> case object-conditional-methods exported indexed JObjEnd of
+      Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
+      Ok rows -> case write ir (to-bytes text) of
+        Err _ -> pipeline-write-failed
+        Ok _ -> publish-encoded-package (finish-package package (Some (JObj "facts" (object-set "dictionaries" (object-merge-fields rows (object-field "dictionaries" facts)) facts) (JObj "units" units JObjEnd)))) ir abi
+
+handle-served-emit-result: CompileTuning -> TargetProfile -> Bool -> CheckedProgram -> RuntimeObject -> list/List (String, list/List Nat, String) -> list/List (String, Json) -> PreparedPackage -> Result (list/List Diagnostic) (String, Json, Json) -> Path -> Path -> [IO] Int
+handle-served-emit-result tuning profile inlining checked provider roots exported package result ir abi =
+  case result of
+    Err errors -> if library-roots-requested errors
+      then publish-with-root-requests tuning profile inlining checked provider roots exported errors ir abi
+      else write-failure ir (render-diagnostics errors) pipeline-emit-refused
+    Ok (text, units, facts) ->
+      finish-served-library-object exported package provider text units facts ir abi
+
 -- Fast in-memory path for `--serve-object` (`object == "-"`): checks exported
 -- interfaces directly against `admitted.indexed` and skips rebuilding the
 -- provider manifest closure, emitting identical `unit.ll` and `layer.cpk`.
@@ -652,29 +689,60 @@ emit-served-library-object-tuned: CompileTuning -> TargetProfile -> Bool -> list
   Program -> (Program -> Result String CheckedProgram) -> CheckedProgram ->
   ValidatedInterfaces -> Bytes -> RuntimeObject -> Path -> Path -> Option String -> [IO] Int
 emit-served-library-object-tuned tuning profile inlining requested view recheck checked admitted source provider ir abi preview =
-  let interfaces = admitted.interfaces-members in
-  case runtime-library-unit-roots checked requested of
+  let interfaces = admitted.interfaces-members
+      admitted-indexed = admitted.indexed
+  in case runtime-library-unit-roots checked requested of
     Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
-    Ok roots -> case export-object-interfaces checked interfaces source of
-      Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-emit-refused
-      Ok exported -> case check-served-export-collisions exported (admitted.indexed) of
-        Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
-        Ok _ -> case announce-interface preview exported of
-          Err message -> write-failure ir message pipeline-write-failed
-          Ok package -> case emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked of
-            Err errors -> if library-roots-requested errors
-              then publish-with-root-requests tuning profile inlining checked provider roots exported errors ir abi
-              else write-failure ir (render-diagnostics errors) pipeline-emit-refused
-            Ok (text, units, facts) ->
-              if (case object-field "unpublished_dictionaries" facts of JBool True -> True; other -> False) then
-                write-failure ir "bootstrap.object: reached source dictionaries require physical factory and method metadata" pipeline-emit-refused
-              else case index-object-output-units units provider empty of
-                None -> write-failure ir "bootstrap.object: source and provider symbols collide" pipeline-emit-refused
-                Some indexed -> case object-conditional-methods exported indexed JObjEnd of
-                  Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
-                  Ok rows -> case write ir (to-bytes text) of
-                    Err _ -> pipeline-write-failed
-                    Ok _ -> publish-encoded-package (finish-package package (Some (JObj "facts" (object-set "dictionaries" (object-merge-fields rows (object-field "dictionaries" facts)) facts) (JObj "units" units JObjEnd)))) ir abi
+    Ok roots ->
+      if tuning.workers == 1 then
+        case export-object-interfaces checked interfaces source of
+          Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-emit-refused
+          Ok exported -> case check-served-export-collisions exported admitted-indexed of
+            Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
+            Ok _ -> case announce-interface preview exported of
+              Err message -> write-failure ir message pipeline-write-failed
+              Ok package ->
+                let result = emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked
+                in handle-served-emit-result tuning profile inlining checked provider roots exported package result ir abi
+      else case preview of
+        Some _ ->
+          case export-object-interfaces checked interfaces source of
+            Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-emit-refused
+            Ok exported -> case check-served-export-collisions exported admitted-indexed of
+              Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
+              Ok _ -> case announce-interface preview exported of
+                Err message -> write-failure ir message pipeline-write-failed
+                Ok package ->
+                  let result = emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked
+                  in handle-served-emit-result tuning profile inlining checked provider roots exported package result ir abi
+        None -> case from-bytes source of
+          None ->
+            case export-object-interfaces checked interfaces source of
+              Err message -> write-failure ir ("bootstrap.export: " <> message) pipeline-emit-refused
+              Ok exported -> case check-served-export-collisions exported admitted-indexed of
+                Err message -> write-failure ir ("bootstrap.object: " <> message) pipeline-emit-refused
+                Ok _ -> case announce-interface preview exported of
+                  Err message -> write-failure ir message pipeline-write-failed
+                  Ok package ->
+                    let result = emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked
+                    in handle-served-emit-result tuning profile inlining checked provider roots exported package result ir abi
+          Some source-text ->
+            let (emit-result, export-result) = parBoth
+                  (\() -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining checked (Some provider) roots)
+                  (\() -> export-and-prepare-served checked interfaces admitted-indexed (to-bytes source-text))
+            in case export-result of
+              ServedExportFailed code message -> write-failure ir message code
+              ServedExportOk exported package -> case emit-result of
+                Ok (text, units, facts) ->
+                  finish-served-library-object exported package provider text units facts ir abi
+                Err errors -> case extract-absent-variant-symbols errors of
+                  _ : _ ->
+                    let retried = emit-with-on-demand-instantiation view recheck (\c -> emit-runtime-library-artifact-for-profile-tuned tuning profile False inlining c (Some provider) roots) checked
+                    in handle-served-emit-result tuning profile inlining checked provider roots exported package retried ir abi
+                  [] ->
+                    if library-roots-requested errors then
+                      publish-with-root-requests tuning profile inlining checked provider roots exported errors ir abi
+                    else write-failure ir (render-diagnostics errors) pipeline-emit-refused
 
 prepare-library-object: TargetProfile -> Bool -> list/List (String, list/List Nat) -> CheckedProgram -> list/List LoadedInterface -> Bytes -> RuntimeObject -> Json -> Bytes -> Path -> Path -> Path -> [IO] Int
 prepare-library-object profile inlining requested checked interfaces source provider document provider-code ir object abi =

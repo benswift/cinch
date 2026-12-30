@@ -15,7 +15,7 @@ import cinch/document (
 import cinch/elaboration (
   Elaboration, elaboration-closed-mutation-quotes, elaboration-core, elaboration-data,
   elaboration-instances, elaboration-intrinsic-origins,
-  elaboration-mutation-copyable, elaboration-mutation-globals, elaboration-mutation-laws,
+  elaboration-mutation-copy-context, elaboration-mutation-globals, elaboration-mutation-laws,
   elaboration-native-core
 )
 import cinch/elaboration (CheckedProgram)
@@ -33,6 +33,7 @@ import cinch/temporal-mc/types (
 import cinch/temporal-mc/value (McBool, McChar, McField, McFieldsEnd, McInt, McNominal)
 import cinch/temporal-mc/value (McString, McTuple, McUnit, McValue)
 import cinch/type/syntax (UType)
+import cinch/typing/context (mutation-copyable-from)
 import data/bool as bool
 import data/char (code, from-code)
 import data/char as char
@@ -576,9 +577,9 @@ collect-mutants-for-entries prog checked entries next-id = case entries of
         Err message -> Err [mut-diag sp message]
         Ok selected -> case find-checked-definition identity (elaboration-core (checked.elaboration)) of
           None -> Err [mut-diag sp ("mutation target has no checked Core definition: " <> identity)]
-          Some definition -> case elaboration-mutation-copyable (checked.elaboration) (definition.name) of
+          Some definition -> case elaboration-mutation-copy-context (checked.elaboration) (definition.name) of
             Err message -> Err [mut-diag sp message]
-            Ok copyable -> case mutate-checked-clauses copyable checked definition home name selected [] (find-fn-clauses home name prog.modules) (definition.clauses) next-id of
+            Ok copy-ctx -> case mutate-checked-clauses (mutation-copyable-from copy-ctx) checked definition home name selected [] (find-fn-clauses home name prog.modules) (definition.clauses) next-id of
               Err message -> Err [mut-diag sp message]
               Ok (mine, next) -> case collect-mutants-for-entries prog checked rest next of
                 Err errors -> Err errors

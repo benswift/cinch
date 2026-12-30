@@ -84,8 +84,8 @@ import cinch/infer/temporal (
   module-has-jpl-profile, source-check-declarations, source-complete-native, source-module-families
 )
 import cinch/infer/termination (
-  check-termination-and-redundant-diverges, def-owner-mod, has-decl-lint,
-  has-inline-hint, has-mod-lint, has-profile-tag, imported-diverging
+  check-termination-and-redundant-diverges, check-termination-and-redundant-diverges-set,
+  def-owner-mod, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag, imported-diverging
 )
 import cinch/infer/type-conv (builtins, prelim-mod-nat, primitive-kinds)
 import cinch/instance
@@ -100,7 +100,7 @@ import cinch/nominal (GlobalSymbol)
 import cinch/nominal (global-data-core-list, global-data-core-option)
 import cinch/parallel (
   CompileTuning, chunk-list, default-tuning, flatten-lists, tuning-chunk-size,
-  with-phase-arena-list
+  with-phase-arena-chunked
 )
 import cinch/promote
 import cinch/proof (Proposition)
@@ -138,7 +138,7 @@ import cinch/type/syntax (
   UProofFun, URefine, URequire, USigma, UTuple, UType, UUsageArrow, add-error, store-error-count,
   type-text
 )
-import cinch/typing/context (mutation-copyable, wf)
+import cinch/typing/context (mutation-copy-context, wf)
 import cinch/unpack (check-unpacked-records)
 import cinch/usage (UsageShape, read-usage-shape)
 import data/array as array
@@ -608,10 +608,10 @@ check-value-rules tuning word-bits ds datas core st =
       total = length-nat core
       errs =
         if tuning.workers == 1 || total < 16 then
-          with-phase-arena-list 65536 (\batch -> store-errors (check-value-defs word-bits indexed reused-map datas batch empty-st)) core
+          with-phase-arena-chunked 65536 8 (\batch -> store-errors (check-value-defs word-bits indexed reused-map datas batch empty-st)) core
         else
           let chunks = chunk-list (tuning-chunk-size tuning total) core
-          in flatten-lists (parMap (with-phase-arena-list 65536 (\batch -> store-errors (check-value-defs word-bits indexed reused-map datas batch empty-st))) chunks)
+          in flatten-lists (parMap (with-phase-arena-chunked 65536 8 (\batch -> store-errors (check-value-defs word-bits indexed reused-map datas batch empty-st))) chunks)
   in check-global-allocator-rules indexed ds core (add-diagnostics errs st)
 
 finish-module-context-native-inner: Bool -> CompileTuning -> ElaborationImports -> Bool -> String -> PreparedModule -> (Elaboration, list/List McMachineReport, Option (Nat, String))
@@ -663,7 +663,7 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
     ([], _ : _) -> verify-represent-justifications ds repr-specs
     other -> ([], [])) in
   let repr-checked = add-diagnostics repr-j-errs rewritten in
-  let (finished, mutation-copy-context) = (case store-errors repr-checked of
+  let (finished, retained-copy-context) = (case store-errors repr-checked of
     [] -> case check-global-core-retaining tuning linked-kinds env instances datas core usage repr-checked of
       (checked, context) ->
         let closed = check-data-closed datas checked in
@@ -678,18 +678,30 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
   -- The canonical Core list already includes retained named theorems.
   -- Replaying their registration log would emit each policy refusal twice.
   let raw-todos = collect-defs-proof-todos core <> collect-instances-proof-todos instances <> spec-todos in
-  let (proof-todo-rows, todo-store) = case store-errors verified of
-        [] -> check-proof-todos tuning home ds raw-todos verified
-        other -> ([], verified) in
   let imported-div = case imports of
         ElaborationImports (Ok loaded) _ _ _ _ _ _ _ -> imported-diverging (list/map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
         other -> [] in
-  let (redundant-div-rows, divergence-rows, term-store) = case store-errors verified of
-        [] -> check-termination-and-redundant-diverges tuning home ds (is-corec-name kinds) imported-div specs datas core todo-store
-        other -> ([], [], todo-store) in
-  let (redundant-pat-rows, pat-store0) = case store-errors verified of
-        [] -> check-redundant-patterns tuning home ds term-store
-        other -> ([], term-store) in
+  let (proof-todo-rows, redundant-div-rows, divergence-rows, redundant-pat-rows, pat-store0) = case store-errors verified of
+        [] ->
+          if tuning.workers == 1 then
+            let (pt-rows, t-st) = check-proof-todos tuning home ds raw-todos verified
+                (rd-rows, div-rows, trm-st) = check-termination-and-redundant-diverges tuning home ds (is-corec-name kinds) imported-div specs datas core t-st
+                (rp-rows, p-st) = check-redundant-patterns tuning home ds trm-st
+            in (pt-rows, rd-rows, div-rows, rp-rows, p-st)
+          else
+            let empty-st = store-clear-errors verified
+                productive-set = foldl (\acc d ->
+                  let nm = (d: CoreDefinition).name
+                  in if is-corec-name kinds nm then hash-map/insert-str nm () acc else acc) hash-map/empty core
+                ((rd-rows, div-rows, trm-st), (pt-rows, todo-errs, rp-rows, pat-errs)) = parBoth
+                  (\() -> check-termination-and-redundant-diverges-set tuning home ds productive-set imported-div specs datas core empty-st)
+                  (\() ->
+                    let (pt, st-t) = check-proof-todos tuning home ds raw-todos empty-st
+                        (rp, st-p) = check-redundant-patterns tuning home ds empty-st
+                    in (pt, store-errors st-t, rp, store-errors st-p))
+                merged-st = add-diagnostics (todo-errs <> store-errors trm-st <> pat-errs) verified
+            in (pt-rows, rd-rows, div-rows, rp-rows, merged-st)
+        other -> ([], [], [], [], verified) in
   let (convert-warn-rows, pat-store) = case store-errors pat-store0 of
         [] ->
           let local-inst-rows = list/map (\i -> let inst = (i: CoreInstance) in (inst.s, inst.name, inst.scheme)) instances in
@@ -729,7 +741,7 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
         else ([], mutation-store) in
   let elab = (if retain then
         Elaboration (store-errors quote-store) (exports <> finish-bindings quote-store env) (contexts ds) final-core datas effects
-          (CoreClassContext classes retained-classes) instances unkinded law-observations rewrites temporal-rows (linked-kinds.family-context) all-proof-rows (store-proof-goals quote-store) (MutationState mutation-laws (normalized-intrinsic-origins quote-store) closed-quotes (case mutation-copy-context of Some context -> [(list/map (\definition -> (definition: CoreDefinition).name) final-core, mutation-copyable context)]; None -> [])) (tuning.target-profile)
+          (CoreClassContext classes retained-classes) instances unkinded law-observations rewrites temporal-rows (linked-kinds.family-context) all-proof-rows (store-proof-goals quote-store) (MutationState mutation-laws (normalized-intrinsic-origins quote-store) closed-quotes (case retained-copy-context of Some context -> [(list/map (\definition -> (definition: CoreDefinition).name) final-core, mutation-copy-context context)]; None -> [])) (tuning.target-profile)
         else Elaboration (store-errors export-store) (total-pass-bindings env) [] core datas []
           (CoreClassContext [] []) [] [] [] [] [] empty-family-context [] [] (MutationState [] [] [] []) (tuning.target-profile)) in
   (elab, machine-reports, trace-result)

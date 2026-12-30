@@ -55,7 +55,7 @@ import cinch/runtime-ir/array (cpr-agg-type, cpr-borrow-mask, cpr-plan, csr-borr
 import cinch/runtime-ir/alloc (closure, demand-worker, request-demand)
 import cinch/runtime-ir/tail (worker)
 import cinch/runtime-ir/workers (workers)
-import cinch/runtime-ir/post-pass (apply-entry-with-linkage, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf)
+import cinch/runtime-ir/post-pass (apply-entry-with-linkage, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf)
 import cinch/runtime-ir/family-cache (family-cache-filter)
 import cinch/runtime-ir/family-spec (family-layout-errors, specialize-family-layout)
 
@@ -687,20 +687,28 @@ library-emission source-request tuning caps inlining checked provider roots =
       definitions = case source-request of
         Some _ -> raw-definitions
         None -> partial-eval-module scope inline-hints (elaboration-data typed) (elaboration-instances typed) raw-definitions
-      synced-instances = case source-request of
-        Some _ -> elaboration-instances typed
-        None -> sync-instance-definitions definitions (elaboration-instances typed)
-      selected = library-selected-roots roots
-      (bindings, anf-bundle) = index-bindings-and-anf checked definitions
-      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) synced-instances bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
       datas = elaboration-data typed
-      (plan, lss-map) =
+      insts = elaboration-instances typed
+      selected = library-selected-roots roots
+      ((synced-instances, anf-bundle, info, plan), lss-map) =
         if tuning.workers == 1 then
-          (inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info,
-           lss-compute-export-summaries datas roots provider definitions)
+          let synced = case source-request of
+                Some _ -> insts
+                None -> sync-instance-definitions definitions insts
+              (bindings, anf-b) = index-bindings-and-anf-tuned tuning checked definitions
+              inf = ProgramInfo (index-data datas) (elaboration-classes typed) synced bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
+              pl = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions inf
+          in ((synced, anf-b, inf, pl), lss-compute-export-summaries datas roots provider definitions)
         else
           parBoth
-            (\() -> inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info)
+            (\() ->
+              let synced = case source-request of
+                    Some _ -> insts
+                    None -> sync-instance-definitions definitions insts
+                  (bindings, anf-b) = index-bindings-and-anf-tuned tuning checked definitions
+                  inf = ProgramInfo (index-data datas) (elaboration-classes typed) synced bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
+                  pl = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions inf
+              in (synced, anf-b, inf, pl))
             (\() -> lss-compute-export-summaries datas roots provider definitions)
       exports = checked-c-exports (elaboration-bindings typed)
       export-filter = contexts-export-filter (typed.contexts) hash-map/empty hash-map/empty

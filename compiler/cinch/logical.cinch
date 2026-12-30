@@ -17,6 +17,7 @@ import cinch/nominal (
   global-algebra-arithmetic-nonzero, global-data-core-cons, interface-global, interface-identity
 )
 import cinch/nominal (GlobalSymbol)
+import cinch/parallel (CompileTuning, chunk-list, default-tuning, tuning-chunk-size)
 import cinch/total (parse-decimal-value)
 import cinch/type (scheme-body)
 import cinch/type/subst (normalize)
@@ -25,7 +26,9 @@ import cinch/type/syntax (
   UUsageArrow, UVia, add-error
 )
 import data/bool as bool
-import data/list (any, elem, filter, lookup)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list (any, elem, filter, length-nat, lookup, reverse)
 -- Structural and size-change termination (Lee, Jones, Ben-Amram POPL 2001;
 -- Abel & Altenkirch JFP 2002) for erased specification and proof definitions.
 import data/list as list
@@ -35,6 +38,7 @@ import text/scan (string-ends-with)
 
 export specification-names, split-specifications, check-specification, check-specification-scc,
   check-specification-scc-reason, check-runtime-sct-reason, check-runtime-sct-scc-reason,
+  check-runtime-sct-scc-reason-tuned,
   check-local-sct, check-proof-source, proof-clauses-sct, proof-scc-sct-reason
 
 specification-names: list/List Decl -> list/List String
@@ -823,11 +827,56 @@ spec-index-runtime-defs defs idx entries arities = case defs of
       None -> None
       Some arity -> spec-index-runtime-defs rest (idx + 1) ((name, (idx, arity)) : entries) (arity : arities)
 
-check-runtime-sct-scc-reason: Store -> list/List CoreDefinition -> Option String
-check-runtime-sct-scc-reason st defs = case spec-index-runtime-defs defs 0 [] [] of
+spec-index-runtime-map: list/List CoreDefinition -> Nat -> HashMap String (Nat, Nat) -> list/List Nat -> list/List (Nat, Nat, CoreDefinition) -> Option (HashMap String (Nat, Nat), list/List Nat, list/List (Nat, Nat, CoreDefinition))
+spec-index-runtime-map defs idx entries arities indexed = case defs of
+  [] -> Some (entries, reverse arities, reverse indexed)
+  d : rest -> case d of
+    CoreDefinition sp name sc openings givens private clauses ->
+      case spec-def-arity clauses of
+        None -> None
+        Some arity ->
+          spec-index-runtime-map rest (idx + 1) (hash-map/insert-str name (idx, arity) entries) (arity : arities) ((idx, arity, d) : indexed)
+
+spec-collect-indexed-batch: Bool -> Store -> HashMap String (Nat, Nat) -> list/List (Nat, Nat, CoreDefinition) -> Option (list/List SizeGraph)
+spec-collect-indexed-batch allow-eff st callee-map batch =
+  let resolve = spec-head-callee (\nm -> hash-map/lookup-str nm callee-map)
+  in case batch of
+    [] -> Some []
+    (idx, arity, CoreDefinition _ _ _ _ _ _ clauses) : rest ->
+      case spec-collect-clauses-mode allow-eff st resolve idx arity clauses of
+        None -> None
+        Some g1 -> case spec-collect-indexed-batch allow-eff st callee-map rest of
+          None -> None
+          Some g2 -> Some (g1 <> g2)
+
+merge-opt-graphs: list/List (Option (list/List SizeGraph)) -> Option (list/List SizeGraph)
+merge-opt-graphs batches = case batches of
+  [] -> Some []
+  None : _ -> None
+  Some g1 : rest -> case merge-opt-graphs rest of
+    None -> None
+    Some g2 -> Some (g1 <> g2)
+
+check-runtime-sct-scc-reason-tuned: CompileTuning -> Store -> list/List CoreDefinition -> Option String
+check-runtime-sct-scc-reason-tuned tuning st defs = case spec-index-runtime-map defs 0 empty [] [] of
   None -> Some ""
-  Some (entries, arities) ->
-    check-runtime-group st defs arities (spec-head-callee (spec-lookup-callee entries))
+  Some (callee-map, arities, indexed-defs) ->
+    let total = length-nat indexed-defs
+        graphs-opt =
+          if tuning.workers == 1 || total < 4 then
+            spec-collect-indexed-batch True st callee-map indexed-defs
+          else
+            let chunks = chunk-list (tuning-chunk-size tuning total) indexed-defs
+                batches = parMap (spec-collect-indexed-batch True st callee-map) chunks
+            in merge-opt-graphs batches
+    in case graphs-opt of
+      None -> Some ""
+      Some graphs -> case sct-verify-witness arities graphs of
+        SctOk -> None
+        err -> Some (sct-describe-failure (spec-def-names defs) err)
+
+check-runtime-sct-scc-reason: Store -> list/List CoreDefinition -> Option String
+check-runtime-sct-scc-reason st defs = check-runtime-sct-scc-reason-tuned default-tuning st defs
 
 local-callee: Nat -> CoreTerm -> list/List Nat -> Nat -> Option (Nat, Nat)
 local-callee wanted members arities index = case members of

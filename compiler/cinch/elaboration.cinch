@@ -60,8 +60,8 @@ export MkConditionalBinding, MkErasedBinding, MkForeignBinding, MkForeignExport,
 export MkIntrinsicBinding, MkLocalBinding, MkMemoBinding, MkMethodBinding, MkOverloadBinding,
   MkProofBinding
 export MkProofDefinition, MkRefinedLocal, MkRegistrationLookup
-export MkSimpLemma, MkSyntaxBinding, MkValueBinding, MutationState (..), PDKArg, PDKData, PDKEnd,
-  PDKList, PDKNat
+export MkSimpLemma, MkSyntaxBinding, MkValueBinding, MutationCopyContext (..), MutationState (..),
+  MutationUsageEntry (..), PDKArg, PDKData, PDKEnd, PDKList, PDKNat
 export PDKString, PDKTuple, PDKType, PromotedCtorInfo (..), PromotedDataKind, SealedBinding,
   SourceMethod, TemporalRow (..)
 export registration-push
@@ -79,7 +79,7 @@ export elaboration-data, elaboration-data-families,
   elaboration-data-param-kinds
 export elaboration-declarations, elaboration-effects, elaboration-instances,
   elaboration-intrinsic-origins
-export elaboration-law-observations, elaboration-mutation-copyable
+export elaboration-law-observations, elaboration-mutation-copy-context
 export elaboration-mutation-globals, elaboration-mutation-laws, elaboration-native-core
 export elaboration-promoted-ctors, elaboration-promoted-fns, elaboration-divergence,
   elaboration-proof-todos, elaboration-redundant-diverges, elaboration-redundant-patterns
@@ -439,11 +439,21 @@ data CheckedMutationLaw = {
   proof-todos: Result String (list/List String),
 }
 
+data MutationUsageEntry = {
+  mue-name: String,
+  mue-parameters: list/List Quant,
+  mue-fields: list/List (String, list/List UType),
+}
+data MutationCopyContext = {
+  mcc-copies: list/List UType,
+  mcc-data-map: HashMap String CoreData,
+  mcc-usage: HashMap String MutationUsageEntry,
+}
 data MutationState = {
   laws: list/List CheckedMutationLaw,
   origins: list/List IntrinsicOrigin,
   quotes: list/List ClosedMutationQuote,
-  copy-checks: list/List (list/List String, (list/List CoreGiven -> UType -> Bool)),
+  copy-checks: list/List (list/List String, MutationCopyContext),
 }
 elaboration-mutation-laws: Elaboration -> list/List CheckedMutationLaw
 elaboration-mutation-laws e = case e.errors of [] -> e.mutation-state.laws; other -> []
@@ -728,14 +738,14 @@ elaboration-native-core elaboration = elaboration-core elaboration <> native-pri
 elaboration-closed-mutation-quotes: Elaboration -> list/List ClosedMutationQuote
 elaboration-closed-mutation-quotes elaboration = case elaboration.errors of [] -> elaboration.mutation-state.quotes; other -> []
 
-elaboration-mutation-copyable: Elaboration -> String -> Result String (list/List CoreGiven -> UType -> Bool)
-elaboration-mutation-copyable elaboration owner = case elaboration.errors of
-  [] -> selected-mutation-copy-check owner (elaboration.mutation-state.copy-checks) None
+elaboration-mutation-copy-context: Elaboration -> String -> Result String MutationCopyContext
+elaboration-mutation-copy-context elaboration owner = case elaboration.errors of
+  [] -> selected-mutation-copy-context owner (elaboration.mutation-state.copy-checks) None
   other -> Err "mutation ownership requires an error-free checked elaboration"
-selected-mutation-copy-check: String -> list/List (list/List String, (list/List CoreGiven -> UType -> Bool)) -> Option (list/List CoreGiven -> UType -> Bool) -> Result String (list/List CoreGiven -> UType -> Bool)
-selected-mutation-copy-check owner checks found = case checks of
-  [] -> case found of Some check -> Ok check; None -> Err "mutation target has no retained ordinary typing context"
-  (names, check) : rest -> if elem owner names then (case found of
+selected-mutation-copy-context: String -> list/List (list/List String, MutationCopyContext) -> Option MutationCopyContext -> Result String MutationCopyContext
+selected-mutation-copy-context owner checks found = case checks of
+  [] -> case found of Some context -> Ok context; None -> Err "mutation target has no retained ordinary typing context"
+  (names, context) : rest -> if elem owner names then (case found of
     Some previous -> Err "mutation target has ambiguous retained ordinary typing contexts"
-    None -> selected-mutation-copy-check owner rest (Some check))
-    else selected-mutation-copy-check owner rest found
+    None -> selected-mutation-copy-context owner rest (Some context))
+    else selected-mutation-copy-context owner rest found
