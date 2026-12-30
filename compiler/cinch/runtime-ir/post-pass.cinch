@@ -26,7 +26,7 @@ import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string)
 import text/scan (string-split-on, string-starts-with, string-ends-with, string-contains)
-import prim/machine (lt-i64, wrapping-add-i64, wrapping-add-u32)
+import prim/machine (gt-u32, le-u32, lt-i64, lt-u32, wrapping-add-i64, wrapping-add-u32, wrapping-sub-u32)
 import data/string (find-byte-from, find-substring-from, byte-length-i64, byte-length, to-bytes, slice, unpack, Builder, sb-with-capacity, sb-push-str, sb-finish)
 import data/bytes (len, get)
 import text/lex/token (Span)
@@ -37,7 +37,8 @@ import cinch/lowering-scope (lowering-scope-allows-cross-def, lowering-scope-all
 import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size, tuning-lowering-scope, chunk-list, flatten-lists)
 import cinch/anf/ownership (anf-compute-all-ownership)
 import cinch/anf/slab (
-  anf-summary-uses-concurrency, anf-summary-uses-par, anf-summary-uses-view-proxies
+  DefId, anf-slab-def, anf-summary-uses-concurrency, anf-summary-uses-par,
+  anf-summary-uses-view-proxies
 )
 import cinch/anf/summary (
   AnfBundle, anf-build-bundle, anf-check-test-and-bench-boundaries, anf-def-uses-ev-and-val-ops,
@@ -49,7 +50,8 @@ import cinch/typing/mult (declared-nominal-mult, structural-type-is-deep-unique)
 import cinch/usage (UsageShape, export-mult-usage-shape, source-mult-usage-shape)
 import cinch/document
 import cinch/target (TargetProfile, host-profile)
-import data/list (split-at, map, any, all, foldl, foldr, concat-map, find, partition)
+import data/list (split-at, map, any, all, foldl, foldr, concat-map, find, partition, sort-by)
+import data/ordering (EQ, GT, LT, Ordering)
 
 import data/hash-map (HashMap)
 import cinch/runtime-ir/promotion (forward-depth, ww-plan)
@@ -64,7 +66,7 @@ import cinch/runtime-ir/tail (proof-worker-stages-named, source-tail-clauses)
 import cinch/runtime-ir/coalesce (coalesce-fn-ir)
 import cinch/runtime-ir/workers (dispatch-demand, workers)
 
-export apply-entry-with-linkage, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf
+export apply-entry-with-linkage, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, drain-workers-tuned, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf
 
 program-data: ProgramInfo -> list/List CoreData
 program-data info = case info.index-of of DataIndex datas types constructors unpacked vlayouts -> datas
@@ -1079,9 +1081,62 @@ merge-unit unit from-miss acc = case acc of
         let next-state = FrontierState merged-globals merged-code merged-errors merged-layouts next-seen (dict || udict) (serial + umeta) merged-info merged-collected next-dirty (if from-miss then emitted-n + 1 else emitted-n) (if from-miss then reused-n else reused-n + 1) in
         (next-state, more-next)
 
+anf-def-weights-loop: list/List CoreDefinition -> AnfBundle -> U32 -> HashMap String U32 -> HashMap String U32
+anf-def-weights-loop defs bundle idx acc = case defs of
+  [] -> acc
+  d : rest ->
+    let w = case anf-slab-def (bundle.abun-slab) (DefId idx) of
+          Some row ->
+            if le-u32 (row.adef-start-node) (row.adef-root-node) then
+              wrapping-add-u32 (wrapping-sub-u32 (row.adef-root-node) (row.adef-start-node)) 1
+            else 1
+          None -> 1
+    in anf-def-weights-loop rest bundle (wrapping-add-u32 idx 1) (hash-map/insert-str (d.name) w acc)
+
+anf-def-weight-map: list/List CoreDefinition -> AnfBundle -> HashMap String U32
+anf-def-weight-map defs bundle = anf-def-weights-loop defs bundle 0 hash-map/empty
+
+demand-weight: HashMap String U32 -> Demand -> U32
+demand-weight weights demand =
+  let name-opt = case plain-demand demand of
+        Demand nm _ -> Some nm
+        BorrowDemand nm _ -> Some nm
+        CprDemand nm _ -> Some nm
+        CprWwDemand nm _ -> Some nm
+        CsrDemand nm _ -> Some nm
+        WwDemand nm _ -> Some nm
+        EvDemand nm _ _ -> Some nm
+        _ -> None
+  in case name-opt of
+    None -> 1
+    Some nm -> case hash-map/lookup-str nm weights of
+      Some w -> w
+      None -> 1
+
+tag-demands-weight: HashMap String U32 -> list/List Demand -> Nat -> list/List (Nat, U32, Demand) -> list/List (Nat, U32, Demand)
+tag-demands-weight weights ds idx acc = case ds of
+  [] -> reverse acc
+  d : rest -> tag-demands-weight weights rest (idx + 1) ((idx, demand-weight weights d, d) : acc)
+
+compare-demand-lpt: (Nat, U32, Demand) -> (Nat, U32, Demand) -> Ordering
+compare-demand-lpt a b = case (a, b) of
+  ((ia, wa, _), (ib, wb, _)) ->
+    if gt-u32 wa wb then LT
+    else if lt-u32 wa wb then GT
+    else if ia < ib then LT
+    else if ia > ib then GT
+    else EQ
+
+compare-indexed-unit: (Nat, EmittedUnit) -> (Nat, EmittedUnit) -> Ordering
+compare-indexed-unit a b = case (a, b) of
+  ((ia, _), (ib, _)) ->
+    if ia < ib then LT
+    else if ia > ib then GT
+    else EQ
+
 #[diverges]
-workers-frontier-loop: CompileTuning -> list/List CoreDefinition -> InlinePlan -> HashMap String EmittedUnit -> HashMap String Nat -> list/List Demand -> FrontierState -> FrontierState
-workers-frontier-loop tuning definitions plan cache dirty-names frontier state = case frontier of
+workers-frontier-loop: CompileTuning -> list/List CoreDefinition -> InlinePlan -> HashMap String U32 -> HashMap String EmittedUnit -> HashMap String Nat -> list/List Demand -> FrontierState -> FrontierState
+workers-frontier-loop tuning definitions plan weights cache dirty-names frontier state = case frontier of
   [] -> state
   first : rest -> case state of
     FrontierState globals code errors layouts seen dict serial info collected dirty-keys emitted-n reused-n ->
@@ -1093,19 +1148,35 @@ workers-frontier-loop tuning definitions plan cache dirty-names frontier state =
             many ->
               let count = length-nat many in
               if count < 2 || tuning.workers == 1 then map (emit-one-demand definitions info plan) many
-              else parMap (emit-one-demand definitions info plan) many in
+              else if count < 4 || hash-map/is-empty weights then parMap (emit-one-demand definitions info plan) many
+              else
+                let scheduled = sort-by compare-demand-lpt (tag-demands-weight weights many 0 [])
+                    emitted = parMap (\item -> case item of (idx, _, d) -> (idx, emit-one-demand definitions info plan d)) scheduled
+                in map (\pair -> case pair of (_, unit) -> unit) (sort-by compare-indexed-unit emitted) in
       case merge-frontier-ordered hits fresh-units (state, []) of
         (next-state, next-frontier) ->
-          workers-frontier-loop tuning definitions plan cache dirty-names next-frontier next-state
+          workers-frontier-loop tuning definitions plan weights cache dirty-names next-frontier next-state
 
-workers-frontier-tuned: Bool -> CompileTuning -> list/List CoreDefinition -> HashMap String EmittedUnit -> HashMap String Nat -> Writer -> (Writer, Option (HashMap String EmittedUnit), Nat, Nat)
-workers-frontier-tuned retain tuning definitions cache dirty-names w = case w of
+workers-frontier-tuned-with-weights: Bool -> CompileTuning -> list/List CoreDefinition -> HashMap String U32 -> HashMap String EmittedUnit -> HashMap String Nat -> Writer -> (Writer, Option (HashMap String EmittedUnit), Nat, Nat)
+workers-frontier-tuned-with-weights retain tuning definitions weights cache dirty-names w = case w of
   Writer next globals code errors (LayoutPlan layouts) (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) plan) blk ptrs ibounds ->
     let initial-frontier = reverse pending
         start = FrontierState globals code errors layouts keys dict serial info (if retain then Some hash-map/empty else None) hash-map/empty 0 0
-    in case workers-frontier-loop tuning definitions plan cache dirty-names initial-frontier start of
+    in case workers-frontier-loop tuning definitions plan weights cache dirty-names initial-frontier start of
       FrontierState fg fc fe fl fs fd fserial finfo collected fdirty emitted-n reused-n ->
         (Writer 0 fg fc fe (LayoutPlan fl) (RuntimeContext finfo [] [] (WorkerQueue [] fs fd "" fserial False (0, "", [])) plan) "entry" [] hash-map/empty, collected, emitted-n, reused-n)
+
+workers-frontier-tuned: Bool -> CompileTuning -> list/List CoreDefinition -> HashMap String EmittedUnit -> HashMap String Nat -> Writer -> (Writer, Option (HashMap String EmittedUnit), Nat, Nat)
+workers-frontier-tuned retain tuning definitions cache dirty-names w =
+  workers-frontier-tuned-with-weights retain tuning definitions hash-map/empty cache dirty-names w
+
+drain-workers-tuned: Option AnfBundle -> CompileTuning -> list/List CoreDefinition -> Writer -> Writer
+drain-workers-tuned prebuilt-anf tuning definitions w =
+  let weights = case prebuilt-anf of
+        Some b -> anf-def-weight-map definitions b
+        None -> hash-map/empty
+  in case workers-frontier-tuned-with-weights False tuning definitions weights hash-map/empty hash-map/empty w of
+    (emitted, _, _, _) -> emitted
 -- The four pooled parallel entries (runtime ABI 8). They are declared
 -- only when the program contains a parallel primitive, so a program that
 -- uses none emits the same IR bytes as before the builtins existed
@@ -1417,13 +1488,14 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
         else (hash-map/empty, planned)
       other -> (hash-map/empty, planned)
     retain = case cache of None -> False; Some _ -> True
+    weights = anf-def-weight-map definitions anf-bundle
   in case usable of
     (seed-units, seeded-info) ->
-      settle-method-versions-cached retain tuning plan definitions roots seeded-info seed-units dirty-names
+      settle-method-versions-cached retain tuning plan definitions weights roots seeded-info seed-units dirty-names
 #[diverges]
-settle-method-versions-cached: Bool -> CompileTuning -> InlinePlan -> list/List CoreDefinition -> list/List (String, list/List Nat) -> ProgramInfo -> HashMap String EmittedUnit -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
-settle-method-versions-cached retain tuning plan definitions roots info seed-units dirty-names =
-  case workers-frontier-tuned retain tuning definitions seed-units dirty-names (demand-roots roots (empty-writer-with-plan info plan)) of
+settle-method-versions-cached: Bool -> CompileTuning -> InlinePlan -> list/List CoreDefinition -> HashMap String U32 -> list/List (String, list/List Nat) -> ProgramInfo -> HashMap String EmittedUnit -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
+settle-method-versions-cached retain tuning plan definitions weights roots info seed-units dirty-names =
+  case workers-frontier-tuned-with-weights retain tuning definitions weights seed-units dirty-names (demand-roots roots (empty-writer-with-plan info plan)) of
     (emitted, collected, emitted-n, reused-n) ->
       let after-info = writer-program emitted in
       if length-nat (after-info.versions) == length-nat (info.versions)
@@ -1434,7 +1506,7 @@ settle-method-versions-cached retain tuning plan definitions roots info seed-uni
         (emitted, next-cache, emitted-n, reused-n)
       else
         -- Method versions grew: re-settle cleanly without stale cached units.
-        settle-method-versions-cached retain tuning plan definitions roots after-info hash-map/empty dirty-names
+        settle-method-versions-cached retain tuning plan definitions weights roots after-info hash-map/empty dirty-names
 root-symbols: list/List (String, list/List Nat) -> list/List String
 root-symbols roots = case roots of [] -> []; (name, classes) : rest -> (specialized-name name classes) : (root-symbols rest)
 demand-roots: list/List (String, list/List Nat) -> Writer -> Writer

@@ -232,6 +232,10 @@ pub(crate) struct Heap {
     pub(crate) profile: Cell<crate::otel::Cursor>,
     /// After all fields addressed directly by generated code.
     unused: FreshPages,
+    /// Whether the thread currently owning this heap has an active arena.
+    /// Zeroed at creation; cleared on adopt so a recycled heap never carries
+    /// a stale arena flag across threads.
+    pub(crate) in_arena: Cell<bool>,
 }
 
 // SAFETY: the `Cell` fields are only touched by the heap's one owner at a
@@ -958,6 +962,7 @@ impl Shared {
         let h = self.parked;
         if !h.is_null() {
             self.parked = unsafe { (*h).parked_next.get() };
+            unsafe { (*h).in_arena.set(false) };
         }
         h
     }

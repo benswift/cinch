@@ -356,7 +356,11 @@ thread_local! {
 /// ([`ENTERED`] counts the arenas that are entered, running or not).
 #[inline]
 pub(crate) fn replace_current(arena: *mut Arena) -> *mut Arena {
-    CURRENT.with(|c| c.replace(arena))
+    let previous = CURRENT.with(|c| c.replace(arena));
+    if let Some(h) = crate::small::local() {
+        h.in_arena.set(!arena.is_null());
+    }
+    previous
 }
 
 /// The arenas entered across the process, so a thread can skip the
@@ -370,10 +374,14 @@ fn enter(arena: *mut Arena) {
     let previous = replace_current(arena);
     match (previous.is_null(), arena.is_null()) {
         (true, false) => {
-            ENTERED.fetch_add(1, Relaxed);
+            if ENTERED.fetch_add(1, AcqRel) == 0 {
+                crate::small::sync_fast_sole_heap();
+            }
         }
         (false, true) => {
-            ENTERED.fetch_sub(1, Relaxed);
+            if ENTERED.fetch_sub(1, AcqRel) == 1 {
+                crate::small::sync_fast_sole_heap();
+            }
         }
         _ => {}
     }
@@ -707,11 +715,12 @@ pub(crate) unsafe fn new_escape(
 }
 
 /// Create a compiler phase arena (no `grants` tracking, chunk recycling on
-/// unless `CINCH_RC_DEBUG=1`, and `slow_alloc_hooks` enabled so the inline
-/// sole-heap bump fast path does not bypass the arena).
+/// unless `CINCH_RC_DEBUG=1`, and per-thread `small::Heap.in_arena` routing so
+/// entering a phase arena never kicks non-arena threads off
+/// `alloc_block_fast_small`).
 unsafe fn new_phase(bytes: usize) -> *mut Arena {
     let recycle = !crate::heap::rc_debug();
-    unsafe { new_with(bytes, 0, std::ptr::null_mut(), false, recycle, true) }
+    unsafe { new_with(bytes, 0, std::ptr::null_mut(), false, recycle, false) }
 }
 
 /// RAII guard attaching a lightweight worker sub-arena to a parent arena for

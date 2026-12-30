@@ -135,34 +135,46 @@ exports: Elaboration -> ExportIndex -> list/List LoadedInterface -> Json -> Json
 exports typed index interfaces surface rows =
   let share-usage = loaded-share-usage interfaces hash-map/empty in
   exports-with-share typed index interfaces share-usage surface rows
+reverse-json-arr: Json -> Json -> Json
+reverse-json-arr rows acc = case rows of
+  JArr row rest -> reverse-json-arr rest (JArr row acc)
+  other -> acc
+
 exports-with-share: Elaboration -> ExportIndex -> list/List LoadedInterface -> HashMap String UsageShape -> Json -> Json -> Result String (Json, Json)
-exports-with-share typed index interfaces share-usage surface rows = let references = index.references in case rows of
+exports-with-share typed index interfaces share-usage surface rows =
+  case exports-rows-unsorted typed index interfaces share-usage surface rows of
+    Err error -> Err error
+    Ok (values, types) ->
+      Ok (sort-rows "name" (reverse-json-arr values JArrEnd), sort-rows "name" (reverse-json-arr types JArrEnd))
+
+exports-rows-unsorted: Elaboration -> ExportIndex -> list/List LoadedInterface -> HashMap String UsageShape -> Json -> Json -> Result String (Json, Json)
+exports-rows-unsorted typed index interfaces share-usage surface rows = let references = index.references in case rows of
   JArr row rest -> let name = text (field "name" row) in let symbol = text (field "symbol" row) in
-    case exports-with-share typed index interfaces share-usage surface rest of
+    case exports-rows-unsorted typed index interfaces share-usage surface rest of
       Err error -> Err error
       Ok (values, types) -> case indexed-data symbol index of
         Some declaration -> case type-row typed interfaces share-usage references surface name declaration of
           Err error -> Err error
-          Ok actual -> Ok (values, insert-row "name" actual types)
+          Ok actual -> Ok (values, JArr actual types)
         None -> case find-class symbol (elaboration-classes typed) of
           Some description -> case class-nominal description of
-            Ok nominal -> Ok (values, insert-row "name" (abstract-type-row name "full" nominal) types)
+            Ok nominal -> Ok (values, JArr (abstract-type-row name "full" nominal) types)
             Err error -> Err error
           None -> case indexed-abstract-type (elaboration-declarations typed) references symbol of
-            Some (Ok nominal) -> Ok (values, insert-row "name" (with-type-mult (declared-type-mult-opt symbol (elaboration-declarations typed)) (abstract-type-row name "full" nominal)) types)
+            Some (Ok nominal) -> Ok (values, JArr (with-type-mult (declared-type-mult-opt symbol (elaboration-declarations typed)) (abstract-type-row name "full" nominal)) types)
             Some (Err error) -> Err error
             None -> case imported-refinement-type interfaces symbol of
-              Some row -> Ok (values, insert-row "name" (set-field "name" (JStr name) row) types)
+              Some row -> Ok (values, JArr (set-field "name" (JStr name) row) types)
               None -> if constructor-present symbol (elaboration-data typed) then Ok (values, types)
                 else case indexed-binding symbol index of
                   None -> case find (\eff -> symbol == eff.effect-name) (elaboration-effects typed) of
                     Some eff -> case effect-type-row name eff surface of
-                      Ok actual -> Ok (values, insert-row "name" actual types)
+                      Ok actual -> Ok (values, JArr actual types)
                       Err error -> Err error
                     None -> if equation-method-present symbol (elaboration-classes typed) || guarded-instance-name symbol (index.guarded) || promoted-ctor-present symbol (elaboration-promoted-ctors typed) then Ok (values, types)
                       -- A name re-exported from an imported module keeps its defining row.
                       else if is-imported-symbol symbol then (case imported-value-row interfaces name symbol of
-                        Ok actual -> Ok (insert-row "name" actual values, types)
+                        Ok actual -> Ok (JArr actual values, types)
                         Err error -> Err error)
                       else Err (string/concat "export has no retained checked declaration: " name)
                   -- Methods and instance factories have their own contract tables.
@@ -170,7 +182,7 @@ exports-with-share typed index interfaces share-usage surface rows = let referen
                     if role == "method" || role == "instance" || role == "implicit-instance" then Ok (values, types)
                     else case value-row (index.requires-worker) (index.alias-display) typed interfaces references name symbol binding of
                       Err error -> Err error
-                      Ok actual -> Ok (insert-row "name" actual values, types)
+                      Ok actual -> Ok (JArr actual values, types)
   JArrEnd -> Ok (JArrEnd, JArrEnd)
   other -> Err "module has no retained public export table"
 symbols: Json -> Json

@@ -533,7 +533,7 @@ pub(crate) fn track_lifetimes(enabled: bool) {
 /// `CINCH_ALLOC_STATS`, `CINCH_LEAK_CHECK`, `CINCH_RC_DEBUG`, or explicit
 /// `CINCH_HEAP_LIMIT`.
 pub(crate) fn inline_alloc_allowed() -> bool {
-    if SLOW_ALLOC_HOOKS.load(Relaxed) != 0 {
+    if SLOW_ALLOC_HOOKS.load(Relaxed) != 0 || crate::arena::is_active() {
         return false;
     }
     let c = &*CONFIG;
@@ -580,6 +580,9 @@ pub(crate) unsafe fn alloc_block_fast_small(total: usize, header: u64) -> Option
         return None;
     }
     let local = small::local()?;
+    if local.in_arena.get() {
+        return None;
+    }
     let class = small::class_of(total, 8)?;
     let base = unsafe { local.alloc(class) };
     if base.is_null() {

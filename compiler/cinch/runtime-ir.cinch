@@ -55,7 +55,7 @@ import cinch/runtime-ir/array (cpr-agg-type, cpr-borrow-mask, cpr-plan, csr-borr
 import cinch/runtime-ir/alloc (closure, demand-worker, request-demand)
 import cinch/runtime-ir/tail (worker)
 import cinch/runtime-ir/workers (workers)
-import cinch/runtime-ir/post-pass (apply-entry-with-linkage, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf)
+import cinch/runtime-ir/post-pass (apply-entry-with-linkage, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, drain-workers-tuned, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf)
 import cinch/runtime-ir/family-cache (family-cache-filter)
 import cinch/runtime-ir/family-spec (family-layout-errors, specialize-family-layout)
 
@@ -714,7 +714,7 @@ library-emission source-request tuning caps inlining checked provider roots =
       export-filter = contexts-export-filter (typed.contexts) hash-map/empty hash-map/empty
   in case library-bridges export-filter lss-map definitions roots [] (foreign-export-bridges exports (settled-workers-with-plan-tuned-anf (Some anf-bundle) tuning plan definitions (selected <> foreign-export-roots exports) info)) of
     (bridged, base-units) -> case library-dictionary-bridges synced-instances bridged base-units of
-      (dict-bridged, units) -> (workers definitions dict-bridged, units, info, definitions)
+      (dict-bridged, units) -> (drain-workers-tuned (Some anf-bundle) tuning definitions dict-bridged, units, info, definitions)
 emit-runtime-program: CheckedProgram -> Result (list/List Diagnostic) String
 emit-runtime-program checked = emit-runtime-program-with-object checked None
 emit-runtime-program-mode: Bool -> Bool -> CheckedProgram -> Result (list/List Diagnostic) String
