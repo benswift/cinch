@@ -24686,6 +24686,7 @@ impl Checker {
                     | "data/option.Foldable_Option.foldr" => Some("foldr"),
                     "data/list.foldl"
                     | "data/array.foldl"
+                    | "data/list.Foldable_List.fold-until"
                     | "data/list.Foldable_List.foldl"
                     | "data/array.Foldable_Array.foldl" => Some("foldl"),
                     _ => None,

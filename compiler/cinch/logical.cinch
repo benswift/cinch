@@ -609,6 +609,7 @@ structural-method head = case head of
     if structural-fold dict then case slot of
       0 -> Some "foldr"
       1 -> Some "foldl"
+      5 | interface-identity dict == "data/list.Foldable_List" -> Some "list-until"
       _ -> None
     else if slot == 0 && elem (interface-identity dict) ["data/list.Functor_List", "data/array.Functor_Array"] then Some "map"
     else None
@@ -699,7 +700,7 @@ spec-try-ho-call allow-eff st callees self-idx src-arity locals ctors slots pos-
                   Some g2 -> Some (g1 <> g2))
             other -> None)
         _ -> None)
-    else if kind == "foldl" then
+    else if kind == "foldl" || (allow-eff && kind == "list-until") then
       (case args of
         [func-arg, z-arg, xs-arg] ->
           let xs-origins = element-origins st locals ctors slots pos-vars xs-arg in
