@@ -355,6 +355,37 @@ pub(crate) unsafe fn free(p: *mut u8, local: Option<&Heap>) {
     unsafe { free_in_batch(p, local, None) }
 }
 
+/// Snapshot the small-allocator address range for loop-invariant checks inside
+/// `release_graph`. `range_base` is immutable once set and `range_len` only
+/// grows, so a hit proves ownership; a miss falls back to `small::owns`.
+#[inline(always)]
+pub(crate) fn range_snapshot() -> (usize, usize) {
+    (HOT.range_base.load(Relaxed), HOT.range_len.load(Relaxed))
+}
+
+/// Free `base` on its already-verified small-allocator page, returning the
+/// block's class size in bytes for batched accounting at walk completion.
+///
+/// # Safety
+///
+/// `base` is a live block owned by this allocator, not used again.
+#[inline(always)]
+pub(crate) unsafe fn free_small_counted(
+    base: *mut u8,
+    local_ptr: *const Heap,
+    batch: &mut RemoteBatch,
+) -> usize {
+    let page = page_of(base);
+    let size = unsafe { (*page).size as usize };
+    let owner = unsafe { (*page).heap.load(Relaxed) };
+    if std::ptr::eq(local_ptr, owner) {
+        unsafe { (*owner).free_local(page, base.cast()) };
+    } else {
+        unsafe { batch.add(owner, base.cast()) };
+    }
+    size
+}
+
 /// Like [`free`], but a graph release can collect remote frees until
 /// the walk ends. Local blocks always go straight to their own page.
 ///

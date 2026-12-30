@@ -761,18 +761,59 @@ task-seen-type ty seen = any (\old ->
       other -> equal-type ty old)) seen
 -- A partial imported constructor table or an opaque resource supplies no
 -- structural Copy evidence.
+is-copyable-prim-name: String -> Bool
+is-copyable-prim-name name =
+  if string-starts-with "i." name || string-starts-with "m." name then False
+  else case name of
+    "Int" -> True
+    "Nat" -> True
+    "Bool" -> True
+    "Unit" -> True
+    "Char" -> True
+    "AtomicCell" -> True
+    "SelectCell" -> True
+    "I8" -> True
+    "I16" -> True
+    "I32" -> True
+    "I64" -> True
+    "Isize" -> True
+    "U8" -> True
+    "U16" -> True
+    "U32" -> True
+    "U64" -> True
+    "Usize" -> True
+    "I128" -> True
+    "U128" -> True
+    "F32" -> True
+    "F64" -> True
+    _ -> False
+
+is-shareable-prim-name: String -> Bool
+is-shareable-prim-name name =
+  if string-starts-with "i." name then
+    name == global-data-string-string || name == "i.data$2fpath$2ePath"
+  else if string-starts-with "m." name then False
+  else name == "String" || name == "Symbol" || is-copyable-prim-name name
+
+is-transfer-prim-name: String -> Bool
+is-transfer-prim-name name =
+  if string-starts-with "i." name then
+    name == global-data-string-string || name == "i.data$2fpath$2ePath"
+  else if string-starts-with "m." name then False
+  else name == "Bytes" || name == "String" || name == "Symbol" || is-copyable-prim-name name
+
 #[diverges]
 copyable-type-in: HashMap String CoreData -> HashMap String UsageShape -> list/List UType -> Nat -> UType -> Bool
 copyable-type-in data-map usage seen fuel ty = if fuel == 0 then False else let remaining = fuel - 1 in case task-base ty of
   UTuple fields -> copyable-tuple-in data-map usage seen remaining fields
   USigma id name domain body -> copyable-type-in data-map usage seen remaining domain && copyable-type-in data-map usage seen remaining body
-  UApp (UCon name (KFun KType KType)) element -> if cell-type-name name || has name ["RawPtr", "Borrowed", "MaybeNull"] then True else if name == "Managed" || name == "LocalManaged" || name == "Owned" then False else if array-type-name name then copyable-type-in data-map usage seen remaining element
+  UApp (UCon name (KFun KType KType)) element -> if cell-type-name name || name == "RawPtr" || name == "Borrowed" || name == "MaybeNull" then True else if name == "Managed" || name == "LocalManaged" || name == "Owned" then False else if array-type-name name then copyable-type-in data-map usage seen remaining element
     else copyable-data-in data-map usage seen remaining ty
   UApp (UApp (UCon name kind) region) carrier -> if name == "Ref" then
     (case borrowed-carrier (task-base ty) of Some payload -> True; None -> False)
     else if name == "FixedArray" then copyable-type-in data-map usage seen remaining carrier
     else copyable-data-in data-map usage seen remaining ty
-  UCon name KType -> has name ["Int", "Nat", "Bool", "Unit", "Char", "AtomicCell", "SelectCell", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "I128", "U128", "F32", "F64"]
+  UCon name KType -> is-copyable-prim-name name
     || copyable-data-in data-map usage seen remaining ty
   other -> copyable-data-in data-map usage seen remaining ty
 #[diverges]
@@ -859,13 +900,13 @@ typing-ptr-decays context carrier pointee =
   equal-type-in context carrier pointee
   || (case typing-fixed-array-elem carrier of Some elem -> equal-type-in context elem pointee; None -> False)
 shareable-stdlib-unary: String -> Bool
-shareable-stdlib-unary name = name == interface-global "data/set.Set"
+shareable-stdlib-unary name = name == "i.data$2fset$2eSet"
 shareable-stdlib-binary: String -> Bool
 shareable-stdlib-binary name =
-  name == interface-global "data/hash-map.HashMap"
-  || name == interface-global "data/map.Map"
-  || name == interface-global "cinch/soa/storable.FrozenCol"
-  || name == source-global "cinch/soa/storable" "FrozenCol"
+  name == "i.data$2fhash$2dmap$2eHashMap"
+  || name == "i.data$2fmap$2eMap"
+  || name == "i.cinch$2fsoa$2fstorable$2eFrozenCol"
+  || name == "m.cinch$2fsoa$2fstorable.FrozenCol"
   || name == "FrozenCol"
 task-shareable: TypingContext -> list/List UType -> Nat -> UType -> Bool
 task-shareable context seen fuel ty = case task-shareable-walk context seen fuel ty of
@@ -874,7 +915,7 @@ task-shareable context seen fuel ty = case task-shareable-walk context seen fuel
 #[diverges]
 task-shareable-walk: TypingContext -> list/List UType -> Nat -> UType -> Option (list/List UType)
 task-shareable-walk context seen fuel ty = if fuel == 0 then None else if scoped-share context (task-base ty) then Some seen else case task-base ty of
-  UCon name KType -> if has name ["Int", "Nat", "Bool", "Unit", "Char", "Symbol", "String", "AtomicCell", "SelectCell", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "I128", "U128", "F32", "F64"] || name == global-data-string-string || name == interface-global "data/path.Path" then Some seen else task-data-walk context True seen fuel ty
+  UCon name KType -> if is-shareable-prim-name name then Some seen else task-data-walk context True seen fuel ty
   UTuple fields -> task-fields-walk context True seen fuel fields
   USigma id name domain body -> case task-property-walk context True seen fuel domain of
     None -> None
@@ -910,7 +951,7 @@ task-shareable-walk context seen fuel ty = if fuel == 0 then None else if scoped
 #[diverges]
 task-region-free-walk: TypingContext -> list/List UType -> Nat -> UType -> Option (list/List UType)
 task-region-free-walk context seen fuel ty = if fuel == 0 then None else case task-base ty of
-  UCon name KType -> if has name ["Int", "Nat", "Bool", "Unit", "Char", "String", "Bytes", "Symbol", "AtomicCell", "SelectCell", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "I128", "U128", "F32", "F64"] || name == global-data-string-string || name == interface-global "data/path.Path" then Some seen else task-data-walk context False seen fuel ty
+  UCon name KType -> if is-transfer-prim-name name then Some seen else task-data-walk context False seen fuel ty
   UTuple fields -> task-fields-walk context False seen fuel fields
   USigma id name domain body -> case task-property-walk context False seen fuel domain of
     None -> None
@@ -1037,7 +1078,7 @@ share-summary-data-walk datas usage seen fuel ty =
 share-summary-walk: HashMap String CoreData -> HashMap String UsageShape -> list/List UType -> Nat -> UType -> Option (list/List UType)
 share-summary-walk datas usage seen fuel ty = if fuel == 0 then None else case task-base ty of
   UCon name KType ->
-    if has name ["Int", "Nat", "Bool", "Unit", "Char", "Symbol", "String", "AtomicCell", "SelectCell", "I8", "I16", "I32", "I64", "Isize", "U8", "U16", "U32", "U64", "Usize", "I128", "U128", "F32", "F64"] || name == global-data-string-string || name == interface-global "data/path.Path" then Some seen
+    if is-shareable-prim-name name then Some seen
     else share-summary-data-walk datas usage seen fuel ty
   UBound id name KType -> Some seen
   UTuple fields -> share-summary-fields datas usage seen fuel fields

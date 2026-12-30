@@ -49,8 +49,8 @@ export loaded-identities, loaded-names
 export load-interface, load-interface-set, validate-interface-set, validate-interfaces
 export ValidatedInterfaces (..), load-validated-interfaces, validated-interface-sources-match,
   validated-interface-references-match, known-contract-end, canonical-interface-validation
-export BaseInterfaceContext (..), prepare-base-interface-context, extend-validated-interfaces,
-  load-packed-contract
+export BaseInterfaceContext (..), prepare-base-interface-context, extend-base-interface-context,
+  extend-validated-interfaces, load-packed-contract
 export load-referenced-object-interfaces
 export load-interface-from-contract, load-interface-set-from-contracts
 export load-validated-package-contracts
@@ -1953,8 +1953,10 @@ prepare-base-interface-context admitted = case canonical-interface-validation ad
   Err message -> Err message
   Ok canonical -> let ms = canonical.interfaces-members in Ok (BaseInterfaceContext canonical (native-public-exporters ms empty) (law-exporters ms))
 extend-validated-interfaces: BaseInterfaceContext -> list/List LoadedInterface -> Result String ValidatedInterfaces
-extend-validated-interfaces base added = case added of
-  [] -> Ok (base.base-validated)
+extend-validated-interfaces base added = case extend-base-interface-context base added of Err m -> Err m; Ok next -> Ok (next.base-validated)
+extend-base-interface-context: BaseInterfaceContext -> list/List LoadedInterface -> Result String BaseInterfaceContext
+extend-base-interface-context base added = case added of
+  [] -> Ok base
   _ -> let bv = base.base-validated in case unique-interface-table added (bv.indexed) of
     None -> Err "duplicate interface module in resolved context"
     Some indexed1 ->
@@ -1964,30 +1966,27 @@ extend-validated-interfaces base added = case added of
       in case verify-set added ix1 of
         Err m -> Err m
         Ok _ -> case index-closures added (bv.closures) of
-          -- A batch can arrive out of dependency order. Use the same
-          -- topological validation (including cycle checks) as a fresh load.
-          None -> validate-indexed-interfaces members1 ix1
+          -- Out-of-order batch: reuse full topological validation (including cycles).
+          None -> case validate-indexed-interfaces members1 ix1 of Err m -> Err m; Ok v -> prepare-base-interface-context v
           Some closures1 -> case verify-nominal-set added ix1 closures1 empty of
             Err m -> Err m
-            Ok _ -> case verify-native-set-with (native-public-exporters added (base.base-exporters)) added closures1 of
+            Ok _ -> let exporters1 = native-public-exporters added (base.base-exporters) in case verify-native-set-with exporters1 added closures1 of
               Err m -> Err m
               Ok _ -> case verify-body-set added ix1 closures1 (BodyAdmissions empty empty) of
                 Err m -> Err m
-                Ok _ -> Ok (ValidatedInterfaces members1 indexed1 closures1 True)
+                Ok _ -> Ok (BaseInterfaceContext (ValidatedInterfaces members1 indexed1 closures1 True) exporters1 laws1)
 
 unique-interface-table: list/List LoadedInterface -> HashMap String LoadedInterface -> Option (HashMap String LoadedInterface)
 unique-interface-table loaded seen = case loaded of
   [] -> Some seen
-  i : rest -> let name = i.name in case hash-map/lookup name seen of
-    Some previous -> None
-    None -> unique-interface-table rest (hash-map/insert name i seen)
+  i : rest -> case hash-map/lookup (i.name) seen of
+    Some _ -> None
+    None -> unique-interface-table rest (hash-map/insert (i.name) i seen)
 
 missing-ref: list/List (String, String) -> InterfaceIndex -> Bool
 missing-ref refs ix = case refs of
   [] -> False
-  (name, hash) : rest -> case interface-by-name ix name of
-    None -> True
-    Some i -> missing-ref rest ix
+  (name, _) : rest -> case interface-by-name ix name of None -> True; Some _ -> missing-ref rest ix
 
 missing-dependency: list/List LoadedInterface -> InterfaceIndex -> Bool
 missing-dependency remaining ix = any (\i -> missing-ref (i.imports) ix) remaining

@@ -321,30 +321,33 @@ constructor-parent symbol datas = case datas of
     else constructor-parent symbol rest
 
 #[diverges]
-nominal-rows-closed: list/List String -> list/List String -> list/List Decl -> list/List CoreData -> list/List CoreClass -> list/List CoreEffect -> HashMap String Json -> Json -> Result String Json
+nominal-rows-closed: list/List String -> HashMap String Bool -> list/List Decl -> list/List CoreData -> list/List CoreClass -> list/List CoreEffect -> HashMap String Json -> Json -> Result String Json
 nominal-rows-closed queue seen declarations datas classes effects imported acc = case queue of
   [] -> Ok acc
-  name : rest -> if elem name seen then nominal-rows-closed rest seen declarations datas classes effects imported acc else
-    case hash-map/lookup name imported of
-      Some row -> case insert-nominal row acc of
-        Err error -> Err error
-        Ok next -> nominal-rows-closed rest (name : seen) declarations datas classes effects imported next
-      None | promoted-ctor-name name ->
-        case constructor-parent (strip-ctor-prefix name) datas of
+  name : rest -> case hash-map/lookup-str name seen of
+    Some _ -> nominal-rows-closed rest seen declarations datas classes effects imported acc
+    None ->
+      let seen1 = hash-map/insert-str name True seen in
+      case hash-map/lookup name imported of
+        Some row -> case insert-nominal row acc of
           Err error -> Err error
-          Ok parent -> nominal-rows-closed (parent : rest) (name : seen) declarations datas classes effects imported acc
-      None ->
-        let is-helper = is-unexported-local-type name declarations in
-        case source-nominal is-helper name declarations datas classes effects of
-          Err error -> Err error
-          Ok row -> case insert-nominal row acc of
+          Ok next -> nominal-rows-closed rest seen1 declarations datas classes effects imported next
+        None | promoted-ctor-name name ->
+          case constructor-parent (strip-ctor-prefix name) datas of
             Err error -> Err error
-            Ok next ->
-              let extra = if is-helper then usage-json-references (field "usage" row) else [] in
-              nominal-rows-closed (extra <> rest) (name : seen) declarations datas classes effects imported next
+            Ok parent -> nominal-rows-closed (parent : rest) seen1 declarations datas classes effects imported acc
+        None ->
+          let is-helper = is-unexported-local-type name declarations in
+          case source-nominal is-helper name declarations datas classes effects of
+            Err error -> Err error
+            Ok row -> case insert-nominal row acc of
+              Err error -> Err error
+              Ok next ->
+                let extra = if is-helper then usage-json-references (field "usage" row) else [] in
+                nominal-rows-closed (extra <> rest) seen1 declarations datas classes effects imported next
 nominal-rows: list/List String -> list/List Decl -> list/List CoreData -> list/List CoreClass -> list/List CoreEffect -> HashMap String Json -> Result String Json
 nominal-rows names declarations datas classes effects imported =
-  nominal-rows-closed names [] declarations datas classes effects imported JArrEnd
+  nominal-rows-closed names empty declarations datas classes effects imported JArrEnd
 scheme-nominals: Scheme -> list/List Decl -> list/List CoreData -> list/List CoreClass -> list/List CoreEffect -> HashMap String Json -> Result String Json
 scheme-nominals scheme declarations datas classes effects imported = case combine (quant-references (scheme-params scheme))
   (combine (requirement-references (scheme-requirements scheme)) (type-references (scheme-body scheme))) of
@@ -524,20 +527,23 @@ merge-nominals first second = case first of
   JArrEnd -> Ok second
   other -> Err "invalid defining nominal closure"
 #[diverges]
-referenced-refinements: list/List Decl -> HashMap String Decl -> list/List String -> list/List String -> Result String Json
+referenced-refinements: list/List Decl -> HashMap String Decl -> list/List String -> HashMap String Bool -> Result String Json
 referenced-refinements declarations refinements names seen = case names of
   [] -> Ok JArrEnd
-  name : rest -> if elem name seen then referenced-refinements declarations refinements rest seen else
-    (case hash-map/lookup name refinements of
-      None -> referenced-refinements declarations refinements rest (name : seen)
-      Some declaration -> case declaration of
-        DRefine sp actual params binder predicate -> let refs = (declaration-references [DData sp actual params [], DSig sp actual predicate] <>
-          (case binder.kind of Some carrier -> declaration-references [DSig sp actual carrier]; None -> [])) in
-          case (refinement-nominal declarations declaration, referenced-refinements declarations refinements (refs <> rest) (name : seen)) of
-            (Ok row, Ok more) -> insert-nominal row more
-            (Err error, other) -> Err error
-            (other, Err error) -> Err error
-        other -> Err "invalid checked refinement provenance")
+  name : rest -> case hash-map/lookup-str name seen of
+    Some _ -> referenced-refinements declarations refinements rest seen
+    None ->
+      let seen1 = hash-map/insert-str name True seen in
+      (case hash-map/lookup name refinements of
+        None -> referenced-refinements declarations refinements rest seen1
+        Some declaration -> case declaration of
+          DRefine sp actual params binder predicate -> let refs = (declaration-references [DData sp actual params [], DSig sp actual predicate] <>
+            (case binder.kind of Some carrier -> declaration-references [DSig sp actual carrier]; None -> [])) in
+            case (refinement-nominal declarations declaration, referenced-refinements declarations refinements (refs <> rest) seen1) of
+              (Ok row, Ok more) -> insert-nominal row more
+              (Err error, other) -> Err error
+              (other, Err error) -> Err error
+          other -> Err "invalid checked refinement provenance")
 -- Every query name a declaration answers for, paired with the references
 -- the walk below used to emit for it. The order is the walk's order.
 #[diverges]
@@ -653,4 +659,4 @@ earliest-signature signatures names best = foldl (\acc name -> case hash-map/loo
       None -> Some (position, ty)) best names
 binding-refinements: list/List Decl -> DeclarationReferences -> String -> Result String Json
 binding-refinements declarations index name = case index of
-  DeclarationReferences references refinements signatures opaques type-families imported -> referenced-refinements declarations refinements (binding-reference-names name index) []
+  DeclarationReferences references refinements signatures opaques type-families imported -> referenced-refinements declarations refinements (binding-reference-names name index) empty

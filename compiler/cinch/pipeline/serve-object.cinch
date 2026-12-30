@@ -15,8 +15,9 @@ import cinch/infer/body (
 )
 import cinch/inputs (read-interface-inputs)
 import cinch/load (
-  BaseInterfaceContext, LoadedInterface, ValidatedInterfaces, extend-validated-interfaces,
-  load-packed-contract, prepare-base-interface-context, validate-interfaces
+  BaseInterfaceContext, LoadedInterface, ValidatedInterfaces, extend-base-interface-context,
+  extend-validated-interfaces, load-packed-contract, prepare-base-interface-context,
+  validate-interfaces
 )
 import cinch/object (RuntimeObject, extend-runtime-object, read-object-unit-roots)
 import cinch/object/admission (read-runtime-object-config)
@@ -101,6 +102,7 @@ data LayerIndexes = {
   indexed-scopes: ResolutionCache,
   indexed-fixities: HashMap String Module,
   pending-layers: list/List CachedLayer,
+  indexed-ctx: Option BaseInterfaceContext,
 }
 data ServeObjectBase = {
   base-ctx: BaseInterfaceContext,
@@ -209,9 +211,14 @@ add-scope: LayerIndexes -> CachedLayer -> LayerIndexes
 add-scope prior layer =
   let entry = layer.layer-scope
       header = entry.scope-header
+      next-ctx = case prior.indexed-ctx of
+        None -> None
+        Some bctx -> case extend-base-interface-context bctx [layer.layer-iface] of
+          Ok updated -> Some updated
+          Err _ -> None
   in LayerIndexes (prior.indexed-provider) (add-projection (prior.indexed-nominals) (layer.layer-projection))
-    (add-resolution-scope entry (prior.indexed-scopes))
-    (hash-map/insert (header.name) header (prior.indexed-fixities)) (prior.pending-layers)
+    (add-resolution-scope (layer.layer-iface) entry (prior.indexed-scopes))
+    (hash-map/insert (header.name) header (prior.indexed-fixities)) (prior.pending-layers) next-ctx
 
 -- Only complete prefixes enter the cache. A preview can occur anywhere
 -- in topological order, so defer its entire ABI suffix, in that order.
@@ -259,27 +266,37 @@ run-served-module base contracts req layers previous =
     Ok _ ->
       let added-ifaces = map (\l -> (l: CachedLayer).layer-iface) layers
           ctx = base.base-ctx
-          checked-interfaces = case req.req-output of
+          validate-fallback = \() -> case req.req-output of
             LibraryLayer _ _ -> extend-validated-interfaces ctx added-ifaces
             ObjectClient _ _ _ -> case added-ifaces of
               [] -> Ok ctx.base-validated
               _ -> validate-interfaces (sort-by compare-interface-names (((ctx.base-validated).interfaces-members) <> added-ifaces))
-      in case checked-interfaces of
-        Err msg -> do
-          status <- write-failure ir ("bootstrap.interfaces: " <> msg) pipeline-interface-failed
-          (status, previous)
-        Ok admitted -> case request-indexes (base.base-indexes) layers previous of
-          Err msg -> do
+      in case request-indexes (base.base-indexes) layers previous of
+        Err msg -> case validate-fallback () of
+          Err iface-msg -> do
+            status <- write-failure ir ("bootstrap.interfaces: " <> iface-msg) pipeline-interface-failed
+            (status, previous)
+          Ok _ -> do
             status <- write-failure ir ("bootstrap.object: " <> msg) pipeline-interface-failed
             (status, previous)
-          Ok (indexes, path) -> do
-            arena <- arena-new phase-arena-first-chunk
-            status <- emit-served-module base contracts req admitted indexes
-            arena-leave arena
-            (status, path)
+        Ok (indexes, path) ->
+          let checked-interfaces = case req.req-output of
+                LibraryLayer _ _ -> case indexes.indexed-ctx of
+                  Some ready -> Ok (ready.base-validated)
+                  None -> extend-validated-interfaces ctx added-ifaces
+                ObjectClient _ _ _ -> validate-fallback ()
+          in case checked-interfaces of
+            Err msg -> do
+              status <- write-failure ir ("bootstrap.interfaces: " <> msg) pipeline-interface-failed
+              (status, previous)
+            Ok admitted -> do
+              arena <- arena-new phase-arena-first-chunk
+              status <- emit-served-module base contracts req admitted indexes
+              arena-leave arena
+              (status, path)
 
 emit-served-module: ServeObjectBase -> ContractCache -> ServeObjectRequest -> ValidatedInterfaces -> LayerIndexes -> [IO] Int
-emit-served-module base contracts req admitted (LayerIndexes provider index scopes fixities pending) =
+emit-served-module base contracts req admitted (LayerIndexes provider index scopes fixities pending _) =
   let ir = from-string (req.req-ir)
       name = req.req-name
       source = req.req-source
@@ -352,6 +369,6 @@ serve-object-worker-tuned tuning inlining profile manifest configuration =
             projections = map project-interface ((base-ctx.base-validated).interfaces-members)
             contracts = foldl cache-interface-contracts empty-contract-cache projections
             nominals = foldl add-projection empty-nominal-index projections
-            base = ServeObjectBase base-ctx (LayerIndexes provider nominals (prepare-resolution-cache scopes (base-ctx.base-validated)) fixities []) tuning (effective-inlining tuning inlining) profile
+            base = ServeObjectBase base-ctx (LayerIndexes provider nominals (prepare-resolution-cache scopes (base-ctx.base-validated)) fixities [] (Some base-ctx)) tuning (effective-inlining tuning inlining) profile
           in case ioWrite (to-bytes "ready\n") of
             _ -> serve-object-loop (to-bytes "\n") (to-bytes "\r") base (WorkerCache empty contracts) []

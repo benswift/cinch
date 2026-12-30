@@ -54,7 +54,8 @@ export safe-load-u8, safe-store-u8, safe-load-u16-le, safe-store-u16-le
 export safe-load-u32-le, safe-store-u32-le, safe-load-u64-le, safe-store-u64-le
 export ColBuilder, cbuild-empty, cbuild-with-capacity, cbuild-length, cbuild-length-keep,
   cbuild-is-empty
-export cbuild-get-or-keep, cbuild-push, cbuild-push-only, cbuild-set, cbuild-to-packed, freeze-col
+export cbuild-get-or-keep, cbuild-load-u64-at-keep, cbuild-push, cbuild-push-only, cbuild-set,
+  cbuild-to-packed, freeze-col
 export FrozenCol, fcol-empty, fcol-from-packed, fcol-to-packed, fcol-length, fcol-is-empty
 export fcol-byte-length, fcol-get, fcol-get-or, fcol-slice, fcol-raw-bytes
 export DenseCol, dcol-empty, dcol-with-capacity, dcol-length, dcol-is-empty
@@ -567,6 +568,19 @@ cbuild-get-or-keep fallback builder k = case builder of
       let stride = storable-size (Proxy: Proxy a) in
       (MkColBuilder buf len cap, storable-peek buf (wrapping-u64-to-i64 (wrapping-mul-u64 i stride)))
     else (MkColBuilder buf len cap, fallback)
+
+-- | Read a little-endian `U64` at `field-off` bytes inside row `k` without
+-- allocating a boxed record via `storable-peek`.
+cbuild-load-u64-at-keep: forall idx a. (ArenaIndex idx, Storable a) => (ColBuilder idx a) %1 -> idx -> U64 -> (ColBuilder idx a, U64)
+cbuild-load-u64-at-keep builder k field-off = case builder of
+  MkColBuilder buf len cap ->
+    let i = idx-to-u64 k in
+    if lt-u64 i len then
+      let stride = storable-size (Proxy: Proxy a)
+          byte-off = wrapping-u64-to-i64 (wrapping-add-u64 (wrapping-mul-u64 i stride) field-off)
+          val = safe-load-u64-le buf byte-off
+      in (MkColBuilder buf len cap, val)
+    else (MkColBuilder buf len cap, 0)
 
 cbuild-set: forall idx a. (ArenaIndex idx, Storable a) => (ColBuilder idx a) %1 -> idx -> a -> ColBuilder idx a
 cbuild-set builder k val = case builder of

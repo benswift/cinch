@@ -810,6 +810,18 @@ pub(crate) unsafe fn free_raw_system(ptr: *mut u8, layout: Layout) {
 ///
 /// `base` is the start of a live block [`alloc_block`] returned, not
 /// used again.
+#[inline]
+pub(crate) fn finish_release_batch(local: Option<&Heap>, blocks: u64, bytes: usize) {
+    if blocks != 0 {
+        Counter::of(local).add(|t| &t.freed, blocks);
+        #[cfg(test)]
+        THREAD_FREED.with(|c| c.set(c.get() + blocks));
+    }
+    if bytes != 0 {
+        discharge(local, bytes);
+    }
+}
+
 #[inline(always)]
 pub(crate) unsafe fn try_free_small_fast(
     local: Option<&Heap>,

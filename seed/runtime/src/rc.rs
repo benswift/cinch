@@ -918,6 +918,45 @@ unsafe fn release(root: *mut u8, h: u64, debug: bool) {
     unsafe { release_graph(root, h, debug, local) };
 }
 
+struct ReleaseBatch<'a> {
+    local: Option<&'a crate::small::Heap>,
+    blocks: u64,
+    bytes: usize,
+}
+
+impl Drop for ReleaseBatch<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        crate::heap::finish_release_batch(self.local, self.blocks, self.bytes);
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dispose_graph_block(
+    p: *mut u8,
+    h: u64,
+    debug: bool,
+    local: Option<&crate::small::Heap>,
+    local_ptr: *const crate::small::Heap,
+    fast_free: bool,
+    range_base: usize,
+    range_len: usize,
+    batch: &mut crate::small::RemoteBatch,
+    stats: &mut ReleaseBatch<'_>,
+) {
+    if fast_free && unsafe { crate::abi::can_free_directly(p, h) } {
+        let base = unsafe { p.sub(block::HEADER_BYTES) };
+        if (base as usize).wrapping_sub(range_base) < range_len {
+            let sz = unsafe { crate::small::free_small_counted(base, local_ptr, batch) };
+            stats.blocks += 1;
+            stats.bytes += sz;
+            return;
+        }
+    }
+    unsafe { dispose(p, h, debug, local) };
+}
+
 /// The iterative release (module docs) for a non-leaf block `root` whose
 /// header is `h`: free `root` and every block only it kept alive, children
 /// before parents, slots in reverse order.
@@ -940,9 +979,18 @@ unsafe fn release_graph(
     if !live_kind(block::kind(h)) {
         corrupt();
     }
-    // Batch only the return of dead small blocks to other heaps. Counts,
-    // finalizers and local reuse retain the walk's normal order.
+    // Batch only the return of dead small blocks to other heaps and the
+    // per-walk freed-block/byte tally. Counts, finalizers and local reuse
+    // retain the walk's normal order.
+    let fast_free = !debug && !recording_disposal_order() && crate::heap::fast_free_enabled();
+    let (range_base, range_len) = crate::small::range_snapshot();
+    let local_ptr = local.map_or(std::ptr::null(), |hp| hp as *const crate::small::Heap);
     let mut batch = crate::small::RemoteBatch::default();
+    let mut stats = ReleaseBatch {
+        local,
+        blocks: 0,
+        bytes: 0,
+    };
     let mut cur = root;
     let mut parent: *mut u8 = std::ptr::null_mut();
     // The slots of `cur` still to visit, or `None` on a fresh visit.
@@ -989,14 +1037,24 @@ unsafe fn release_graph(
                 };
                 if let Some(ch) = dying {
                     if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
-                        unsafe { dispose_fast(c, ch, debug, local, Some(&mut batch)) };
+                        unsafe {
+                            dispose_graph_block(
+                                c, ch, debug, local, local_ptr, fast_free, range_base, range_len,
+                                &mut batch, &mut stats,
+                            )
+                        };
                         continue;
                     }
                     if !live_kind(block::kind(ch)) {
                         corrupt();
                     }
                     if !debug && !recording_disposal_order() && mask == 0 {
-                        unsafe { dispose_fast(cur, h, debug, local, Some(&mut batch)) };
+                        unsafe {
+                            dispose_graph_block(
+                                cur, h, debug, local, local_ptr, fast_free, range_base, range_len,
+                                &mut batch, &mut stats,
+                            )
+                        };
                         cur = c;
                         h = ch;
                         continue 'outer;
@@ -1062,7 +1120,12 @@ unsafe fn release_graph(
                 if let Some(ch) = dying {
                     if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
                         // Leaf child: dispose directly without parking `cur`.
-                        unsafe { dispose(c, ch, debug, local) };
+                        unsafe {
+                            dispose_graph_block(
+                                c, ch, debug, local, local_ptr, fast_free, range_base, range_len,
+                                &mut batch, &mut stats,
+                            )
+                        };
                         continue;
                     }
                     if !live_kind(block::kind(ch)) {
@@ -1074,7 +1137,12 @@ unsafe fn release_graph(
                     // lists and right-leaning spines). Disabled under `RC_DEBUG`
                     // and when test-only disposal-order logging (`freed_by`) is active.
                     if !debug && !recording_disposal_order() && scan.counted_below(at).is_none() {
-                        unsafe { dispose(cur, h, debug, local) };
+                        unsafe {
+                            dispose_graph_block(
+                                cur, h, debug, local, local_ptr, fast_free, range_base, range_len,
+                                &mut batch, &mut stats,
+                            )
+                        };
                         cur = c;
                         h = ch;
                         continue 'outer;
@@ -1101,7 +1169,12 @@ unsafe fn release_graph(
             h = ch;
             continue;
         }
-        unsafe { dispose_fast(cur, h, debug, local, Some(&mut batch)) };
+        unsafe {
+            dispose_graph_block(
+                cur, h, debug, local, local_ptr, fast_free, range_base, range_len,
+                &mut batch, &mut stats,
+            )
+        };
         if parent.is_null() {
             return;
         }

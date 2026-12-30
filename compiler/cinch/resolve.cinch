@@ -1446,9 +1446,13 @@ prepare-resolution-cache scopes ready =
   let ordered = ready.interfaces-members in
   ResolutionCache scopes (Some (ordered, extend-declarations scopes initial-declarations ordered))
 
-add-resolution-scope: PreparedScope -> ResolutionCache -> ResolutionCache
-add-resolution-scope entry (ResolutionCache scopes prefix) =
-  ResolutionCache (hash-map/insert (entry.scope-header.name) entry scopes) prefix
+add-resolution-scope: LoadedInterface -> PreparedScope -> ResolutionCache -> ResolutionCache
+add-resolution-scope iface entry (ResolutionCache scopes prefix) =
+  let scopes1 = hash-map/insert (entry.scope-header.name) entry scopes
+      prefix1 = case prefix of
+        Some (base, prepared) -> Some (base <> [iface], extend-declarations scopes1 prepared [iface])
+        None -> None
+  in ResolutionCache scopes1 prefix1
 
 -- Declaration positions determine precedence. Reuse requires the exact
 -- ordered prefix, even when every individual digest is already cached.
