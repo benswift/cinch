@@ -167,6 +167,13 @@ is-concurrent-c-symbol sym =
     || string-starts-with "cinch_array_map" sym
     || string-starts-with "cinch_array_zip" sym
     || string-starts-with "cinch_array_filter" sym
+    || sym == "cinch_runtime_activate"
+    || sym == "cinch_runtime_push_custom"
+    || string-starts-with "cinch_waker_" sym
+    || string-starts-with "cinch_fiber_" sym
+    || string-starts-with "cinch_driver_" sym
+    || string-starts-with "cinch_reactor_" sym
+    || string-starts-with "cinch_fs_async_" sym
 
 is-concurrent-module-name: String -> Bool
 is-concurrent-module-name m =
@@ -180,12 +187,19 @@ is-concurrent-module-name m =
     || m == "effect/det"
     || m == "effect/parallel"
     || m == "engine/runtime"
+    || m == "effect/scheduler"
+    || m == "effect/io/driver"
+    || m == "prim/fiber"
     || string-starts-with "data/concurrent/" m
     || string-starts-with "data/det/" m
     || string-starts-with "effect/concurrent/" m
     || string-starts-with "effect/channel/" m
     || string-starts-with "effect/stm/" m
     || string-starts-with "effect/sync/" m
+    || string-starts-with "effect/scheduler/" m
+    || string-starts-with "effect/io/" m
+    || string-starts-with "engine/scheduler/" m
+    || string-starts-with "engine/sim/" m
 
 json-import-modules: Json -> list/List String -> list/List String
 json-import-modules rows acc = case rows of

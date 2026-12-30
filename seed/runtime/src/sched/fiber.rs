@@ -18,7 +18,7 @@ use crate::task::TaskState;
 #[path = "queue.rs"]
 mod queue;
 #[path = "switch.rs"]
-mod switch;
+pub(crate) mod switch;
 
 use queue::{LocalQueue, LOCAL_CAP};
 
@@ -57,19 +57,20 @@ const STACK_CACHE: usize = 64;
 /// whatever context the thread is running (the thread-local audit in the
 /// module docs of `crate::sched`). A fiber's copy is installed when the
 /// fiber is switched in and taken back when it is switched out.
-struct Locals {
+pub(crate) struct Locals {
     task: Option<Arc<TaskState>>,
     arena: *mut crate::arena::Arena,
     allocator: *mut crate::allocator::ScopedAllocator,
     eval: crate::eval::State,
     effects: crate::effects::EffectState,
     trace: crate::effects::TraceState,
+    runtime: crate::waker::ActiveRuntime,
 }
 
 impl Locals {
     /// The state of a context that runs `task`'s body and has entered
     /// nothing yet.
-    fn of(task: Option<Arc<TaskState>>) -> Locals {
+    pub(crate) fn of(task: Option<Arc<TaskState>>) -> Locals {
         Locals {
             task,
             arena: std::ptr::null_mut(),
@@ -77,12 +78,29 @@ impl Locals {
             eval: crate::eval::State::IDLE,
             effects: crate::effects::EffectState::IDLE,
             trace: crate::effects::TraceState::default(),
+            runtime: crate::waker::ActiveRuntime::DEFAULT,
+        }
+    }
+
+    /// The state of a context inheriting `runtime` (e.g. a newly spawned fiber).
+    pub(crate) fn of_with_runtime(
+        task: Option<Arc<TaskState>>,
+        runtime: crate::waker::ActiveRuntime,
+    ) -> Locals {
+        Locals {
+            task,
+            arena: std::ptr::null_mut(),
+            allocator: std::ptr::null_mut(),
+            eval: crate::eval::State::IDLE,
+            effects: crate::effects::EffectState::IDLE,
+            trace: crate::effects::TraceState::default(),
+            runtime,
         }
     }
 
     /// Make this the calling thread's state and answer the state it
     /// replaces.
-    fn install(self) -> Locals {
+    pub(crate) fn install(self) -> Locals {
         Locals {
             task: crate::task::swap_current(self.task),
             arena: crate::arena::replace_current(self.arena),
@@ -90,6 +108,7 @@ impl Locals {
             eval: crate::eval::swap_state(self.eval),
             effects: crate::effects::swap_state(self.effects),
             trace: crate::effects::swap_trace(self.trace),
+            runtime: crate::waker::swap_active(self.runtime),
         }
     }
 }
@@ -397,6 +416,7 @@ impl Context {
                     }
                     let _held = lock();
                     helper.wake.notify_one();
+                    crate::sched::reactor::wake_poller_if_sleeping();
                 }
             }
             Context::Fiber(fiber) => {
@@ -620,6 +640,10 @@ fn next_lockfree(my_idx: usize, slot: &WorkerSlot) -> Option<Arc<Fiber>> {
         t
     });
 
+    if tick % GLOBAL_CHECK_INTERVAL == 0 && crate::sched::reactor::io_waiters() > 0 {
+        crate::sched::reactor::poll_nonblocking();
+    }
+
     if GLOBAL_QUEUED.load(Relaxed) > 0
         && (tick % GLOBAL_CHECK_INTERVAL == 0 || TIMERS_FIRED.swap(false, Acquire))
     {
@@ -704,6 +728,7 @@ impl Shared {
     /// already running fibers reach the queues when their fiber suspends
     /// or ends.
     fn rouse(&mut self) {
+        crate::sched::reactor::wake_poller_if_sleeping();
         if self.wake_sleeper() {
             return;
         }
@@ -725,10 +750,12 @@ impl Shared {
         if self.idle > self.roused {
             self.roused += 1;
             IDLE.notify_one();
+            crate::sched::reactor::wake_poller_if_sleeping();
             true
         } else if let Some(helper) = self.asleep.pop() {
             self.roused += 1;
             helper.wake.notify_one();
+            crate::sched::reactor::wake_poller_if_sleeping();
             true
         } else {
             false
@@ -837,7 +864,10 @@ fn worker() {
                 run(fiber, &mut journal, my_idx);
             }
             Err(sleep) => {
-                if shared.workers > shared.allowed() {
+                if shared.workers > shared.allowed()
+                    && !(crate::sched::reactor::io_waiters() > 0
+                        && !crate::sched::reactor::is_poller_claimed())
+                {
                     shared.workers -= 1;
                     shared.refresh_can_spawn();
                     drop(shared);
@@ -864,16 +894,31 @@ fn worker() {
                     run(fiber, &mut journal, my_idx);
                     continue;
                 }
-                shared.idle += 1;
                 flight::event("idle", my_idx as u64);
-                shared = match sleep {
-                    Some(timeout) => IDLE.wait_timeout(shared, timeout).unwrap_or_else(|e| e.into_inner()).0,
-                    None => IDLE.wait(shared).unwrap_or_else(|e| e.into_inner()),
-                };
-                flight::event("active", my_idx as u64);
-                shared.arrive();
-                SLEEPERS.fetch_sub(1, SeqCst);
-                drop(shared);
+                if crate::sched::reactor::io_waiters() > 0
+                    && crate::sched::reactor::try_claim_poller()
+                {
+                    let _poller_guard = crate::sched::reactor::PollerGuard;
+                    crate::sched::reactor::arm_poller_sleep();
+                    drop(shared);
+                    fence(SeqCst);
+                    if QUEUED.load(SeqCst) == 0 && crate::sched::reactor::io_waiters() > 0 {
+                        crate::sched::reactor::poll_blocking(sleep);
+                    }
+                    drop(_poller_guard);
+                    SLEEPERS.fetch_sub(1, SeqCst);
+                    flight::event("active", my_idx as u64);
+                } else {
+                    shared.idle += 1;
+                    shared = match sleep {
+                        Some(timeout) => IDLE.wait_timeout(shared, timeout).unwrap_or_else(|e| e.into_inner()).0,
+                        None => IDLE.wait(shared).unwrap_or_else(|e| e.into_inner()),
+                    };
+                    flight::event("active", my_idx as u64);
+                    shared.arrive();
+                    SLEEPERS.fetch_sub(1, SeqCst);
+                    drop(shared);
+                }
             }
         }
     }
@@ -973,7 +1018,7 @@ fn park_fiber(fiber: &Fiber) {
 }
 
 /// The zone of a fiber that has no stack: no address is in it.
-const NO_ZONE: Zone = Zone { lo: 0, hi: 0 };
+pub(crate) const NO_ZONE: Zone = Zone { lo: 0, hi: 0 };
 
 /// Reserve a fiber's stack: address space only, committed as it is
 /// touched, whose low [`stack::GUARD_BYTES`] stay inaccessible (the
@@ -1002,7 +1047,7 @@ fn unmap_stack(base: usize) {
 /// A stack for a fiber's first run: this thread's spare one, a cached
 /// one, or a new mapping. A refused mapping is the stack `Exhausted`
 /// exit.
-fn obtain_stack() -> usize {
+pub(crate) fn obtain_stack() -> usize {
     let spare = RUN.with(|run| run.spare.replace(0));
     if spare != 0 {
         return spare;
@@ -1015,7 +1060,7 @@ fn obtain_stack() -> usize {
 
 /// Keep a finished fiber's stack for the next one: on this thread if it
 /// has none, else in the shared cache, else not at all.
-fn recycle_stack(base: usize) {
+pub(crate) fn recycle_stack(base: usize) {
     let held = RUN.with(|run| {
         if run.spare.get() == 0 {
             run.spare.set(base);
@@ -1152,6 +1197,11 @@ fn helper_ready(this: &Helper, deadline: Option<Instant>) -> bool {
     false
 }
 
+#[inline]
+fn helper_peek_ready(this: &Helper, deadline: Option<Instant>) -> bool {
+    this.token.load(SeqCst) || deadline.is_some_and(|at| Instant::now() >= at)
+}
+
 /// A helping thread's park: run fibers until the thread's own token
 /// arrives or `deadline` passes, and sleep while there is none to run.
 fn help(helper: *const Helper, deadline: Option<Instant>) {
@@ -1214,22 +1264,41 @@ fn help(helper: *const Helper, deadline: Option<Instant>) {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (a, b) => a.or(b),
                     };
-                    let me = unsafe { share(helper) };
-                    shared.asleep.push(Arc::clone(&me));
                     flight::event("idle", my_idx as u64);
-                    shared = match timeout {
-                        Some(t) => this.wake.wait_timeout(shared, t).unwrap_or_else(|e| e.into_inner()).0,
-                        None => this.wake.wait(shared).unwrap_or_else(|e| e.into_inner()),
-                    };
-                    flight::event("active", my_idx as u64);
-                    SLEEPERS.fetch_sub(1, SeqCst);
-                    // Still listed: the thread woke for its own token or
-                    // a deadline. Taken off the list: a queued fiber
-                    // claimed it, and the claim is spent now.
-                    let listed = shared.asleep.len();
-                    shared.asleep.retain(|other| !Arc::ptr_eq(other, &me));
-                    if shared.asleep.len() == listed {
-                        shared.roused = shared.roused.saturating_sub(1);
+                    if crate::sched::reactor::io_waiters() > 0
+                        && crate::sched::reactor::try_claim_poller()
+                    {
+                        let _poller_guard = crate::sched::reactor::PollerGuard;
+                        crate::sched::reactor::arm_poller_sleep();
+                        drop(shared);
+                        fence(SeqCst);
+                        if !helper_peek_ready(this, deadline)
+                            && QUEUED.load(SeqCst) == 0
+                            && crate::sched::reactor::io_waiters() > 0
+                        {
+                            crate::sched::reactor::poll_blocking(timeout);
+                        }
+                        drop(_poller_guard);
+                        shared = lock();
+                        flight::event("active", my_idx as u64);
+                        SLEEPERS.fetch_sub(1, SeqCst);
+                    } else {
+                        let me = unsafe { share(helper) };
+                        shared.asleep.push(Arc::clone(&me));
+                        shared = match timeout {
+                            Some(t) => this.wake.wait_timeout(shared, t).unwrap_or_else(|e| e.into_inner()).0,
+                            None => this.wake.wait(shared).unwrap_or_else(|e| e.into_inner()),
+                        };
+                        flight::event("active", my_idx as u64);
+                        SLEEPERS.fetch_sub(1, SeqCst);
+                        // Still listed: the thread woke for its own token or
+                        // a deadline. Taken off the list: a queued fiber
+                        // claimed it, and the claim is spent now.
+                        let listed = shared.asleep.len();
+                        shared.asleep.retain(|other| !Arc::ptr_eq(other, &me));
+                        if shared.asleep.len() == listed {
+                            shared.roused = shared.roused.saturating_sub(1);
+                        }
                     }
                 }
             }
@@ -1297,6 +1366,14 @@ pub(crate) fn yield_now() {
 
 /// Run `body` as a fiber with `task` as its running task.
 pub(crate) fn spawn(task: Arc<TaskState>, body: Box<dyn FnOnce() + Send>) {
+    crate::waker::cinch_runtime_activate();
+    let parent_rt = crate::waker::current_active();
+    let inherited_rt = crate::waker::ActiveRuntime {
+        backend: parent_rt.backend,
+        custom_sched_word: parent_rt.custom_sched_word,
+        custom_driver_id: parent_rt.custom_driver_id,
+        active_waker_ptr: 0,
+    };
     let fiber = Arc::new(Fiber {
         span: task.span,
         ready_stamp: AtomicU64::new(0),
@@ -1307,7 +1384,7 @@ pub(crate) fn spawn(task: Arc<TaskState>, body: Box<dyn FnOnce() + Send>) {
         stack: UnsafeCell::new(0),
         zone: UnsafeCell::new(NO_ZONE),
         body: UnsafeCell::new(Some(body)),
-        locals: UnsafeCell::new(Locals::of(Some(Arc::clone(&task)))),
+        locals: UnsafeCell::new(Locals::of_with_runtime(Some(Arc::clone(&task)), inherited_rt)),
     });
     // The task can be cancelled as soon as it can run: its context is
     // recorded before the fiber is queued.
@@ -1327,6 +1404,24 @@ pub(crate) fn spawn(task: Arc<TaskState>, body: Box<dyn FnOnce() + Send>) {
         }
         shared.push_global(fiber);
     }
+}
+
+/// True iff the calling context is a scheduled fiber (not a bare OS thread or unspawned helper).
+#[inline(never)]
+pub(crate) fn is_fiber_context() -> bool {
+    RUN.with(|run| !run.fiber.get().is_null())
+}
+
+/// True iff any scheduler fiber has been spawned or is active.
+#[inline(always)]
+pub(crate) fn has_spawned_fibers() -> bool {
+    SPAWNED.load(Relaxed) > 0
+}
+
+/// True iff the calling thread is a scheduler worker or helper thread.
+#[inline(never)]
+pub(crate) fn is_scheduler_thread() -> bool {
+    RUN.with(|run| !run.fiber.get().is_null() || !run.helper.get().is_null())
 }
 
 /// The blocking depth counter of the calling context, when it is one the

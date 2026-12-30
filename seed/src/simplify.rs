@@ -2727,6 +2727,199 @@ fn visit_children<'a>(e: &'a Core, f: &mut impl FnMut(&'a Core)) {
     }
 }
 
+/// Whole-program dead-code elimination for `cinch_runtime_is_active`.
+///
+/// Called strictly under `LoweringScope::Whole` after `prune_excluding`: if no
+/// remaining `FnDef` invokes concurrency primitives (`WithScope` / `Spawn`) or
+/// references any runtime activator (`cinch_runtime_activate`,
+/// `cinch_runtime_push_custom`, `cinch_runtime_set_backend`), replaces every
+/// `cinch_runtime_is_active` call with `Core::Int(0)` and drops the dead query
+/// entries from `program.foreigns`.
+pub fn fold_inactive_runtime_latch(
+    program: &mut Program,
+    imported_fns: &mut [FnDef],
+    roots: &[String],
+    excluded: &HashSet<String>,
+) {
+    use crate::core::{ConcOp, PrimOp};
+    let in_excluded = |name: &str| symbol_has_module_prefix(name, excluded);
+    let mut query_units: HashSet<String> = HashSet::new();
+    let mut activate_units: HashSet<String> = HashSet::new();
+    for (unit, fp) in &program.foreigns {
+        match fp.symbol.as_str() {
+            "cinch_runtime_is_active" => {
+                query_units.insert(unit.clone());
+                query_units.insert(fp.unit.clone());
+            }
+            "cinch_runtime_activate"
+            | "cinch_runtime_push_custom"
+            | "cinch_runtime_set_backend" => {
+                activate_units.insert(unit.clone());
+                activate_units.insert(fp.unit.clone());
+            }
+            _ => {}
+        }
+    }
+    for unit in [
+        "effect/fs.raw-runtime-active",
+        "effect/io/driver.raw-runtime-active",
+        "effect/scheduler.raw-runtime-is-active",
+    ] {
+        query_units.insert(unit.to_string());
+    }
+    for unit in [
+        "effect/scheduler.raw-runtime-push-custom",
+        "effect/scheduler.raw-runtime-set-backend",
+        "effect/io/driver.raw-push-custom",
+    ] {
+        activate_units.insert(unit.to_string());
+    }
+    if query_units.is_empty() {
+        return;
+    }
+
+    #[crate::grows_stack]
+    fn uses_activator(e: &Core, activate_units: &HashSet<String>) -> bool {
+        match e {
+            Core::Prim(PrimOp::Conc(ConcOp::WithScope | ConcOp::Spawn)) => return true,
+            Core::Foreign(u) if activate_units.contains(u) => return true,
+            Core::Global(g, _) if activate_units.contains(g.as_str()) => return true,
+            _ => {}
+        }
+        let mut found = false;
+        visit_children(e, &mut |child| {
+            if !found && uses_activator(child, activate_units) {
+                found = true;
+            }
+        });
+        found
+    }
+
+    let fn_map: HashMap<&str, &FnDef> = imported_fns
+        .iter()
+        .chain(program.fns.iter())
+        .map(|f| (f.id.as_str(), f))
+        .collect();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut work: Vec<String> = roots.iter().cloned().collect();
+    if let Some(main) = &program.main {
+        work.push(main.symbol().to_string());
+    }
+    if let crate::core::GlobalAllocatorPlan::Custom { alloc_fn, free_fn, realloc_fn } =
+        &program.global_allocator
+    {
+        work.push(alloc_fn.clone());
+        work.push(free_fn.clone());
+        if let Some(rf) = realloc_fn {
+            work.push(rf.clone());
+        }
+    }
+    for name in program.plans.keys() {
+        if !in_excluded(name) && !query_units.contains(name) {
+            work.push(name.clone());
+        }
+    }
+    for plan in program.foreigns.values() {
+        if plan.export && !in_excluded(&plan.unit) {
+            work.push(plan.unit.clone());
+        }
+    }
+    for inst in &program.instances {
+        if !in_excluded(&inst.id.symbol()) {
+            work.push(inst.id.symbol().to_string());
+            for m in &inst.methods {
+                work.push(m.symbol().to_string());
+            }
+        }
+    }
+    while let Some(name) = work.pop() {
+        if !visited.insert(name.clone()) {
+            continue;
+        }
+        if activate_units.contains(&name) {
+            return;
+        }
+        if query_units.contains(&name) {
+            continue;
+        }
+        if let Some(f) = fn_map.get(name.as_str()) {
+            if uses_activator(&f.body, &activate_units) {
+                return;
+            }
+            let mut refs = Vec::new();
+            units_mentioned(&f.body, &mut refs);
+            for r in refs {
+                if !visited.contains(&r) {
+                    work.push(r);
+                }
+            }
+        }
+    }
+
+    #[crate::grows_stack]
+    fn rewrite(e: &mut Core, query_units: &HashSet<String>) -> bool {
+        let is_query = match e {
+            Core::App(head, args) => match &**head {
+                Core::Prim(PrimOp::Force) if args.len() == 1 => match &args[0] {
+                    Core::Lam { fn_id, env, .. } => {
+                        env.is_empty() && query_units.contains(fn_id.as_str())
+                    }
+                    Core::Foreign(u) => query_units.contains(u),
+                    Core::Global(g, _) => query_units.contains(g.as_str()),
+                    _ => false,
+                },
+                Core::Foreign(u) => query_units.contains(u),
+                Core::Global(g, _) => query_units.contains(g.as_str()),
+                _ => false,
+            },
+            _ => false,
+        };
+        if is_query {
+            *e = Core::Int(0);
+            return true;
+        }
+        let mut changed = false;
+        for slot in crate::core::child_slots(e) {
+            if rewrite(slot, query_units) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    for f in program.fns.iter_mut().chain(imported_fns.iter_mut()) {
+        if query_units.contains(f.id.as_str()) {
+            f.body = Core::Int(0);
+        } else {
+            rewrite(&mut f.body, &query_units);
+        }
+    }
+    let mut still_mentioned: HashSet<String> = HashSet::new();
+    for f in &program.fns {
+        if query_units.contains(f.id.as_str()) {
+            continue;
+        }
+        let mut refs = Vec::new();
+        units_mentioned(&f.body, &mut refs);
+        for r in refs {
+            if query_units.contains(&r) {
+                still_mentioned.insert(r);
+            }
+        }
+    }
+    program
+        .plans
+        .retain(|k, _| !query_units.contains(k) || still_mentioned.contains(k));
+    program
+        .fns
+        .retain(|f| !query_units.contains(f.id.as_str()) || still_mentioned.contains(f.id.as_str()));
+    program.foreigns.retain(|k, fp| {
+        (!query_units.contains(k) && !query_units.contains(&fp.unit))
+            || still_mentioned.contains(k)
+            || still_mentioned.contains(&fp.unit)
+    });
+}
+
 /// Whether the term mentions `l`.
 #[crate::grows_stack]
 fn mentions(e: &Core, l: LocalId) -> bool {

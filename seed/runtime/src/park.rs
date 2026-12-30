@@ -52,29 +52,50 @@ use std::time::Duration;
 /// One execution context that can be resumed.
 #[derive(Clone)]
 pub struct Parker {
-    context: crate::sched::Context,
+    inner: ParkerInner,
+}
+
+#[derive(Clone)]
+enum ParkerInner {
+    Sched(crate::sched::Context),
+    Custom(std::sync::Arc<crate::waker::CustomWaker>),
 }
 
 impl Parker {
     /// The parker of `context`.
     pub(crate) fn of(context: crate::sched::Context) -> Parker {
-        Parker { context }
+        Parker { inner: ParkerInner::Sched(context) }
+    }
+
+    /// The parker wrapping a cross-scheduler [`crate::waker::CustomWaker`].
+    pub(crate) fn of_waker(waker: std::sync::Arc<crate::waker::CustomWaker>) -> Parker {
+        Parker { inner: ParkerInner::Custom(waker) }
     }
 
     /// Resume the context, or leave it one token if it is not parked.
     pub fn unpark(&self) {
-        self.context.unpark();
+        match &self.inner {
+            ParkerInner::Sched(ctx) => ctx.unpark(),
+            ParkerInner::Custom(w) => w.wake(),
+        }
     }
 
     /// Whether `other` names the same context.
     pub fn is(&self, other: &Parker) -> bool {
-        self.context.is(&other.context)
+        match (&self.inner, &other.inner) {
+            (ParkerInner::Sched(a), ParkerInner::Sched(b)) => a.is(b),
+            (ParkerInner::Custom(a), ParkerInner::Custom(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 }
 
 /// The calling context.
 pub fn current() -> Parker {
-    Parker { context: crate::sched::current() }
+    if let Some(w) = crate::waker::active_waker_override() {
+        return Parker::of_waker(w);
+    }
+    Parker::of(crate::sched::current())
 }
 
 /// Suspend the calling context until its token arrives. May return

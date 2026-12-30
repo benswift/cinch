@@ -401,7 +401,7 @@ array-list-abi w = case (data-declaration (global-data-core-list) (writer-progra
 array-drop-classes: Nat -> list/List Nat -> list/List Nat
 array-drop-classes operation classes = let element = array-head-class classes in
   if operation == 107 || operation == 108 || operation == 109 || operation == 113 then [0, 0]
-  else if operation == 110 || operation == 111 || operation == 112 || operation == 114 then [0]
+  else if operation == 110 || operation == 111 || operation == 112 || operation == 114 || operation == 116 || operation == 120 then [0]
   else if operation == 4 || operation == 105 then [0, 2, element]
   else if operation == 23 then [1, 0, 0]
   else if operation == 28 then [0, 0, 0, 0]
@@ -634,7 +634,7 @@ prelude-declared-use: String -> Bool
 prelude-declared-use sym =
   sym == "memcpy"
     || sym == "cinch_dup" || sym == "cinch_dup_mt" || sym == "cinch_drop_mt" || sym == "cinch_drop_slow"
-    || sym == "cinch_stm_state" || sym == "cinch_stm_publish" || sym == "cinch_stm_wait_begin"
+    || sym == "cinch_stm_cell_new" || sym == "cinch_stm_state" || sym == "cinch_stm_publish" || sym == "cinch_stm_wait_begin"
     || sym == "cinch_stm_wait_park" || sym == "cinch_stm_wait_cancel" || sym == "cinch_stm_wake" || sym == "cinch_stm_yield"
     || sym == "cinch_alloc" || sym == "cinch_blackhole" || sym == "cinch_cpu_features"
 starts-with-dot-range: String -> String -> String -> Bool

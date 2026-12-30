@@ -300,6 +300,8 @@ is-concurrency-exact-sym name = case name of
   "engine/types.raw-engine-spawn-pinned" -> True
   "i.engine$2ftypes$2eengine$2dspawn$2dpinned" -> True
   "i.engine$2ftypes$2eraw$2dengine$2dspawn$2dpinned" -> True
+  "cinch_runtime_activate" -> True
+  "cinch_runtime_push_custom" -> True
   _ -> False
 
 is-concurrency-runtime-sym: String -> Bool
@@ -315,6 +317,11 @@ is-concurrency-runtime-sym name =
     || string-starts-with "cinch.runtime.spawn" name
     || string-starts-with "cinch.runtime.joinAllOrCancel" name
     || string-starts-with "cinch.runtime.runBlocking" name
+    || string-starts-with "cinch_waker_" name
+    || string-starts-with "cinch_fiber_" name
+    || string-starts-with "cinch_driver_" name
+    || string-starts-with "cinch_reactor_" name
+    || string-starts-with "cinch_fs_async_" name
     || (string-starts-with "cinch.runtime.array" name && (if is-plain-array-runtime-sym name then False else True))
     || string-starts-with "i.data$2farray$2fcompute$2e" name
     || string-starts-with "data/array/compute." name
@@ -348,6 +355,18 @@ is-concurrency-runtime-sym name =
     || string-starts-with "effect/sync." name
     || string-starts-with "i.effect$2fsync$2f" name
     || string-starts-with "effect/sync/" name
+    || string-starts-with "i.effect$2fscheduler$2e" name
+    || string-starts-with "effect/scheduler." name
+    || string-starts-with "i.effect$2fscheduler$2f" name
+    || string-starts-with "effect/scheduler/" name
+    || string-starts-with "i.effect$2fio$2f" name
+    || string-starts-with "effect/io/" name
+    || string-starts-with "i.prim$2ffiber$2e" name
+    || string-starts-with "prim/fiber." name
+    || string-starts-with "i.engine$2fscheduler$2f" name
+    || string-starts-with "engine/scheduler/" name
+    || string-starts-with "i.engine$2fsim$2f" name
+    || string-starts-with "engine/sim/" name
 
 classify-sym-flags: String -> U16
 classify-sym-flags name =

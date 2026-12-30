@@ -261,6 +261,12 @@ shift-anchor operation amount anchor = case anchor of
     BvShl -> Some (key, offset - amount)
     BvRol -> Some (key, offset - amount)
     other -> Some (key, offset + amount)
+const-shift-bits: Nat -> BvExpr -> Option Int
+const-shift-bits mask-bits source = case collect 64 [] source of
+  Some (_, [], _) -> case eval-bv-expr empty [] source of
+    Some abits -> Some (to-int (bv-bits-to-nat (bv-take-bool mask-bits abits) 1 0))
+    None -> None
+  _ -> None
 align: BvExpr -> Alignment -> (Option (String, Int), Alignment)
 align expression state = case expression of
   BvVariable width key -> case state of
@@ -275,7 +281,9 @@ align expression state = case expression of
     (anchor, next) -> case amount of
       BvLiteral literal -> (shift-anchor operation (to-int literal) anchor, next)
       BvLimited mask-bits (BvConstant unused bits) -> (if bits >= 0 && bits < to-int width then shift-anchor operation bits anchor else anchor, next)
-      BvLimited mask-bits source -> case align source next of (unused, last) -> (anchor, last)
+      BvLimited mask-bits source -> case const-shift-bits mask-bits source of
+        Some bits | bits >= 0 && bits < to-int width -> (shift-anchor operation bits anchor, next)
+        _ -> case align source next of (unused, last) -> (anchor, last)
   BvComparison operation left right -> align-pair left right state
   BvResize width signed value -> align value state
   BvSelect width condition yes no -> case align condition state of (unused, next) -> align-pair yes no next

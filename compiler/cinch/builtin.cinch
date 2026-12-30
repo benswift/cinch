@@ -226,7 +226,7 @@ numeric-intrinsic-contract symbol =
     None -> case mvar-plan symbol of
       Some (operation, scheme) -> Some (scheme, if operation < 2 then "cinch_mvar_new" else "cinch_mvar_access")
       None -> case array-plan symbol of
-        Some (operation, format, scheme) -> Some (scheme, if operation == 115 then symbol else array-extern operation)
+        Some (operation, format, scheme) -> Some (scheme, if operation == 115 || (operation >= 117 && operation <= 120) then symbol else array-extern operation)
         None -> case ad-plan symbol of
           Some (operation, scheme) -> Some (scheme, symbol)
           None -> case runtime-builtin-operation symbol of
@@ -839,6 +839,11 @@ array-plan symbol = if runtime-abi-int < 6 then None else
   "cinch.runtime.ownedWithMut" -> Some (113, 0, "forall (r: Region) (s: Region) (e: Row) a b. Mut r (Owned a) -> (Mut s a -> [..e] b) -> [..e] b")
   "cinch.runtime.ownedIntoRaw" -> Some (114, 0, "forall a. Owned a %1 -> a")
   "cinch.runtime.keepAlive" -> Some (115, 0, "forall a. a -> Unit")
+  "cinch.runtime.stmCellNew" -> Some (116, 0, "forall a. a -> TVar a")
+  "cinch.runtime.stmCellAddr" -> Some (117, 0, "forall a. TVar a -> I64")
+  "cinch.runtime.stmCellHold" -> Some (118, 0, "forall a. TVar a -> I64 -> I64")
+  "cinch.runtime.stmCellOpen" -> Some (119, 0, "forall a. TVar a -> I64 -> a")
+  "cinch.runtime.stmCellCast" -> Some (120, 0, "forall a b. TVar a -> TVar b")
   _ -> None
 array-extern: Nat -> String
 array-extern operation =
@@ -936,6 +941,7 @@ array-extern operation =
   else if operation == 110 || operation == 111 || operation == 112 then "cinch_finalized_borrow"
   else if operation == 113 then "cinch_finalized_owned_with_mut"
   else if operation == 114 then "cinch_finalized_into_raw"
+  else if operation == 116 then "cinch_stm_cell_new"
   else ""
 
 builtin-syntax-metadata: String -> Option Json

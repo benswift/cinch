@@ -10649,6 +10649,13 @@ fn is_concurrent_foreign_symbol(sym: &str) -> bool {
         || sym.starts_with("cinch_array_map")
         || sym.starts_with("cinch_array_zip")
         || sym.starts_with("cinch_array_filter")
+        || sym == "cinch_runtime_activate"
+        || sym == "cinch_runtime_push_custom"
+        || sym.starts_with("cinch_waker_")
+        || sym.starts_with("cinch_fiber_")
+        || sym.starts_with("cinch_driver_")
+        || sym.starts_with("cinch_reactor_")
+        || sym.starts_with("cinch_fs_async_")
 }
 
 fn is_concurrent_unit_name(name: &str) -> bool {
@@ -10695,6 +10702,18 @@ fn is_concurrent_unit_name(name: &str) -> bool {
             "i.effect$2fsql$2e",
             "effect/sql/",
             "i.effect$2fsql$2f",
+            "effect/scheduler.",
+            "i.effect$2fscheduler$2e",
+            "effect/scheduler/",
+            "i.effect$2fscheduler$2f",
+            "effect/io/",
+            "i.effect$2fio$2f",
+            "prim/fiber.",
+            "i.prim$2ffiber$2e",
+            "engine/scheduler/",
+            "i.engine$2fscheduler$2f",
+            "engine/sim/",
+            "i.engine$2fsim$2f",
             "engine/runtime.",
             "i.engine$2fruntime$2e",
             "engine/ring/spsc.",
