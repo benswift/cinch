@@ -21804,6 +21804,10 @@ impl Checker {
                     self.reaches_uncancellable_diverges.insert(id.to_string());
                 }
             }
+            if !logical {
+                let effects = self.effect_body(&param_ids, &body, &local_rec_members);
+                self.effect_bodies.insert(id.to_string(), effects);
+            }
             self.list_contracts.remove(id);
             if !logical && !is_diverges {
                 if let Some(contract) = self.list_summary(id, &param_ids, &doms_safety, &body) {
@@ -24575,36 +24579,6 @@ impl Checker {
                 }
                 _ => Vec::new(),
             }
-        }
-
-        fn selected_concrete_method_unit(checker: &Checker, dict: &ECore, slot: usize) -> Option<GlobalId> {
-            let instance = match identity_let_value(dict) {
-                ECore::InstDict(id, ..) => id.clone(),
-                ECore::Var(local) => checker.supplied_dicts.get(local)?.instance()?.clone(),
-                ECore::Hole(want_id) => {
-                    let want = checker.wants.iter().find(|w| w.id == *want_id)?.clone();
-                    if let Some(DictExpr::Binder(local)) = &want.solved {
-                        return checker
-                            .supplied_dicts
-                            .get(local)
-                            .and_then(|a| a.instance())
-                            .and_then(|inst| {
-                                let info = checker.instance_header(inst)?;
-                                let class = info.target.class.rsplit_once('.')?;
-                                let sig = checker.qualified_sigs.get(&(class.0.to_string(), class.1.to_string()))?;
-                                let (method, _) = sig.methods.get(slot)?;
-                                Some(GlobalId::from_interned(format!("{}.{}.{method}", info.module, info.name).into()))
-                            });
-                    }
-                    checker.live_dispatch(&want)?.base_id.clone()
-                }
-                _ => return None,
-            };
-            let info = checker.instance_header(&instance)?;
-            let class = info.target.class.rsplit_once('.')?;
-            let sig = checker.qualified_sigs.get(&(class.0.to_string(), class.1.to_string()))?;
-            let (method, _) = sig.methods.get(slot)?;
-            Some(GlobalId::from_interned(format!("{}.{}.{method}", info.module, info.name).into()))
         }
 
         fn selected_method_unit(checker: &Checker, dict: &ECore, slot: usize) -> Option<GlobalId> {
