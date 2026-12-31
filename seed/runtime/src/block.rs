@@ -535,7 +535,7 @@ const fn slots_below(words: usize) -> u64 {
 #[inline(always)]
 pub unsafe fn inline_tobj_mask(p: *const u8, h: u64) -> Option<u64> {
     let k = kind(h);
-    if !kind_has_shape(k) {
+    if !kind_has_shape(k) || k == KIND_FINALIZED {
         return None;
     }
     let l = layout(h);

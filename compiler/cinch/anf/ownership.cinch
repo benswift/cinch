@@ -26,7 +26,7 @@ import cinch/anf/slab (
   anf-tag-join, anf-tag-lambda, anf-tag-let, anf-tag-lit, anf-tag-local, anf-tag-prim,
   anf-tag-region, anf-tag-switch, local-id-raw, no-local, no-local-u32, param-idx-next,
   param-idx-raw, param-mask-clear-bits, param-mask-empty, param-mask-full, param-mask-intersect,
-  param-mask-is-empty, param-mask-raw, param-mask-set, param-mask-test, unpack-def-arity,
+  param-mask-is-empty, param-mask-raw, param-mask-set, param-mask-test, param-mask-union, unpack-def-arity,
   unpack-def-clause-len, unpack-def-flags
 )
 import cinch/anf/summary (AnfBundle)
@@ -701,7 +701,13 @@ borrow-analyze-node e masks self-sym self-arity self-mask in-tail pids bvars nid
       syms = e.b-syms
       hw = anf-slab-header-word slab nid
       tag = anf-header-tag hw
-    in if tag == anf-tag-lit || tag == anf-tag-global then
+    in if tag == anf-tag-global then
+      -- A bare self alias is the zero-argument case of the prefix below.
+      -- Direct saturated calls analyze their operands without visiting the head.
+      if anf-slab-a slab nid == self-sym && is-plain-cuse-flags (anf-header-flags hw) then
+        param-mask-union owned self-mask
+      else owned
+    else if tag == anf-tag-lit then
       owned
     else if tag == anf-tag-local then
       case lookup-pid (LocalId (anf-slab-a slab nid)) pids of
@@ -762,8 +768,15 @@ borrow-analyze-node e masks self-sym self-arity self-mask in-tail pids bvars nid
           is-plain-head = htag == anf-tag-global && is-plain-cuse-flags hflags
           callee-sym = anf-slab-a slab head
           o0 =
-            if in-tail && is-plain-head && callee-sym == self-sym && n-args == self-arity then
-              check-self-tail-args-anf slab syms b 0 ext self-mask bvars owned
+            -- RuntimeIr can fuse a let-bound prefix with a later saturated
+            -- call. The prefix itself is not in tail position and its remaining
+            -- operands are unknown here. A fresh value on that back edge must
+            -- have an owner in the next iteration, so do not lend these slots.
+            if is-plain-head && callee-sym == self-sym then
+              (if self-arity > n-args then param-mask-union owned self-mask
+               else if in-tail && n-args == self-arity then
+                 check-self-tail-args-anf slab syms b 0 ext self-mask bvars owned
+               else owned)
             else owned
         in if is-plain-head then
           if sym-pool-has-flag-u32 syms callee-sym sflag-readonly-builtin then

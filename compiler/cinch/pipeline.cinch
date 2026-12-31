@@ -315,7 +315,7 @@ is-archive-bytes bs =
 
 thinlto-link-flags: String -> String -> Bool -> list/List String
 thinlto-link-flags opt-flag triple has-archive =
-  if (opt-flag == "-O2" || opt-flag == "-O3" || has-archive)
+  if (opt-flag == "-O2" || opt-flag == "-O3")
       && (string-contains "-linux" triple || string-contains "-darwin" triple || string-contains "-apple" triple)
   then ["-flto=thin"]
   else []

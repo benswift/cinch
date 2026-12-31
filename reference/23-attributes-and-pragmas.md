@@ -26,8 +26,8 @@ Every compiler-owned attribute accepted today is grouped below by role. Variant 
 | `#[likely]` | Same decision positions as `weight` | Shorthand for weight `2000` | No |
 | `#[unlikely]` | Same decision positions as `weight` | Shorthand for weight `1` | No |
 | `#[cold]` | Decision positions, or function declaration | Weight `0` on a branch; `cold` entry hint on a function | No |
-| `#[inline]`, `#[inline(always\|never)]` | Function declaration | Discretionary, always, or never-inline hint | No |
-| `#[noinline]` | Function declaration | Equivalent to `#[inline(never)]` | No |
+| `#[inline]`, `#[inline(always\|never)]` | Function, instance or instance method | Discretionary, always, or never-inline hint | No |
+| `#[noinline]` | Function, instance or instance method | Equivalent to `#[inline(never)]` | No |
 | `#[unroll(N\|disable\|0)]` | Function declaration | Loop-unrolling hint (`N` in `1..=2147483647`, or `disable`/`0`) | No |
 
 ## Representation, fields, and foreign boundaries
@@ -83,6 +83,7 @@ Every compiler-owned attribute accepted today is grouped below by role. Variant 
 | `#[constant-time]` | Function declaration | Implies `#[no-instrument]` and rejects `[Telemetry]` sinks in the body | Yes |
 | `#[lsp-badge("...")]` | `meta lattice` declaration | Renders converged non-bottom lattice values as inline editor badges | No |
 | `#[delegate(Sig)]` | Single-field `data` / `newtype` declaration | Delegates `Sig` instance methods to the wrapped inner type | Yes |
+| `#[role(r1, ...)]` | `data` / `record` / `opaque` declaration | Declares type-parameter coercion roles (`nominal` / `_`, `representational`, `phantom`) verified for `ReprInto` / `retype` (omitted defaults to `nominal`; see [Chapter 34](34-generic-conversions.md)) | Yes |
 | `#[derive(C, ...)]` | `data` declaration | Same as a `deriving (C, ...)` clause: one `compiler/DeriveRequest` row per class | No (the derived instances are) |
 | `#[json(option, ...)]` | `data` declaration | Options of the built-in `ToJSON`/`FromJSON` derivers (`field_label`, `sum`, `omit_nothing`, ...), also the request's `options`; an unknown option is an error | No (the derived instances are) |
 | `#[json(flatten)]` | Record field | Marks the field flattened for a JSON deriver; it reads the attribute from `meta/fields.attrs` | No |
@@ -147,7 +148,7 @@ Attributes may sit on the line immediately above their target; layout separators
 | --- | --- | --- |
 | Module (inner) | At top of file (implicit root module) or start of nested `module` block | `meta`, `profile`, `deny-warnings`, `global-allocator`, `no-alloc`, `allow`, `deny`, `module-scc` |
 | Nested module (outer) | Before `module name` | `meta`, `when` |
-| Declaration | Before signature or declaration | `meta` (any); `when` (top-level); `fmt-skip`, `allow`, `deny` (any); `repr`, `capability`, `delegate` (`data`); `inline`, `noinline`, `unroll`, `cold`, safety assertions, `diverges`, `decreases`, `wrappable`, `allow-wrap`, `no-instrument`, `constant-time` (functions); `invariant`, `liveness`, `recurrence`, `refines` (top-level contract or projection functions naming their target); `byval`, `sret`, `diverges` (`foreign`); `trust-contract` (`foreign import`); `rewrite` (rewrite rules) |
+| Declaration | Before signature or declaration | `meta` (any); `when` (top-level); `fmt-skip`, `allow`, `deny` (any); `repr`, `capability`, `delegate` (`data`); `inline`, `noinline` (functions, instances and instance methods); `unroll`, `cold`, safety assertions, `diverges`, `decreases`, `wrappable`, `allow-wrap`, `no-instrument`, `constant-time` (functions); `invariant`, `liveness`, `recurrence`, `refines` (top-level contract or projection functions naming their target); `byval`, `sret`, `diverges` (`foreign`); `trust-contract` (`foreign import`); `rewrite` (rewrite rules) |
 | Machine property | Inside `machine` block before property | `invariant`, `liveness`, `refines`, `meta` |
 | Meta declaration | Before `meta table`, `meta lattice`, or `meta rule` | `key`, `check`, `foreign-key`, `private`, `check-conflicts`, `widen-after`, `meta-limit`, `materialize`, `unchecked-lattice`, `lsp-badge`, `allow(meta-cartesian)` |
 | Constructor | Before a `data` constructor | `meta` |
@@ -390,7 +391,8 @@ Common rejections:
 
 # Function optimization hints: `inline`, `noinline`, `unroll`, and `cold`
 
-All function hints are purely advisory: they leave `iface_hash` unchanged, do not alter typechecking, and are rejected on `foreign` declarations.
+Function hints guide optimization without changing a function's type or `iface_hash`.
+They are rejected on `foreign` declarations.
 
 | Spelling | Meaning | LLVM IR lowering |
 | --- | --- | --- |
@@ -400,6 +402,35 @@ All function hints are purely advisory: they leave `iface_hash` unchanged, do no
 | `#[unroll(N)]` (`1 <= N <= 2147483647`) | Unroll loop by factor `N` | `!{!"llvm.loop.unroll.count", i32 N}` on loop back-edges |
 | `#[unroll(disable)]`, `#[unroll(0)]` | Disable loop unrolling | `!{!"llvm.loop.unroll.disable"}` on loop back-edges |
 | `#[cold]` | Mark function entry unlikely | `cold` |
+
+An instance hint sets the default for all of its methods. Override it on a
+method signature or equation to change just that implementation. The
+override covers every clause, even if the methods appear in a different
+order from the class signature.
+
+<!-- cinch:run exit=42 -->
+```cinch
+signature Score a
+  points: a -> Int
+  bonus: a -> Int
+
+#[repr(transparent)]
+data Count = { raw-count: Int }
+
+#[inline(always)]
+instance Score Count
+  points count = count.raw-count
+  #[noinline]
+  bonus count = count.raw-count + 2
+
+main: Int
+main = points (Count { raw-count = 20 }) + bonus (Count { raw-count = 20 })
+```
+
+Inlining requires a known callee and an available body. Nested
+instances can unfold repeatedly at different types. For a recursive
+method the compiler can leave a call where unfolding would repeat the
+same method at the same type.
 
 Rules:
 

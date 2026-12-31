@@ -93,6 +93,10 @@ pub fn build_with_compiler(ctx: &BootstrapContext, output: &Path, cargo_target: 
     emit_env.insert("CINCH_CLANG_REAL".into(), real_clang);
     emit_env.insert("CINCH_BOOTSTRAP_JOBS".into(), jobs.to_string());
     emit_env.insert("CINCH_SHARD_ARCHIVE".into(), "1".into());
+    // Keep portable prebuilt `library.a` members as standard native `.o` files so GNU ld,
+    // lld, ld64, debug (-O0/-O1), release (-O2), and external test linkers all accept it
+    // without requiring `-flto=thin`. ThinLTO release builds still link native archives cleanly.
+    emit_env.insert("CINCH_THINLTO".into(), "0".into());
     let emit_cmd = vec![arg(&output.join("cinch")), "emit-object".into(), arg(&entry), "--object-roots".into(), arg(&roots), "--interface-package-only".into(), "--interface-package-private".into(), "CinchBaseObject".into(), "--opt-level".into(), "2".into(), "-o".into(), arg(&output.join("library.a"))];
     commands.push(json::obj([("command", Json::Array(emit_cmd.iter().cloned().map(Json::Str).collect())), ("cwd", string(&library)), ("log", string(&output.join("object-build.log")))]));
     let emit_code = ctx.run_cmd(&emit_cmd, &library, &output.join("object-build.log"), false, Some(&emit_env))?;

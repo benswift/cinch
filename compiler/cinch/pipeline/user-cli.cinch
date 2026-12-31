@@ -646,7 +646,7 @@ link-and-maybe-exec is-run tuning profile ba opts source ir-text = do
             if is-run then join-p scratch "program.exe"
             else default-binary-output profile (opts.ulo-shared) source
         opt-flag = clang-opt-flag tuning (opts.ulo-opt-level)
-        lto-flags = if opt-flag == "-O2" || opt-flag == "-O3" || string-ends-with ".a" (ba.ba-object-file) then ("-flto=thin" : []) else []
+        lto-flags = if opt-flag == "-O2" || opt-flag == "-O3" then ("-flto=thin" : []) else []
         shared-flags = if opts.ulo-shared then ("-shared" : []) else []
         target-flags = if profile.triple == host-profile.triple then [] else (("--target=" <> profile.triple) : [])
         sys-libs = if string-contains "-linux" (profile.triple) then ("-ldl" : "-lpthread" : "-lm" : []) else []

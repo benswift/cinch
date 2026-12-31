@@ -3,9 +3,9 @@ import data/hash-map as hash-map
 import data/list as list
 import data/bool as bool
 import data/string as string
-import cinch/nominal (GlobalSymbol)
-import cinch/ast (Module, module-decls, Decl, DDataMult, DExternal, DInlineHint, DInterface, DUnrollHint, DModuleProfile, DForeign, TestSpec, declaration-test-attrs, BenchSpec, declaration-bench-attrs)
-import cinch/elaboration (CheckedProgram)
+import cinch/nominal (GlobalSymbol, process-entry-name)
+import cinch/ast (Module, module-decls, decls-of, Decl, DInstance, DFun, DDataMult, DExternal, DInlineHint, DInterface, DUnrollHint, DModuleProfile, DForeign, TestSpec, declaration-test-attrs, BenchSpec, declaration-bench-attrs)
+import cinch/elaboration (CheckedProgram, guarded-members, source-method-symbol)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/elaboration (elaboration-core, elaboration-data, elaboration-declarations, elaboration-effects, elaboration-classes, elaboration-instances, elaboration-bindings, elaboration-type-families, elaboration-promoted-fns, CheckedBinding, checked-name, checked-scheme, checked-role, checked-foreign-plan, checked-c-exports, checked-body-binding)
@@ -41,7 +41,7 @@ import cinch/anf/slab (
   anf-summary-uses-view-proxies
 )
 import cinch/anf/summary (
-  AnfBundle, anf-build-bundle, anf-check-test-and-bench-boundaries, anf-def-uses-ev-and-val-ops,
+  AnfBundle, anf-build-with-methods, anf-check-test-and-bench-boundaries, anf-def-uses-ev-and-val-ops,
   anf-program-concurrency-and-vp, anf-propagate-foreign-isa-bundle
 )
 import cinch/borrow (ImportedBorrows, empty-imported-borrows, same-borrow-modes)
@@ -55,7 +55,7 @@ import data/ordering (EQ, GT, LT, Ordering)
 
 import data/hash-map (HashMap)
 import cinch/runtime-ir/promotion (forward-depth, ww-plan)
-import cinch/runtime-ir/plan (BindingIndex, CallableBindings, DataIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, UnfoldShape, WorkerQueue, Writer, arguments, arity, assemble-ir-module, base, cat, claim-shared, constructor, definition-all-parameters, definition-context, definition-parameters, definition-value-dependencies, demand-key, display-global-name, empty-queue, entry, erased-kind, exposed-worker, field-owner, fresh, function-open, index-data, insn4, insn6, is-val-class, is-wasm-arch, join, line, line-label, list-is-singleton, list-non-empty, list-null, named, nat-to-i64-clamped, pattern-type, program-ownership, program-returns-unique, program-uses-par, refuse, render-globals, runtime-givens, runtime-source-class, specialized-name, symbol, target-caps-of-wasm, type-value-size-align, wide-scalar, word-class, WorkerBinding, worker-definition, worker-uses-ev, writer-program)
+import cinch/runtime-ir/plan (closed-methods, BindingIndex, CallableBindings, DataIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext, UnfoldShape, WorkerQueue, Writer, arguments, arity, assemble-ir-module, base, cat, claim-shared, constructor, definition-all-parameters, definition-context, definition-parameters, definition-value-dependencies, demand-key, display-global-name, empty-queue, entry, erased-kind, exposed-worker, field-owner, fresh, function-open, index-data, insn4, insn6, is-val-class, is-wasm-arch, join, line, line-label, list-is-singleton, list-non-empty, list-null, named, nat-to-i64-clamped, pattern-type, program-ownership, program-returns-unique, program-uses-par, refuse, render-globals, runtime-givens, runtime-source-class, specialized-name, symbol, target-caps-of-wasm, type-value-size-align, wide-scalar, word-class, WorkerBinding, worker-definition, worker-uses-ev, writer-program)
 import cinch/runtime-ir/llvm (class-owner, count-line-class-obj, count-line-leaf, immortal-word, instance-binding, is-immortal-enum-type, is-leaf-drop-type, is-published-monomorphic-dict, is-source-dict-name, method-at, method-own-classes, method-reference, request-shape-for, runtime-source-count, same-classes, unsupported)
 import cinch/runtime-ir/ownership (apply-words, builtin-known, count-line-class, emit-bubble-walk, external-prim-isa-mask, foreign-c-result, foreign-c-type-for, foreign-marshal-one, in-loop-locals, inline-body-shape, lookup-hints, name-listed, program-imported-borrows, typed-call, wide-refusal)
 import cinch/runtime-ir/array (cpr-plan, analyze-worker, definition-has-non-word, definition-result-llvm, par-prefix, pattern-types, peel-arrows, plain-demand, primitive-worker-isa, same-planned-class-slots, value-signature)
@@ -66,7 +66,7 @@ import cinch/runtime-ir/tail (proof-worker-stages-named, source-tail-clauses)
 import cinch/runtime-ir/coalesce (coalesce-fn-ir)
 import cinch/runtime-ir/workers (dispatch-demand, workers)
 
-export apply-entry-with-linkage, build-anf-bundle, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, drain-workers-tuned, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, finish-binding-index, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, index-bindings-meta, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf
+export apply-entry-with-linkage, build-anf-bundle, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-inline-hints-parts, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, drain-workers-tuned, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, finish-binding-index, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, index-bindings-meta, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf
 
 program-data: ProgramInfo -> list/List CoreData
 program-data info = case info.index-of of DataIndex datas types constructors unpacked vlayouts -> datas
@@ -268,8 +268,8 @@ library-root-bindings bindings =
       foreigns = ForeignBindings hash-map/empty hash-map/empty pointers hash-map/empty
   in BindingIndex callable foreigns None hash-map/empty empty-ownership-plan []
 
-index-bindings-meta: list/List CheckedBinding -> list/List Decl -> list/List CoreData -> list/List Module -> (CallableBindings, ForeignBindings, Bool, OwnershipPlan, list/List U64, Option (HashMap String FunctionHints))
-index-bindings-meta bindings decls datas mods =
+index-bindings-meta: list/List CheckedBinding -> list/List Decl -> list/List CoreData -> list/List Module -> list/List CoreInstance -> list/List CoreClass -> (CallableBindings, ForeignBindings, Bool, OwnershipPlan, list/List U64, Option (HashMap String FunctionHints))
+index-bindings-meta bindings decls datas mods instances classes =
   let callable = index-callable bindings (CallableBindings hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty)
       (foreigns-raw, has-isa) = index-foreign-with-isa bindings (ForeignBindings hash-map/empty hash-map/empty [] hash-map/empty) False
       mult-usage = collect-decl-mult-usage decls hash-map/empty
@@ -280,11 +280,11 @@ index-bindings-meta bindings decls datas mods =
           || reachable-iface-uses-concurrency decls callable
       init-own = OwnershipPlan { ..empty-ownership-plan, concurrent = init-concurrent, returns-unique = seed-flags }
       origins = foldl (\acc m -> source-origins-of (module-decls m) acc) [] mods
-      hints = collect-function-hints mods None
+      hints = index-function-hints (instance-inline-decls-parts decls instances classes) (collect-function-hints mods None)
   in (callable, foreigns-raw, has-isa, init-own, origins, hints)
 
-build-anf-bundle: list/List CoreDefinition -> AnfBundle
-build-anf-bundle definitions = anf-build-bundle definitions
+build-anf-bundle: list/List CoreInstance -> list/List CoreDefinition -> AnfBundle
+build-anf-bundle instances definitions = anf-build-with-methods (closed-methods instances) definitions
 
 finish-binding-index: list/List CoreDefinition -> AnfBundle -> (CallableBindings, ForeignBindings, Bool, OwnershipPlan, list/List U64, Option (HashMap String FunctionHints)) -> BindingIndex
 finish-binding-index definitions anf-bundle meta-res = case meta-res of
@@ -300,13 +300,15 @@ index-bindings-and-anf-tuned tuning checked definitions =
       decls = elaboration-declarations elab
       datas = elaboration-data elab
       mods = checked.surface.modules
+      insts = elaboration-instances elab
+      classes = elaboration-classes elab
       (anf-bundle, meta-res) =
         if tuning.workers == 1 then
-          (anf-build-bundle definitions, index-bindings-meta bindings decls datas mods)
+          (build-anf-bundle insts definitions, index-bindings-meta bindings decls datas mods insts classes)
         else
           parBoth
-            (\() -> anf-build-bundle definitions)
-            (\() -> index-bindings-meta bindings decls datas mods)
+            (\() -> build-anf-bundle insts definitions)
+            (\() -> index-bindings-meta bindings decls datas mods insts classes)
   in (finish-binding-index definitions anf-bundle meta-res, anf-bundle)
 
 index-bindings-and-anf: CheckedProgram -> list/List CoreDefinition -> (BindingIndex, AnfBundle)
@@ -409,10 +411,68 @@ collect-inline-hints-decls ds acc = case ds of
     collect-inline-hints-decls rest next
   other : rest -> collect-inline-hints-decls rest acc
 
-collect-inline-hints: list/List Module -> HashMap String String -> HashMap String String
-collect-inline-hints modules acc = case modules of
-  [] -> acc
-  m : rest -> collect-inline-hints rest (collect-inline-hints-decls (module-decls m) acc)
+-- A hint on the instance supplies the default, including inherited methods.
+method-hint: Span -> Option String -> HashMap String String -> String -> String -> Option Decl
+method-hint sp fallback overrides member worker =
+  let selected = case hash-map/lookup member overrides of
+        Some hint -> Some hint
+        None -> fallback
+  in case selected of
+    None -> None
+    Some hint -> Some (DInlineHint sp worker (Ok hint))
+
+-- Instances with method preconditions lower to individual functions in
+-- conditional-definitions. They have no dictionary slots to annotate.
+guarded-method-hints: String -> list/List Decl -> (String -> String -> Option Decl) -> list/List Decl
+guarded-method-hints name members select = case export-global name of
+  Err _ -> []
+  Ok identity -> list/filter-map (\member -> case member of
+    DFun _ local _ -> select local (source-method-symbol identity local)
+    _ -> None) members
+
+instance-class-methods: String -> list/List CoreInstance -> list/List CoreClass -> list/List CoreClassMethod
+instance-class-methods name instances classes = case find-instance name instances of
+  None -> []
+  Some inst -> case class-owner (scheme-body (inst.scheme)) of
+    None -> []
+    Some owner -> case find-class owner classes of
+      None -> []
+      Some description -> description.methods
+
+-- Project the same private worker names for online PE and LLVM. Only
+-- annotated instances need to look up their checked class description.
+instance-inline-decls-parts: list/List Decl -> list/List CoreInstance -> list/List CoreClass -> list/List Decl
+instance-inline-decls-parts decls instances classes =
+  let defaults = collect-inline-hints-decls decls hash-map/empty
+      project = \decl -> case decl of
+        DInstance sp _ name _ _ body ->
+          let members = decls-of body
+              overrides = collect-inline-hints-decls members hash-map/empty
+              fallback = hash-map/lookup name defaults
+              select = method-hint sp fallback overrides
+          in case (fallback, hash-map/is-empty overrides) of
+            (None, True) -> []
+            _ | guarded-members members -> guarded-method-hints name members select
+            -- Use checked class slots, never the order of the instance equations.
+            _ -> list/filter-map (\member -> select (class-method-name member)
+                   (dictionary-method-symbol name (class-method-slot member))) (instance-class-methods name instances classes)
+        _ -> []
+  in concat-map project decls
+
+instance-inline-decls: CheckedProgram -> list/List Decl
+instance-inline-decls checked =
+  let typed = checked.elaboration
+  in instance-inline-decls-parts (elaboration-declarations typed) (elaboration-instances typed) (elaboration-classes typed)
+
+collect-inline-hints-parts: list/List Module -> list/List Decl -> list/List CoreInstance -> list/List CoreClass -> HashMap String String
+collect-inline-hints-parts modules decls instances classes =
+  let hints = foldl (\acc m -> collect-inline-hints-decls (module-decls m) acc) hash-map/empty modules
+  in collect-inline-hints-decls (instance-inline-decls-parts decls instances classes) hints
+
+collect-inline-hints: CheckedProgram -> HashMap String String
+collect-inline-hints checked =
+  let typed = checked.elaboration
+  in collect-inline-hints-parts (checked.surface.modules) (elaboration-declarations typed) (elaboration-instances typed) (elaboration-classes typed)
 index-foreign-with-isa: list/List CheckedBinding -> ForeignBindings -> Bool -> (ForeignBindings, Bool)
 index-foreign-with-isa bindings index has-isa = case bindings of
   [] -> (index, has-isa)
@@ -1318,17 +1378,12 @@ runtime-entry: list/List CoreDefinition -> Option CoreDefinition -> Result (list
 runtime-entry definitions found = case definitions of
   [] -> Ok found
   d : rest -> let name = d.name in
-    if bool/not (name == "main" || name == "Main.main" || name == "main.main" || qualified-entry-name name) then runtime-entry rest found
+    if bool/not (process-entry-name name) then runtime-entry rest found
     else case found of
       None -> runtime-entry rest (Some d)
       Some prior -> case d of
         CoreDefinition sp n scheme openings givens private clauses ->
           Err [Diagnostic "bootstrap.check" sp "several modules of the entry file define `main`; the entry file's `main` is unique"]
-qualified-entry-name: String -> Bool
-qualified-entry-name name = let bytes = to-bytes name in let n = len bytes in
-  n > 7 && get bytes 0 == 109 && get bytes 1 == 46 &&
-    get bytes (n - 5) == 46 && get bytes (n - 4) == 109 && get bytes (n - 3) == 97 &&
-    get bytes (n - 2) == 105 && get bytes (n - 1) == 110
 export-symbol-conflict: String -> list/List CheckedBinding -> Bool
 export-symbol-conflict symbol bindings = any (\binding -> case checked-foreign-plan binding of
   Some plan -> symbol == (plan.boundary).symbol
@@ -1456,7 +1511,7 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
       if tuning.workers == 1 then
         let pt = plan-tail-groups definitions info
             fu = if allow-cross-def then collect-frame-unsafe-defs tuning definitions pt else hash-map/empty
-            ab = case prebuilt-anf of Some b -> b; None -> anf-build-bundle definitions
+            ab = case prebuilt-anf of Some b -> b; None -> anf-build-with-methods (closed-methods (info.instances)) definitions
         in (pt, fu, ab)
       else case prebuilt-anf of
         Some b ->
@@ -1468,7 +1523,7 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
           else (plan-tail-groups definitions info, hash-map/empty, b)
         None ->
           let (ab, (pt, fu)) = parBoth
-                (\() -> anf-build-bundle definitions)
+                (\() -> anf-build-with-methods (closed-methods (info.instances)) definitions)
                 (\() ->
                   if allow-cross-def then
                     parBoth

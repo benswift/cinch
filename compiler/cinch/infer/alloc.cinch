@@ -203,7 +203,7 @@ register-external word-bits sp name category ty metadata rows classes kinds env 
       (sc, ss) ->
         let declared = check-imported-contract kinds sp name category sc metadata ss
             checked = if category == "value" then check-imported-foreign-scheme sp sc metadata classes kinds declared else declared
-        in if category == "value" && (case context-mvar-observation name kinds of Some row -> True; None -> False) then register-imported-mvar sp name sc classes kinds env checked
+        in if category == "value" && (case context-mvar-observation name kinds of Some row -> True; None -> False) then register-imported-mvar sp name (Some sc) classes kinds env checked
         else if category == "value" && array-import-binding name kinds then register-imported-array sp name sc classes kinds env checked
         else if category == "value" && byte-length-binding name kinds then
           (if bool/not (imported-observation-scheme name metadata kinds) then (env, add-error sp "imported byte observation foreign/value schemes disagree" checked) else case (case (scheme-params sc, scheme-requirements sc, scheme-body sc) of
@@ -627,7 +627,7 @@ pre-elab-decl classes kinds base-st base-next base-prom-len base-num-len base-or
 
 register-external-value-pre: Span -> String -> String -> Json -> Scheme -> list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, Store)
 register-external-value-pre sp name category metadata sc classes kinds env checked =
-  if category == "value" && (case context-mvar-observation name kinds of Some row -> True; None -> False) then register-imported-mvar sp name sc classes kinds env checked
+  if category == "value" && (case context-mvar-observation name kinds of Some row -> True; None -> False) then register-imported-mvar sp name (Some sc) classes kinds env checked
   else if category == "value" && array-import-binding name kinds then register-imported-array sp name sc classes kinds env checked
   else if category == "value" && byte-length-binding name kinds then
     (if bool/not (imported-observation-scheme name metadata kinds) then (env, add-error sp "imported byte observation foreign/value schemes disagree" checked) else case (case (scheme-params sc, scheme-requirements sc, scheme-body sc) of
@@ -819,6 +819,7 @@ register-declaration vcfg all rows classes kinds d env st =
         (None, Err error) -> (env, add-error s error checked-uses)
         (None, Ok plan) -> ((MkForeignBinding name actual plan) : env, checked-uses))
   DModuleProfile s prof -> (env, st)
+  DExternal s name "native-cell" None JNull -> register-imported-mvar s name None classes kinds env st
   DExternal s name category (Some ty) metadata -> register-external word-bits s name category ty metadata rows classes kinds env st
   DExternal s name category None metadata -> if category == "native-contract" || category == "native-deferred" then (env, st)
     else if category == "builtin" then register-kernel s name metadata classes kinds env st
@@ -1597,6 +1598,7 @@ instance-member-errors members wanted signatures st = case members of
   d : rest -> case d of
     DFun sp name clauses -> if elem name wanted then instance-member-errors rest wanted signatures st else instance-member-errors rest wanted signatures (add-error sp "instance defines a method outside its declaring class" st)
     DSig sp name ty -> if elem name wanted && bool/not (elem name signatures) then instance-member-errors rest wanted (name : signatures) st else instance-member-errors rest wanted signatures (add-error sp "instance has an extra or duplicate method signature" st)
+    DInlineHint sp name (Ok _) | elem name wanted -> instance-member-errors rest wanted signatures st
     other -> instance-member-errors rest wanted signatures (add-error (decl-span d) "unsupported instance member declaration" st)
 class-member-names: list/List CoreClassMethod -> list/List String
 class-member-names members = map class-method-name members

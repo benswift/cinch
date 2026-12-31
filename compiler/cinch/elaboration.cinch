@@ -462,6 +462,8 @@ data SpeculativeLowerInputs = {
   spec-fams: FamilyContext,
   spec-contexts: list/List Json,
   spec-modules: list/List Module,
+  spec-declarations: list/List Decl,
+  spec-classes: list/List CoreClass,
 }
 data MutationGlobal = {
   identity: String,

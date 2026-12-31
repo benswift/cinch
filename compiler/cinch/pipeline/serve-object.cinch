@@ -45,6 +45,7 @@ import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
 import data/list (map, sort-by)
 import data/list as list
+import data/machine (eq-i64, lt-i64, wrapping-add-i64, wrapping-sub-i64)
 import data/ordering (EQ, GT, LT, Ordering)
 import data/path (from-string)
 import data/string (compare, from-bytes, length, to-bytes)
@@ -175,12 +176,31 @@ load-single-layer ref = case read-package-documents (ref.ref-cpk) of
           Err msg -> Err msg
   Ok _ -> Err ("layer package must contain a single module: " <> ref.ref-cpk)
 
-foreign import ccall "cinch_pin_pool_new" pin-pool-new: I64 -> [IO] I64
-foreign import ccall "cinch_pin_pool_protect_handle" pin-pool-protect-handle: I64 -> [IO] I64
-foreign import ccall "cinch_pin_pool_commit" pin-pool-commit: I64 -> I64 -> [IO] I64
-foreign import ccall "cinch_pin_pool_destroy" pin-pool-destroy: I64 -> [IO] I64
+-- Route pin-pool lifecycle through ABI-10 `cinch_device_*` entry points so
+-- the compiler links cleanly against the pinned `library-provider` runtime
+-- (where unknown device kinds return `-2`, making `pin-pool-new` a no-op)
+-- while activating full pin-pool protection on runtimes that support it.
+foreign import ccall "cinch.runtime.deviceOpen" device-open-raw: I64 -> I64
+foreign import ccall "cinch.runtime.deviceClose" device-close-raw: I64 -> I64
+foreign import ccall "cinch.runtime.deviceBufferBytes" device-buffer-bytes-raw: I64 -> I64
+foreign import ccall "cinch.runtime.deviceResetTelemetry" device-reset-telemetry-raw: I64 -> I64
 foreign import ccall "cinch.runtime.arrayReplicate" pin-box-one: forall a. Nat -> a -> Array a
 foreign import ccall "cinch.runtime.deviceUploadArray" pin-box-upload: forall a. I64 -> Array a -> I64
+
+pin-pool-new: I64 -> [IO] I64
+pin-pool-new cap =
+  let h = device-open-raw (wrapping-add-i64 6124895493223874560 cap)
+  in if eq-i64 h 0 || eq-i64 h (wrapping-sub-i64 0 2) then 0 else h
+
+pin-pool-protect-handle: I64 -> [IO] I64
+pin-pool-protect-handle pool = device-buffer-bytes-raw pool
+
+pin-pool-commit: I64 -> I64 -> [IO] I64
+pin-pool-commit pool count =
+  if lt-i64 count 0 then 0 else device-reset-telemetry-raw pool
+
+pin-pool-destroy: I64 -> [IO] I64
+pin-pool-destroy pool = device-close-raw pool
 
 -- Pin an immutable graph into `pool` (`RC_IMMORTAL`), eliminating cross-core
 -- atomic RC contention across `parMap`/`parBoth` waves while freeing every

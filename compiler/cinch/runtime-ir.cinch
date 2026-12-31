@@ -55,7 +55,7 @@ import cinch/runtime-ir/array (cpr-agg-type, cpr-borrow-mask, cpr-plan, csr-borr
 import cinch/runtime-ir/alloc (closure, demand-worker, request-demand)
 import cinch/runtime-ir/tail (worker)
 import cinch/runtime-ir/workers (workers)
-import cinch/runtime-ir/post-pass (apply-entry-with-linkage, build-anf-bundle, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, drain-workers-tuned, empty-writer, entry-mode, entry-parameters, finish-binding-index, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, index-bindings-meta, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf)
+import cinch/runtime-ir/post-pass (apply-entry-with-linkage, build-anf-bundle, collect-inline-hints, collect-inline-hints-parts, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, drain-workers-tuned, empty-writer, entry-mode, entry-parameters, finish-binding-index, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, index-bindings-meta, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf)
 import cinch/runtime-ir/family-cache (family-cache-filter)
 import cinch/runtime-ir/family-spec (family-layout-errors-with, specialize-family-layout-with)
 
@@ -397,7 +397,7 @@ library-dictionary-bridges: list/List CoreInstance -> Writer -> Json -> (Writer,
 library-dictionary-bridges instances w units = case instances of
   [] -> (w, units)
   inst : rest ->
-    if bool/not (library-monomorphic-instance inst) then library-dictionary-bridges rest w units
+    if bool/not (library-monomorphic-instance (writer-program w) inst) then library-dictionary-bridges rest w units
     else case export-global (inst.name) of
       Err _ -> library-dictionary-bridges rest w units
       Ok public ->
@@ -564,7 +564,7 @@ library-factory-facts w instances = case instances of
   [] -> JObjEnd
   inst : rest ->
     let more = library-factory-facts w rest in
-    if bool/not (library-monomorphic-instance inst) then more else
+    if bool/not (library-monomorphic-instance (writer-program w) inst) then more else
       case (export-global (inst.name), class-owner (scheme-body (inst.scheme))) of
         (Ok identity, Some owner) -> case (export-global owner, find-class owner ((writer-program w).classes)) of
           (Ok public, Some description) -> case dictionary-map inst (class-method-slots w description) w of
@@ -703,7 +703,7 @@ speculative-prepare-library tuning spec-in =
   let scope = tuning-lowering-scope tuning
       datas = spec-in.spec-data
       insts = spec-in.spec-instances
-      inline-hints = collect-inline-hints (spec-in.spec-modules) hash-map/empty
+      inline-hints = collect-inline-hints-parts (spec-in.spec-modules) (spec-in.spec-declarations) insts (spec-in.spec-classes)
       raw-definitions = (spec-in.spec-core) <> library-intrinsic-definitions (spec-in.spec-bindings) <> instance-definitions insts
       (definitions, (data-map, reduction)) = parBoth
         (\() -> partial-eval-module-tuned tuning scope inline-hints datas insts raw-definitions)
@@ -721,21 +721,22 @@ library-emission-with-prep prep source-request tuning caps inlining checked prov
       scope = tuning-lowering-scope tuning
       datas = elaboration-data typed
       insts = elaboration-instances typed
+      classes = elaboration-classes typed
       selected = library-selected-roots roots
       (definitions, synced-instances, anf-bundle, info, plan, lss-map) = case (source-request, prep) of
         (None, Some (SpeculativeLibraryPrep defs synced data-map reduction)) ->
           let (anf-b, (meta-res, lss-m)) = parBoth
-                (\() -> build-anf-bundle defs)
+                (\() -> build-anf-bundle synced defs)
                 (\() ->
-                  let m = index-bindings-meta (list/reverse (elaboration-bindings typed)) (elaboration-declarations typed) datas (checked.surface.modules)
+                  let m = index-bindings-meta (list/reverse (elaboration-bindings typed)) (elaboration-declarations typed) datas (checked.surface.modules) synced classes
                       l = lss-compute-export-summaries datas roots provider defs
                   in (m, l))
               bindings = finish-binding-index defs anf-b meta-res
-              inf = ProgramInfo data-map (elaboration-classes typed) synced bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps reduction None
+              inf = ProgramInfo data-map classes synced bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps reduction None
               pl = inline-plan (inlining && lowering-scope-allows-cross-def scope) defs inf
           in (defs, synced, anf-b, inf, pl, lss-m)
         other ->
-          let inline-hints = collect-inline-hints (checked.surface.modules) hash-map/empty
+          let inline-hints = collect-inline-hints checked
               raw-definitions = elaboration-core typed <> library-intrinsic-definitions (elaboration-bindings typed) <> instance-definitions insts
               defs = case source-request of
                 Some _ -> raw-definitions
@@ -745,21 +746,21 @@ library-emission-with-prep prep source-request tuning caps inlining checked prov
                      Some _ -> insts
                      None -> sync-instance-definitions defs insts
                    (bindings, anf-b) = index-bindings-and-anf-tuned tuning checked defs
-                   inf = ProgramInfo (index-data datas) (elaboration-classes typed) synced bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
+                   inf = ProgramInfo (index-data datas) classes synced bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
                    pl = inline-plan (inlining && lowering-scope-allows-cross-def scope) defs inf
                in (defs, synced, anf-b, inf, pl, lss-compute-export-summaries datas roots provider defs)
              else
                let (anf-b, (synced, meta-res, lss-m)) = parBoth
-                     (\() -> build-anf-bundle defs)
+                     (\() -> build-anf-bundle insts defs)
                      (\() ->
                        let s = case source-request of
                                  Some _ -> insts
                                  None -> sync-instance-definitions defs insts
-                           m = index-bindings-meta (list/reverse (elaboration-bindings typed)) (elaboration-declarations typed) datas (checked.surface.modules)
+                           m = index-bindings-meta (list/reverse (elaboration-bindings typed)) (elaboration-declarations typed) datas (checked.surface.modules) s classes
                            l = lss-compute-export-summaries datas roots provider defs
                        in (s, m, l))
                    bindings = finish-binding-index defs anf-b meta-res
-                   inf = ProgramInfo (index-data datas) (elaboration-classes typed) synced bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
+                   inf = ProgramInfo (index-data datas) classes synced bindings [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
                    pl = inline-plan (inlining && lowering-scope-allows-cross-def scope) defs inf
                in (defs, synced, anf-b, inf, pl, lss-m)
       exports = checked-c-exports (elaboration-bindings typed)
@@ -851,7 +852,7 @@ program-worker-journal tuning profile reclaim checked =
   let exports = checked-c-exports (elaboration-bindings typed) in
   let opaque-roots = list/map definition-name inst-defs <> list/map (\pair -> case pair of (n, _) -> n) exports in
   let scope = tuning-lowering-scope tuning in
-  let inline-hints = collect-inline-hints (checked.surface.modules) hash-map/empty in
+  let inline-hints = collect-inline-hints checked in
   let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] None None (elaboration-effects typed) hash-map/empty reclaim caps reduction ad-source) in
   if lowering-scope-allows-cross-def scope then
     worker-journal inline-hints datas spec-instances opaque-roots (specialize-handlers True handler-info (elaboration-effects typed) ad-definitions)
@@ -877,7 +878,7 @@ emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning
   let opaque-roots = list/map definition-name inst-defs <> list/map (\pair -> case pair of (n, _) -> n) exports in
   let scope = tuning-lowering-scope tuning in
   let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map/empty in
-  let inline-hints = collect-inline-hints (checked.surface.modules) hash-map/empty in
+  let inline-hints = collect-inline-hints checked in
   let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction ad-source) in
   let (extra-datas, definitions, lss-stats, final-source) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider ad-source datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
   let all-datas = datas <> extra-datas in
@@ -1294,7 +1295,7 @@ emit-runtime-test-harness-for-profile-tuned tuning profile inlining debug reclai
       let opaque-roots = list/map definition-name inst-defs <> list/map (\x -> x.core-name) tests in
       let scope = tuning-lowering-scope tuning in
       let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map/empty in
-      let inline-hints = collect-inline-hints (checked.surface.modules) hash-map/empty in
+      let inline-hints = collect-inline-hints checked in
       let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None) in
       let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider None datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
       let all-datas = datas <> extra-datas
@@ -1874,7 +1875,7 @@ emit-runtime-bench-harness-for-profile-tuned tuning profile inlining debug recla
       let opaque-roots = list/map definition-name inst-defs <> list/map (\x -> x.core-name) benches in
       let scope = tuning-lowering-scope tuning in
       let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map/empty in
-      let inline-hints = collect-inline-hints (checked.surface.modules) hash-map/empty in
+      let inline-hints = collect-inline-hints checked in
       let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None) in
       let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider None datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
       let all-datas = datas <> extra-datas
