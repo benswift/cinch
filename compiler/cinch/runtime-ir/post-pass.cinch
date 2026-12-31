@@ -59,6 +59,7 @@ import cinch/runtime-ir/llvm (class-owner, count-line-class-obj, count-line-leaf
 import cinch/runtime-ir/ownership (apply-words, builtin-known, count-line-class, emit-bubble-walk, external-prim-isa-mask, foreign-c-result, foreign-c-type-for, foreign-marshal-one, in-loop-locals, inline-body-shape, lookup-hints, name-listed, program-imported-borrows, typed-call, wide-refusal)
 import cinch/runtime-ir/array (cpr-plan, analyze-worker, definition-has-non-word, definition-result-llvm, par-prefix, pattern-types, peel-arrows, plain-demand, primitive-worker-isa, same-planned-class-slots, value-signature)
 import cinch/runtime-ir/foreign (csr-plan, version-present, with-versions)
+import cinch/runtime-ir/bytes-readers (byte-readers)
 import cinch/runtime-ir/alloc (closure, demand-worker, foreign-pointer-check, foreign-result-word, match-fields-for, match-parameters-for, request-demand, runtime-source-worker, static-closure-with)
 import cinch/runtime-ir/expr (apply-terms-class, expression)
 import cinch/runtime-ir/tail (proof-worker-stages-named, source-tail-clauses)
@@ -299,6 +300,8 @@ same-ownership-plan definitions left right =
   && left.local-lowering == right.local-lowering
   && left.has-view-proxies == right.has-view-proxies
   && same-flag-key "#has-par" (left.returns-unique) (right.returns-unique)
+  && hash-map/size left.byte-readers == hash-map/size right.byte-readers
+  && same-bool-maps definitions left.byte-readers right.byte-readers
   && same-borrow-modes definitions (left.borrows) (right.borrows)
   && same-bool-maps definitions (left.frame-borrows) (right.frame-borrows)
   && same-bool-maps definitions (left.consumed) (right.consumed)
@@ -1408,6 +1411,7 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
     base-ret-uniq = preserve-hash-flags (hash-map/to-list (program-returns-unique info)) anf-own.aown-returns-unique
     new-ret-uniq = if has-par-anf then hash-map/insert "#has-par" True base-ret-uniq else base-ret-uniq
     new-ownership = OwnershipPlan {
+      byte-readers = if allow-cross-def then byte-readers allow-cross-mod definitions else hash-map/empty,
       borrows = anf-own.aown-borrows,
       frame-borrows = anf-own.aown-frame-borrows,
       consumed = anf-own.aown-consumed,

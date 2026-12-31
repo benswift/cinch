@@ -756,7 +756,6 @@ one-bit-widened expression = case expression of
 -- first few literals the word itself mentions, since a comparison
 -- against a literal changes its answer there. Each shared value is
 -- visited once.
-#[diverges]
 probe-values: Nat -> list/List BvExpr -> HashMap String Bool -> list/List Int -> list/List Int
 probe-values fuel pending seen found = case pending of
   [] -> found
@@ -884,7 +883,6 @@ build-bv-node-map nodes acc = case nodes of
   [] -> acc
   n @(BvNode id _ _ _) : rest -> build-bv-node-map rest (hash-map/insert id n acc)
 
-#[diverges]
 walk-bv-bdd-to-zero: Nat -> HashMap Nat BvDiagramNode -> Nat -> list/List (Nat, Bool) -> Option (list/List (Nat, Bool))
 walk-bv-bdd-to-zero fuel nodes id acc =
   if id == 0 then Some acc
@@ -1032,7 +1030,6 @@ bv-resize-bool width signed bits =
     let fill = if signed then bv-last-bool bits False else False in
     bits <> bv-repeat-bool (saturating-sub width (size bits)) fill
 
-#[diverges]
 eval-bv-expr: HashMap String (list/List Bool) -> list/List (String, Nat, list/List Bool) -> BvExpr -> Option (list/List Bool)
 eval-bv-expr shared env expr = case expr of
   BvVariable width key -> case lookup-var-bits key env of
@@ -1103,7 +1100,6 @@ shared-values env pending shared = case pending of
 bv-map-not: list/List Bool -> list/List Bool
 bv-map-not bs = case bs of [] -> []; b : r -> not b : bv-map-not r
 
-#[diverges]
 eval-bv-pack: HashMap String (list/List Bool) -> list/List (String, Nat, list/List Bool) -> list/List BvExpr -> Option (list/List Bool)
 eval-bv-pack shared env xs = case xs of
   [] -> Some []

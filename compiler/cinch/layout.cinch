@@ -164,7 +164,6 @@ parse-nat-str text = let s = string-strip text in
 is-pow2: Nat -> Bool
 is-pow2 n = n == 1 || n == 2 || n == 4 || n == 8 || n == 16 || n == 32 || n == 64 || n == 128 || n == 256 || n == 512 || n == 1024 || n == 2048 || n == 4096
 
-#[diverges]
 mod-nat: Nat -> Nat -> Nat
 mod-nat n a = if a <= 1 then 0 else if a <= n then mod-nat (n - a) a else n
 
@@ -995,7 +994,6 @@ make-multi-payloads unsigned arms = case arms of
 pow2-int: Nat -> Int
 pow2-int n = if n == 0 then 1 else 2 * pow2-int (n - 1)
 
-#[diverges]
 bits-for-span-go: Int -> Nat -> Int -> Nat
 bits-for-span-go span k bound =
   if bound > span || k >= 60 then k

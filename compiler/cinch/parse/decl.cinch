@@ -1636,7 +1636,6 @@ type-expr-slug ty = case ty of
   TList _ args -> join-slugs ("List" : type-spine-slugs args)
   _ -> ""
 
-#[diverges]
 type-spine-slugs: TypeExpr -> List String
 type-spine-slugs spine = case spine of
   TArg _ first rest -> type-expr-slug first : type-spine-slugs rest

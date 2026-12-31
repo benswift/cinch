@@ -530,7 +530,6 @@ data LentAccum = {
   allowed: list/List Bool,
   seen: list/List Bool,
 }
-#[diverges]
 find-at-byte: Bytes -> Nat -> Option Nat
 find-at-byte bs index =
   if index < len bs then
@@ -557,7 +556,6 @@ unit-mode-at lent-opt idx = case lent-opt of
 is-counted-class: Nat -> Bool
 is-counted-class code = code == 1 || code == 2
 
-#[diverges]
 repeat-false: Nat -> list/List Bool
 repeat-false n = if n == 0 then [] else False : (repeat-false (n - 1))
 
@@ -850,14 +848,12 @@ runtime-inventory interfaces doc matched =
 
 byte-at: Bytes -> Nat -> Nat
 byte-at src i = if i < len src then get src i else 256
-#[diverges]
 
 -- Encode every UTF-8 byte, so source operators and non-ASCII names cannot
 -- become LLVM syntax. No platform-specific alias spellings are assumed.
 hex-digit: Nat -> InRange 0 255 Nat
 hex-digit n = if n < 10 then 48 + n else if n < 16 then 55 + n else 48
 
-#[diverges]
 write-llvm-bytes: Bytes -> Nat -> Bytes -> Nat -> Unit
 write-llvm-bytes input index output pos =
   if index < len input && pos + 2 < len output then
@@ -878,7 +874,6 @@ llvm-object-symbol name = "@\"" <> llvm-bytes (to-bytes name) <> "\""
 llvm-data-bytes: String -> String
 llvm-data-bytes text = let bytes = to-bytes text in
   if plain-llvm-bytes bytes 0 then text else llvm-bytes bytes
-#[diverges]
 plain-llvm-bytes: Bytes -> Nat -> Bool
 plain-llvm-bytes bytes offset = if offset < len bytes then
   let byte = get bytes offset in

@@ -467,7 +467,6 @@ valid-fwd-arg pats term = case term of
   CUnit _ _ -> True
   _ -> False
 
-#[diverges]
 peel-fwd-lets: HashMap Nat CoreTerm -> CoreTerm -> (HashMap Nat CoreTerm, CoreTerm)
 peel-fwd-lets aliases term = case term of
   CLet _ _ alias _ sc (CLocal sp ty src nm []) rest ->
@@ -1418,7 +1417,6 @@ lss-targets-valid ctx targets nargs ntargets exhaustive = all (\lam -> case lam 
                 || (exhaustive && total > info.arity && lss-ext-overapply-ok info))
       None -> False)) targets
 
-#[diverges]
 lss-env-reads: Span -> CoreTerm -> list/List UType -> Nat -> Nat -> Option (list/List CoreTerm)
 lss-env-reads sp clo-var param-tys idx env-len =
   if idx >= env-len then Some []

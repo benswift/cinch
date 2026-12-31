@@ -349,7 +349,6 @@ is-leading-value-flag? w =
     ]
 
 -- Partition leading global options from `[subcmd, ...rest]` if a subcommand word is present.
-#[diverges]
 split-leading-globals: List String -> List String -> Option (List String, String, List String)
 split-leading-globals ws acc = case ws of
   [] -> None

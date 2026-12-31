@@ -11760,6 +11760,18 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     let r = rt_call(b, k.extern_name(), &[format!("i64 {n}")]);
                     ret(b, &r);
                 }
+                QueryExhausted => {
+                    let msg = "cinch: exhausted: query iterations (E-QUERY-CONVERGENCE)";
+                    let name = b.dec_name("query.limit");
+                    b.global("declare i32 @dprintf(i32, ptr, ...)".into());
+                    b.global(format!(
+                        "@{} = private constant [{} x i8] c\"{msg}\\0A\\00\"",
+                        quote(&name), msg.len() + 2,
+                    ));
+                    b.line(&format!("call i32 (i32, ptr, ...) @dprintf(i32 2, ptr @{})", quote(&name)));
+                    b.line("call void @exit(i32 73)");
+                    b.line("unreachable");
+                }
                 FsMkdir | FsRemove | SignalSend => {
                     let r = rt_call(
                         b,
@@ -17829,12 +17841,12 @@ impl CoreEmitter<'_, '_> {
                 _ => {}
             }
             match cur {
-                Core::Ctor(cid, _) if cid.as_str() == "data/core.Nil" || cid.as_str().ends_with(".Nil") => {
+                Core::Ctor(cid, _) if Self::rodata_base(cid.as_str()) == "data/core.Nil" => {
                     return Some(items);
                 }
                 Core::App(f, args) if args.is_empty() => {
                     if let Core::Ctor(cid, _) = &**f {
-                        if cid.as_str() == "data/core.Nil" || cid.as_str().ends_with(".Nil") {
+                        if Self::rodata_base(cid.as_str()) == "data/core.Nil" {
                             return Some(items);
                         }
                     }
@@ -17843,7 +17855,7 @@ impl CoreEmitter<'_, '_> {
                 Core::App(f, args) if args.len() == 2 => {
                     let is_cons = match &**f {
                         Core::Ctor(cid, _) => {
-                            cid.as_str() == "data/core.Cons" || cid.as_str().ends_with(".Cons")
+                            Self::rodata_base(cid.as_str()) == "data/core.Cons"
                         }
                         Core::Global(gid, _) => gid.as_str().starts_with("data/list.:"),
                         _ => false,
@@ -17880,9 +17892,20 @@ impl CoreEmitter<'_, '_> {
         Some(out)
     }
 
+    fn rodata_base(name: &str) -> &str {
+        name.split(['@', '#']).next().unwrap_or(name)
+    }
+
+    fn rodata_table_ctor(name: &str) -> bool {
+        matches!(
+            Self::rodata_base(name),
+            "prim/rel.MkTable" | "prim/rel.MkTotalTable" | "data/table.MkTable" | "data/table.MkTotalTable"
+        )
+    }
+
     fn rodata_ctor_desc(&self, ctor: &str, arity: usize) -> Option<u64> {
-        let base = ctor.split(['@', '#']).next().unwrap_or(ctor);
-        let (_, fields) = self.reg.ctors.get(base).copied()?;
+        let base = Self::rodata_base(ctor);
+        let (_, fields) = self.reg.ctors.get(ctor).or_else(|| self.reg.ctors.get(base)).copied()?;
         if fields != arity
             || self.reg.plan_of(ctor).is_some()
             || self.reg.plan_of(base).is_some()
@@ -17943,6 +17966,12 @@ impl CoreEmitter<'_, '_> {
     }
 
     fn is_rodata_const_core(&self, e: &Core) -> bool {
+        self.rodata_eligible(e, false)
+    }
+
+    // ConstBytes also represents ordinary evaluated buffers. Only a table's
+    // private index field may turn one into a static Bytes object.
+    fn rodata_eligible(&self, e: &Core, table_index: bool) -> bool {
         if self.b.pointer_bytes != 8 || self.reg.partial_module {
             return false;
         }
@@ -17954,7 +17983,7 @@ impl CoreEmitter<'_, '_> {
                 self.reg.ctors.get(ctor.as_str()).map(|(_, f)| *f) == Some(1)
                     && self.reg.ctor_desc(&ctor.symbol()).is_ok()
             }
-            Core::ConstBytes(_) => true,
+            Core::ConstBytes(_) => table_index,
             Core::Ctor(cid, _) => self.rodata_ctor_desc(&cid.symbol(), 0).is_some(),
             Core::App(f, args) => {
                 if let Core::Global(gid, _) = &**f {
@@ -17963,13 +17992,7 @@ impl CoreEmitter<'_, '_> {
                         || s.starts_with("data/list.to-list"))
                         && args.len() == 1
                     {
-                        return self.is_rodata_const_core(&args[0]);
-                    }
-                    if (s.starts_with("data/bytes.from-u8s")
-                        || s.starts_with("data/bytes.FromList_Bytes.from-list"))
-                        && args.len() == 1
-                    {
-                        return self.extract_const_u8_list(&args[0]).is_some();
+                        return self.rodata_eligible(&args[0], table_index);
                     }
                     if (s.starts_with("prim/rel.from-rodata")
                         || s.starts_with("prim/rel.total-from-rodata")
@@ -17978,11 +18001,11 @@ impl CoreEmitter<'_, '_> {
                         && args.len() == 2
                     {
                         return self.is_rodata_const_core(&args[0])
-                            && self.is_rodata_const_core(&args[1]);
+                            && self.rodata_eligible(&args[1], true);
                     }
                     if s.starts_with("data/list.:") && args.len() == 2 {
                         return self.rodata_ctor_desc("data/core.Cons@O", 2).is_some()
-                            && args.iter().all(|a| self.is_rodata_const_core(a));
+                            && args.iter().all(|a| self.rodata_eligible(a, table_index));
                     }
                 }
                 if args.len() == 1 {
@@ -17996,9 +18019,12 @@ impl CoreEmitter<'_, '_> {
                     }
                 }
                 if let Core::Ctor(cid, _) = &**f {
+                    let table = Self::rodata_table_ctor(cid.as_str());
                     return self.rodata_ctor_desc(&cid.symbol(), args.len()).is_some()
                         && !args.iter().any(|a| self.rep_wide(a) || self.expr_val_size_align(a).is_some())
-                        && args.iter().all(|a| self.is_rodata_const_core(a));
+                        && args.iter().enumerate().all(|(i, a)| {
+                            self.rodata_eligible(a, table_index || (table && i == 1))
+                        });
                 }
                 false
             }
@@ -18064,13 +18090,6 @@ impl CoreEmitter<'_, '_> {
                         && args.len() == 1
                     {
                         return self.emit_rodata_static_word(&args[0]);
-                    }
-                    if (s.starts_with("data/bytes.from-u8s")
-                        || s.starts_with("data/bytes.FromList_Bytes.from-list"))
-                        && args.len() == 1
-                    {
-                        let u8s = self.extract_const_u8_list(&args[0]).unwrap();
-                        return Ok(StaticWord::Ptr(self.emit_rodata_bytes_global(&u8s)));
                     }
                     if (s.starts_with("prim/rel.from-rodata")
                         || s.starts_with("prim/rel.total-from-rodata")
@@ -18144,17 +18163,7 @@ impl CoreEmitter<'_, '_> {
                         field_words.push(self.emit_rodata_static_word(a)?);
                     }
                     let unit = self.unit.clone();
-                    let tag = if matches!(
-                        cid.as_str(),
-                        "prim/rel.MkTable"
-                            | "prim/rel.MkTotalTable"
-                            | "data/table.MkTable"
-                            | "data/table.MkTotalTable"
-                    ) {
-                        "rotable"
-                    } else {
-                        "roctor"
-                    };
+                    let tag = if Self::rodata_table_ctor(cid.as_str()) { "rotable" } else { "roctor" };
                     let sym = self.b.dec_name(&format!("{unit}.{tag}"));
                     let blk = static_shaped_block(self.reg, &sym, block::KIND_CTOR, desc, &field_words);
                     self.b.global(blk);
@@ -18170,9 +18179,22 @@ impl CoreEmitter<'_, '_> {
         let is_target_call = match f {
             Core::Global(gid, _) => {
                 let s = gid.as_str();
-                s.starts_with("data/bytes.from-u8s")
-                    || s.starts_with("data/bytes.FromList_Bytes.from-list")
-                    || s.starts_with("data/array.from-list")
+                // Only the initializer is constant. Each evaluation must produce
+                // a fresh buffer, including when nested in a constructor.
+                if matches!(
+                    Self::rodata_base(s),
+                    "data/bytes.from-u8s" | "data/bytes.FromList_Bytes.from-list"
+                ) && self.b.pointer_bytes == 8
+                    && !self.reg.partial_module
+                {
+                    if let [xs] = args {
+                        if let Some(buf) = self.extract_const_u8_list(xs) {
+                            return self.emit_expr(&Core::ConstBytes(buf)).map(Some);
+                        }
+                    }
+                    return Ok(None);
+                }
+                s.starts_with("data/array.from-list")
                     || s.starts_with("prim/rel.from-rodata")
                     || s.starts_with("prim/rel.total-from-rodata")
                     || s.starts_with("data/table.from-rodata")
@@ -18189,12 +18211,26 @@ impl CoreEmitter<'_, '_> {
         if !self.is_rodata_const_core(&app) {
             return Ok(None);
         }
-        match self.emit_rodata_static_word(&app)? {
-            StaticWord::Int(v) => Ok(Some(v.to_string())),
+        self.emit_rodata_operand(&app).map(Some)
+    }
+
+    // A worker returning a product in registers bypasses emit_app for the
+    // constructor. The same private-index rule applies to its second field.
+    fn emit_product_field(&mut self, ctor: &str, index: usize, field: &Core) -> Result<String> {
+        if index == 1 && Self::rodata_table_ctor(ctor) && self.rodata_eligible(field, true) {
+            self.emit_rodata_operand(field)
+        } else {
+            self.emit_expr(field)
+        }
+    }
+
+    fn emit_rodata_operand(&mut self, e: &Core) -> Result<String> {
+        match self.emit_rodata_static_word(e)? {
+            StaticWord::Int(v) => Ok(v.to_string()),
             StaticWord::Ptr(p) => {
                 let r = self.b.reg();
                 self.b.line(&format!("{r} = ptrtoint ptr {p} to i64"));
-                Ok(Some(r))
+                Ok(r)
             }
         }
     }
@@ -18658,8 +18694,8 @@ impl CoreEmitter<'_, '_> {
                 let mut vals = Vec::with_capacity(args.len());
                 match known {
                     Some((unit, _)) if matches!(&**f, Core::Ctor(..)) && self.reg.products.contains_key(&unit) => {
-                        for a in args {
-                            vals.push(self.emit_expr(a)?);
+                        for (i, field) in args.iter().enumerate() {
+                            vals.push(self.emit_product_field(&unit, i, field)?);
                         }
                     }
                     Some((unit, _)) if self.reg.cpr.contains_key(&unit) => {
@@ -18939,8 +18975,8 @@ impl CoreEmitter<'_, '_> {
                         if matches!(&**f, Core::Ctor(..)) && self.cpr.as_ref().is_some_and(|c| c.ctor == unit) =>
                     {
                         let mut vals = Vec::with_capacity(args.len());
-                        for a in args {
-                            vals.push(self.emit_expr(a)?);
+                        for (i, field) in args.iter().enumerate() {
+                            vals.push(self.emit_product_field(&unit, i, field)?);
                         }
                         self.settle_tokens(dest.base());
                         self.ret_product(&vals);

@@ -135,7 +135,6 @@ import-head term = case term of
   CQualifiedUse _ _ (GlobalSymbol name) "external" actuals _ | pe-types-rep-closed actuals -> [name]
   _ -> []
 
-#[diverges]
 ev-instance-factories: CoreEvidence -> list/List String
 ev-instance-factories ev = case ev of
   CEInstance _ _ factory _ sub ->
@@ -143,7 +142,6 @@ ev-instance-factories ev = case ev of
     self-fac <> ev-spine-factories sub
   _ -> []
 
-#[diverges]
 ev-spine-factories: CoreEvidence -> list/List String
 ev-spine-factories ev = case ev of
   CEArgument _ first rest -> ev-instance-factories first <> ev-spine-factories rest

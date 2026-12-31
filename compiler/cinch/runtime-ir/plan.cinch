@@ -87,6 +87,7 @@ export call, case-dispatch, cat, char-word, checked-string-word, class-bindings,
   continue-if, count-boxed-ctor-arms, data-declaration, decimal-bytes, decision-word-type,
   definition-all-parameters, definition-context, definition-parameters, definition-rigids,
   definition-uses-ev, definition-value-dependencies
+export BlockFact, bytes-writable, record-writable-bytes
 export demand-key, dictionary-name, display-global-name, drop-givens, emit-lines, empty-queue,
   entry, entry-with-alloc, erased-decision-fields, erased-kind, ev-in-ev-function, ev-label-key,
   ev-specialized-name, ev-string-hash, exposed-worker, field-owner, flat-pattern-fields,
@@ -274,6 +275,12 @@ data GlobalOutput = {
   shared: list/List (String, String),
   source-trace: Option SourceEmissionTrace,
 }
+-- Facts are keyed by SSA operand, local to the current basic block.
+-- Writability is a storage property, independent of the reference count.
+data BlockFact
+  | PointerCast: String -> String -> BlockFact
+  | WritableBytes: String -> BlockFact
+
 data Writer = {
   next: Nat,
   globals: GlobalOutput,
@@ -282,7 +289,7 @@ data Writer = {
   layouts: LayoutPlan,
   context: RuntimeContext,
   block: String,
-  block-ptrs: list/List (String, String),
+  block-facts: list/List BlockFact,
   imm-bounds: HashMap String (Int, Int),
 }
 -- O(1) list-shape predicates avoiding O(n) `list-length` traversals on hot paths.
@@ -317,7 +324,7 @@ line: Writer -> String -> Writer
 line w text = case runtime-source-header text w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
     let next-blk = line-block blk text
-        next-ptrs = if next-blk == blk then ptrs else []
+        next-ptrs = if next-blk == blk && text /= "entry:" && text /= "}" then ptrs else []
         next-bounds = if text == "}" || text == "entry:" then hash-map/empty else bounds
     in Writer next globals (sb-push-line code text) errors layouts datas next-blk next-ptrs next-bounds
 -- Zero-allocation direct-to-StringBuilder emitters for LLVM IR lines.
@@ -349,16 +356,36 @@ insn-parts: Writer -> list/List String -> Writer
 insn-parts w xs = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
     Writer next globals (sb-push-line-strs code xs) errors layouts datas blk ptrs bounds
+bytes-writable: Writer -> String -> Bool
+bytes-writable w word = writable-in-block word (w.block-facts)
+
+writable-in-block: String -> list/List BlockFact -> Bool
+writable-in-block word facts = case facts of
+  [] -> False
+  (WritableBytes value) : rest | value == word -> True
+  _ : rest -> writable-in-block word rest
+
+record-writable-bytes: Writer -> String -> Writer
+record-writable-bytes w word = case w of
+  Writer next globals code errors layouts datas blk facts bounds ->
+    Writer next globals code errors layouts datas blk (WritableBytes word : facts) bounds
+
 -- Block-local `inttoptr` deduplication cache.
+cached-pointer: String -> list/List BlockFact -> Option String
+cached-pointer word facts = case facts of
+  [] -> None
+  (PointerCast value ptr) : rest | value == word -> Some ptr
+  _ : rest -> cached-pointer word rest
+
 inttoptr-word: Writer -> String -> (Writer, String)
 inttoptr-word w word = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    case lookup word ptrs of
+    case cached-pointer word ptrs of
       Some ptr -> (w, ptr)
       None ->
         let ptr = string/concat "%ptr" (nat-to-string next)
             code1 = sb-push-ascii (sb-push-str (sb-push-str (sb-push-str (sb-push-str (sb-push-str code "  ") ptr) " = inttoptr i64 ") word) " to ptr") 10
-        in (Writer (next + 1) globals code1 errors layouts datas blk ((word, ptr) : ptrs) bounds, ptr)
+        in (Writer (next + 1) globals code1 errors layouts datas blk (PointerCast word ptr : ptrs) bounds, ptr)
 -- Function-local known-immediate `Int`/`Nat` value bounds.
 parse-imm-digits: Bytes -> Nat -> Int -> Option Int
 parse-imm-digits bs idx acc =
@@ -919,6 +946,7 @@ demand-key demand = case demand of
   WwDemand name classes -> cat [specialized-name name classes, "#ww"]
   BorrowDemand name classes -> cat [specialized-name name classes, "#b"]
   BuiltinBorrowDemand name -> cat [name, "#borrow"]
+  WritableBytesDemand name borrowed -> cat [name, if borrowed then "#borrow.writable" else "#writable"]
   EvDemand name classes actuals -> ev-specialized-name name classes actuals
   EvDispatchDemand name bounds rigids label out-ty operations -> name
   EvCatchDispatchDemand name err-code ok-code -> name
@@ -1090,7 +1118,6 @@ ev-types-key tys = case tys of
     if kind-equal k KType || kind-equal k KEffect then
       cat [ev-label-key first, ";", ev-types-key rest]
     else ev-types-key rest
-#[diverges]
 ev-hash-bytes: Bytes -> Nat -> Nat -> Nat
 ev-hash-bytes bs idx acc =
   if idx < bytes/len bs then

@@ -503,7 +503,7 @@ impl Checker {
                 if child_reaches || !child_unguarded.is_empty() {
                     return Err(Error::at(
                         args[1].span(),
-                        "spawned task may diverge without passing through a `Cancel r` checkpoint (`poll-cancel`, `sleep-or-cancel`, `recv-or-cancel`, or `run-blocking-with-cancel`)",
+                        "spawned task may diverge without passing through a `Cancel r` checkpoint before shutdown (`poll-cancel`, `sleep-or-cancel`, `recv-or-cancel`, or `run-blocking-with-cancel`)",
                     ));
                 }
                 if !(lam && Self::fresh_task_closure(&bcore)) {
@@ -623,7 +623,7 @@ impl Checker {
                     self.cancellable_scope_depth -= 1;
                     return Err(Error::at(
                         args[0].span(),
-                        "background task in `with-background` may diverge without passing through a `Cancel r` checkpoint",
+                        "background task in `with-background` may diverge without passing through a `Cancel r` checkpoint before shutdown",
                     ));
                 }
                 let fg_core = self.check(env, &args[1], &fg_ty);
@@ -704,7 +704,7 @@ impl Checker {
                 if child_reaches || !child_unguarded.is_empty() {
                     return Err(Error::at(
                         args[1].span(),
-                        "computation in `timeout` may diverge without passing through a `Cancel r` checkpoint",
+                        "computation in `timeout` may diverge without passing through a `Cancel r` checkpoint before shutdown",
                     ));
                 }
                 // The computation runs on a child task (concurrency
@@ -782,7 +782,7 @@ impl Checker {
                     if child_reaches || !child_unguarded.is_empty() {
                         return Err(Error::at(
                             arg.span(),
-                            "branch in `race` may diverge without passing through a `Cancel r` checkpoint",
+                            "branch in `race` may diverge without passing through a `Cancel r` checkpoint before shutdown",
                         ));
                     }
                     // Each branch runs on a child task (concurrency
@@ -3168,6 +3168,9 @@ impl Checker {
                     // here or to an open scope goes with it.
                     if concurrent_here {
                         if let Some(callback) = &arg_core {
+                            // Capture the actual before evidence arguments or administrative
+                            // lets obscure the source application position.
+                            self.cur_forwarded_tasks.push(callback.clone());
                             if !(transferred && Self::fresh_task_closure(callback)) {
                                 self.note_spawned_closure(callback, &task_scope, &task_outer, a.span(), &env.dicts)?;
                             }
@@ -5418,6 +5421,7 @@ impl Checker {
         let effects = self.enter_perf();
         let writes = self.ev_writes.len();
         let captures = self.task_captures.len();
+        let forwarded = self.cur_forwarded_tasks.len();
         self.ev_erased_depth += 1;
         let checked = self.isolate(|checker| {
             let core = checker.check(&mut env.clone(), argument, expected)?;
@@ -5445,6 +5449,7 @@ impl Checker {
         let wrote = self.ev_writes.len() != writes;
         self.ev_writes.truncate(writes);
         self.task_captures.truncate(captures);
+        self.cur_forwarded_tasks.truncate(forwarded);
         let (reading, uses) = checked?;
         if wrote || self.uni.unify_rows(&performed, &EffRow::pure()).is_err() {
             return Err(Error::at(

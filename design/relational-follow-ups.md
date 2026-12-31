@@ -89,6 +89,61 @@ The [relational emitter](../compiler/cinch/rel/engine.cinch) now creates one int
 
 [Runtime IR](../compiler/cinch/runtime-ir/alloc.cinch) emits the same immortal read-only object as before. The program performs no decoding or index construction at startup. The Rust seed lowers its generated literal to the existing `ConstBytes` node.
 
+### Which buffers may live in read-only storage?
+
+A constant initializer tells us what the bytes contain when the program creates a buffer. It says nothing about who can write to it later. Two evaluations of `bytes/from-u8s [97]` must produce independent buffers. Two names for one of those buffers must observe the same edits. This also applies to a list literal typed as `Bytes` and to a buffer nested inside a record or array.
+
+The compiler can store the initial bytes in a private constant and copy them with `cinch_bytes_from_data` on each evaluation. The surrounding aggregate then contains a runtime value. The [mutation tests](../seed/tests/cinch/safe_bytes/fresh_bytes_from_constant_lists.cinch) check both sharing and independence.
+
+For an index, [`prim/rel`](../packages/stdlib/prim/rel.cinch) keeps the table constructors private. Clients can project the rows and probe the index without obtaining its backing buffer. Trying to [extract and edit that buffer](../seed/tests/cinch/cinch_datalog/sealed_index_bytes.cinch) fails during name resolution, even if the eventual write would occur in another function.
+
+As a backstop, the self-hosted compiler rejects an immortal result from a folded mutable constructor and a known static destination at a byte write. For `copy-range`, only the destination needs this check. A zero-length copy can return without touching its destination, so a successful copy alone cannot prove writability.
+
+### What can a write through an opaque pointer prove?
+
+A scalar store that returns normally establishes that its destination was a writable heap buffer. The buffer keeps that storage kind for its lifetime, even as the reference count changes. The [self-hosted backend](../compiler/cinch/runtime-ir/prim.cinch) remembers the evidence for the exact SSA operand in that basic block. It also knows the results of `bytes/new`, the private copy of a constant initializer and `bytesEnsureUnique` are writable. A private worker then skips the storage-kind check while keeping bounds, byte range and ownership handling intact.
+
+In the [regression test](../seed/tests/cinch/safe_bytes/writable_storage_evidence.cinch), the writes to `a, a, b, a` need checks on the first `a` and the first `b`. Neither tells us whether the arguments alias. At a control-flow join the compiler forgets the evidence, because an arm that skipped the first write may reach the second. A callee with an opaque parameter still needs its own check. An opaque read-only destination retains the runtime's `ReadOnly` fault.
+
+On x86-64, Clang 20.1.8 at `-O2` retained these numbers of write-side storage-kind checks in the fixture, comparing the previous compiler (`33974c5a7`) with block-local evidence. These are counts in optimized LLVM IR. They do not measure elapsed time.
+
+| Stores | Before | With evidence |
+| --- | ---: | ---: |
+| Two writes to the same fresh allocation | 2 | 0 |
+| Four writes through two opaque arguments | 4 | 2 |
+| One conditional write followed by an unconditional write | 2 | 2 |
+
+**Writability and uniqueness answer different questions.** `bytes/set` returns `Unit` and other names for the buffer observe the write. Detaching a local copy would lose the edit. Changing the backing in place could invalidate immutable views of mapped package data. [`with-mut`](../packages/stdlib/data/mutable/bytes.cinch) has a different contract. It returns the resulting buffer, so it can reuse unique heap storage or copy shared or read-only storage once on entry. The [snapshot test](../seed/tests/cinch/safe_bytes/writable_storage_snapshot.cinch) checks that the original still contains its old bytes after two edits to the copy.
+
+[Lean arrays](https://lean-lang.org/doc/reference/latest/Basic-Types/Arrays/) likewise return an updated value, and [Rust’s `Cow::to_mut`](https://doc.rust-lang.org/std/borrow/enum.Cow.html#method.to_mut) updates a handle through an exclusive reference.
+
+### When can we skip the initial copy?
+
+[Go’s escape analysis](https://go.dev/src/cmd/compile/internal/escape/escape.go#L362) lets a conversion from a string to a byte slice share storage when the result cannot be mutated. Cinch's [escape analysis](../compiler/cinch/runtime-ir/bytes-readers.cinch) checks the uses of a buffer in the residual Core that the backend is about to lower. It follows direct aliases by binder identity, including through nested scopes. Every branch must be safe.
+
+A fully applied byte read consumes its argument without retaining it or exposing its address. This covers length, indexing, fixed-width loads, content comparison and the source of a range copy. Each argument is checked independently. In `bytes/copy-range b b 0 1 1`, the destination still requires a private buffer. Returning the buffer, putting it in an aggregate, capturing it, using it in a partial application or passing it to an unknown function also keeps the copy. A function can write through a borrowed argument even when its effect row is empty.
+
+The [tests](../seed/tests/cinch/safe_bytes/constant_bytes_escape.cinch) exercise two ways to share storage.
+
+* A constant `bytes/from-u8s` initializer or a list literal typed as `Bytes` can use the same immutable data-section layout as an index. A literal passed directly to a known reader needs no further analysis.
+* For a local `to-bytes` binding the compiler checks the library's string layout, evaluates the string once and retains its backing before releasing the wrapper. Even a temporary string stays valid through the last read. A write through an alias still requires a copy, so the string cannot change.
+
+On x86-64, compiling the same fixture against the same library with Clang 20.1.8 at `-O2` reduced calls to `cinch_bytes_from_data` from nine to four and calls to `data/string.to-bytes` from three to one compared with `757d6b239`. The runtime allocation counter fell from 29 blocks to 20. The remaining copies include the destination of an overlapping copy, a returned buffer and a string conversion passed to a mutator.
+
+### What if the read is inside another function?
+
+For each visible function, the compiler records which `Bytes` parameters it can pass [shared storage](../compiler/cinch/runtime-ir/bytes-escape.cinch). Take `edit target src`, which writes to `target` and reads `src`. The caller can share the second buffer. In `edit b b` the first argument still forces a copy, and both arguments must see the edit.
+
+The analysis starts with every plain byte parameter as a possible reader. It checks every clause against the current summaries and removes permissions for writes, escapes and calls to unproved parameters. It repeats until no permissions change. This computes a greatest fixed point. Each changed round removes at least one permission, so the analysis needs no recursion limit. A recursive loop that only reads keeps its permission. If the loop swaps its arguments before eventually writing to the first, both lose permission.
+
+Only saturated direct calls can use these summaries. Local lowering disables them. Module lowering keeps them within the defining module. Whole-program lowering can also use visible bodies in other modules. An imported signature, a callback type or a partial application supplies no evidence. The [worker cache](../compiler/cinch/runtime-ir/post-pass.cinch) compares the summaries before reusing code, so changing a helper from a reader to a writer invalidates callers.
+
+The [interprocedural fixture](../seed/tests/cinch/safe_bytes/interprocedural_bytes.cinch) keeps the helpers out of line. Compared with the local analysis in `72930e18f`, the same x86-64 build at `-O2` removed three calls to `cinch_bytes_from_data` and one call to `data/string.to-bytes`. Runtime allocations fell from 29 blocks to 25. The two arguments of the recursive swapping helper still require separate copies.
+
+There is no runtime ownership test, pointer-identity assumption or new public way to extract string storage. The [copy-on-write fixture](../seed/tests/cinch/cow_sequences/run_mut_and_bytes_with_mut_are_pure_and_leak_free.cinch) separately checks that editing a shared snapshot preserves its predecessor and returns the previous byte.
+
+[Compiling Cinch Datalog into native compiler analyses](compiled-relational-analyses.md) proposes generating these summaries from rules and compares three native execution plans.
+
 ### How the planner and encoder preserve meaning
 
 A request names a table and a key. The planner distinguishes a whole row from a field and retains the owner and both field names in projection order for pairs. An empty field name no longer stands for membership. The seed also keeps pairs structured through planning. Both compilers require evidence for the hash function from the declared type. The [alias test](../seed/tests/cinch/cinch_datalog/unspecialized_key.cinch) checks that the planner falls back to a scan for both an empty table and a populated one when it cannot resolve the alias. The existing library ABI still accepts textual labels.

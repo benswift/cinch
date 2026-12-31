@@ -1767,7 +1767,6 @@ concurrent-bound-row-ids reqs = case reqs of
       id : concurrent-bound-row-ids rest
     other -> concurrent-bound-row-ids rest
 
-#[diverges]
 type-mentions-bound-row: list/List Nat -> UType -> Bool
 type-mentions-bound-row row-ids ty = case ty of
   UBound id _ KRow -> elem id row-ids

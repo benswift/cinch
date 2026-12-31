@@ -99,6 +99,11 @@ pub fn emit_optimized_ir(source: &str) -> Result<String, String> {
 /// Check a separate client using only a serialized module and the base
 /// library. The producer's Main must never be visible to the client.
 pub fn check_package_client(producer: &str, module: &str, client: &str) -> Result<Iface, String> {
+    check_package_document(producer, module, client).map(|(iface, _)| iface)
+}
+
+/// Return the producer's actual wire document before any legacy migration.
+pub fn check_package_document(producer: &str, module: &str, client: &str) -> Result<(Iface, String), String> {
     use cinch_bootstrap::pack_interfaces::{pack, PackedInterfaces};
     let missing = || format!("missing interface for {module}");
     let Some(frontend) = external_frontend::configured()? else {
@@ -111,7 +116,8 @@ pub fn check_package_client(producer: &str, module: &str, client: &str) -> Resul
         let mut scx = cinch::check::StagingCx::default();
         scx.imported.insert(module.into(), restored);
         driver::check_sources_with(client, "Main.cinch", &mut scx).map_err(|e| e.to_string())?;
-        return Ok(api);
+        let original = api.to_json();
+        return Ok((api, original));
     };
     let (api, package) = source_project("Main.cinch", producer, |dir, entry| {
         let api = super::check_interfaces(dir, entry)?.into_iter()
@@ -121,7 +127,8 @@ pub fn check_package_client(producer: &str, module: &str, client: &str) -> Resul
         rows.retain(|(name, _, _)| name == module);
         let base = std::fs::read(&frontend.interfaces).map_err(|e| e.to_string())?;
         rows.extend(PackedInterfaces::parse(&base)?.documents()?);
-        Ok((api, pack(&rows, None)?))
+        let original = rows.iter().find(|r| r.0 == module).ok_or_else(missing)?.2.to_canonical();
+        Ok(((api, original), pack(&rows, None)?))
     })?;
     source_project("Main.cinch", client, |dir, entry| {
         // The normal external fixture driver accepts only base interfaces.
@@ -423,17 +430,33 @@ pub fn build_source_objects_with_runtime(
 
 /// A runtime fault exits immediately, before the normal shutdown leak report.
 pub fn expect_source_object_fault(source: &str, objects: &[&str], diagnostic: &str) -> Result<(), String> {
+    expect_source_object_exit(source, objects, 71, diagnostic)
+}
+
+pub fn expect_source_object_exit(source: &str, objects: &[&str], code: i32, diagnostic: &str) -> Result<(), String> {
     source_project("Main.cinch", source, |dir, entry| {
         let program = dir.join("program");
         match external_frontend::configured()? {
+            // The staged frontend can compile imports as separate objects.
+            // Linking the entry IR alone would drop those dependencies.
+            Some(frontend) if objects.is_empty() => {
+                let mut request = external_frontend::Request::default();
+                request.discard_interfaces = true;
+                let status = external_frontend::drive_profile(
+                    &frontend, Mode::Build, dir, entry, Some(program.clone()), &request,
+                )?;
+                if status != 0 {
+                    return Err(format!("building fault fixture exited with {status}"));
+                }
+            }
             Some(frontend) => link_source_objects(&frontend, dir, entry, objects, &program)?,
             None => driver::build_source_objects(source, objects, &program).map_err(|error| error.to_string())?,
         }
         let output = Command::new(&program).env("CINCH_RC_DEBUG", "1").env("CINCH_LEAK_CHECK", "1")
             .output().map_err(|error| error.to_string())?;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        if output.status.code() != Some(71) || !stderr.lines().any(|line| line == diagnostic) {
-            return Err(format!("expected runtime fault 71 with {diagnostic:?}, got {}: {stderr}", output.status));
+        if output.status.code() != Some(code) || !stderr.lines().any(|line| line == diagnostic) {
+            return Err(format!("expected exit {code} with {diagnostic:?}, got {}: {stderr}", output.status));
         }
         Ok(())
     })

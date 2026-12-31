@@ -1131,7 +1131,7 @@ task-call-trace context env scopes sp escaping result f x = case task-forwarded-
           else if metadata-pack f && (type-holds-borrow (core-type x) || escaping-k-captures-region (task-free [] x)) then
             Some (sp, "meta cannot capture a borrow")
           else if throw-argument-valid context f x then
-            signature-honesty-call-error (context.data-map) (context.usage) (context.param-usage) sp skip-honesty (core-type f) x
+            signature-honesty-call-error context.multiplicities (context.param-usage) sp skip-honesty (core-type f) x
           else if metadata-pack f then Some (sp, "meta requires a %many value type")
           else Some (sp, "throw requires a %many value type; throwing a linear or affine value would smuggle an open resource through an error")
         transfer-error = if transfer/track-captures context || qualified-closure (core-type f) || qualified-closure (core-type x) then transfer/call-error context sp escaping result f x else None
@@ -1227,7 +1227,7 @@ task-definition-error outer d =
       opened = if annotated || has-mults then substitute-bound (d.openings) declared else UError
       context = if annotated then TypingContext { ..outer, param-usage = transfer/restrictions outer opened } else outer
       clauses = d.clauses
-      honesty = signature-honesty-def-error (context.data-map) (context.usage) (def-is-constructor context (d.name)) d
+      honesty = signature-honesty-def-error context.multiplicities (def-is-constructor context (d.name)) d
   in case honesty of
     Some error -> Some error
     None -> case (if annotated then usage-equations-error context opened [] clauses else None) of
@@ -1282,7 +1282,6 @@ data CaptureUsage = {
   ids: list/List Nat,
   ids2: list/List Nat,
 }
-#[diverges]
 capture-usage: UType -> list/List CorePattern -> CaptureUsage -> CaptureUsage
 capture-usage declared patterns prior = case patterns of
   [] -> prior

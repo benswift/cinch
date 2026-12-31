@@ -401,7 +401,6 @@ static-prefix-words description = if description-escaped description then 1 else
 -- A payload's per-word codes from its per-field classes: a wide field
 -- is two raw words, so it adds two uncounted codes. Only an object
 -- payload expands; a word position refuses code 3 instead (wide-refusal).
-#[diverges]
 repeat-zero: Nat -> list/List Nat -> list/List Nat
 repeat-zero n acc = if n == 0 then acc else 0 : (repeat-zero (n - 1) acc)
 word-codes: list/List Nat -> list/List Nat
@@ -1148,7 +1147,6 @@ static-pointer-operand w address = case w.globals.source-trace of
   _ -> let (done, result) = fresh w "%imm" in
     (insn5 done "  " result " = ptrtoint ptr " address " to i64", result)
 
-#[diverges]
 is-ascii-digits-from: Bytes -> Nat -> Bool
 is-ascii-digits-from bs idx =
   if idx < len bs then
@@ -1399,7 +1397,6 @@ check-niche-range unsigned lo hi excluded value failed w =
       w2 = (if hi < max-bound then continue-if-cmp w1 "i64" le-pred value (niche-word-literal unsigned hi) failed else w1)
   in check-not-sentinels excluded value failed w2
 
-#[diverges]
 niche-pow2: Nat -> Int
 niche-pow2 n = if n == 0 then 1 else 2 * niche-pow2 (n - 1)
 
@@ -1484,7 +1481,6 @@ group-strings-by-byte pos items acc = case items of
         byte-val = if pos < len bs then get bs pos else 0
     in group-strings-by-byte pos rest (add-byte-bucket byte-val (text, body) acc)
 
-#[diverges]
 best-discriminating-pos: Nat -> Nat -> Nat -> Nat -> list/List (String, CoreTerm) -> (Nat, Nat)
 best-discriminating-pos pos limit best-pos best-distinct items =
   if pos >= limit then (best-pos, best-distinct)

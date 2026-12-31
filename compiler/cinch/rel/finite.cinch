@@ -411,7 +411,6 @@ validate-and-order-total-table fn-env fenv td proj-e src-rows store =
           in (ordered, valid-dense, conflict-errs <> inc-errs)
 
 -- Synthesize a zero-allocation `U64` dense ordinal index expression `0 .. |k|-1` for `key-expr`.
-#[diverges]
 synth-dense-tag-expr: Span -> Nat -> DenseKeyShape -> Expr -> Expr
 synth-dense-tag-expr sp depth shape key-expr = case shape of
   DenseUnit ->

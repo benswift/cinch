@@ -8020,7 +8020,7 @@ struct EvCallClosures {
 }
 
 /// Candidate `#[diverges]` definition recorded during `check_fn_body` for
-/// post-SCC / post-propagation `redundant-diverges` warning analysis.
+/// post-SCC / post-propagation `redundant-diverges` analysis.
 #[derive(Clone, Debug)]
 struct RedundantDivergesCandidate {
     key: String,
@@ -8028,7 +8028,6 @@ struct RedundantDivergesCandidate {
     module: String,
     name: String,
     span: ast::Span,
-    deny_warnings: bool,
     self_ok: bool,
     arity: usize,
     calls: Option<Vec<LogicalCallSite>>,
@@ -8376,6 +8375,12 @@ struct Checker {
     /// Each logical definition's logical references, for the mutual
     /// recursion check (a looping function must not inhabit a `Prop`).
     logical_refs: HashMap<(String, String), Vec<(String, String)>>,
+    /// Replayed contracts and checked bodies for the runtime projection.
+    imported_invocations: HashMap<String, crate::interface::JsonValue>,
+    effect_bodies: HashMap<String, EffectBody>,
+    /// Verified result fields and list elements, indexed by helper identity.
+    list_contracts: HashMap<GlobalId, (usize, ListContract)>,
+    structural_results: HashMap<GlobalId, (usize, ResultFacts)>,
     /// Per-definition arity and outgoing logical call-site origins for
     /// mutual-SCC size-change termination (SCT) verification.
     logical_call_sites: HashMap<(String, String), (usize, Vec<LogicalCallSite>)>,
@@ -9067,6 +9072,8 @@ struct Checker {
     /// Forwarding edges recorded directly at `Term::App` in the current definition:
     /// `(callee_id, callee_visible_pos, caller_formal)`.
     cur_def_formal_edges: Vec<(GlobalId, usize, usize)>,
+    /// Actual computations supplied to a Concurrent formal in this body.
+    cur_forwarded_tasks: Vec<ECore>,
     pending_fn_formals: HashMap<GlobalId, (HashMap<LocalId, Vec<usize>>, Vec<(LocalId, usize)>, Vec<(GlobalId, usize, usize)>, usize)>,
     /// Visible parameter count (`value_params.len()`) recorded per checked definition.
     def_visible_arity: HashMap<GlobalId, usize>,
@@ -9229,7 +9236,7 @@ struct Checker {
     runtime_refs: HashMap<(String, String), Vec<(String, String)>>,
     runtime_call_sites: HashMap<(String, String), (usize, Vec<LogicalCallSite>)>,
     runtime_refs_dirty: bool,
-    /// `#[diverges]` definitions probed non-fatally for `redundant-diverges`.
+    /// `#[diverges]` definitions checked for redundant annotations.
     redundant_diverges_candidates: Vec<RedundantDivergesCandidate>,
     /// M1.2c: entry module names for host `main` root authority gating.
     entry_modules: HashSet<String>,
@@ -9758,6 +9765,10 @@ impl Checker {
             pending_refs: Vec::new(),
             definition_refs: HashMap::new(),
             logical_refs: HashMap::new(),
+            imported_invocations: HashMap::new(),
+            effect_bodies: HashMap::new(),
+            list_contracts: HashMap::new(),
+            structural_results: HashMap::new(),
             logical_call_sites: HashMap::new(),
             logical_refs_dirty: false,
             erasure_bodies: HashMap::new(),
@@ -10015,6 +10026,7 @@ impl Checker {
             recent_field_call_heads: Vec::new(),
             ev_formal_reads: RefCell::new(Vec::new()),
             cur_def_formal_edges: Vec::new(),
+            cur_forwarded_tasks: Vec::new(),
             pending_fn_formals: HashMap::new(),
             def_visible_arity: HashMap::new(),
             def_direct_write: HashMap::new(),
@@ -10513,6 +10525,7 @@ impl Checker {
         let saved_ev_uses_len = self.ev_uses.borrow().len();
         let saved_ev_formal_reads_len = self.ev_formal_reads.borrow().len();
         let saved_cur_def_edges_len = self.cur_def_formal_edges.len();
+        let saved_forwarded = self.cur_forwarded_tasks.len();
         let saved_recent_call_head = self.recent_call_head.clone();
         let saved_recent_field_call_heads = self.recent_field_call_heads.clone();
         let saved_ev_derivs = self.ev_derivs.clone();
@@ -10624,6 +10637,7 @@ impl Checker {
         self.ev_uses.borrow_mut().truncate(saved_ev_uses_len);
         self.ev_formal_reads.borrow_mut().truncate(saved_ev_formal_reads_len);
         self.cur_def_formal_edges.truncate(saved_cur_def_edges_len);
+        self.cur_forwarded_tasks.truncate(saved_forwarded);
         self.recent_call_head = saved_recent_call_head;
         self.recent_field_call_heads = saved_recent_field_call_heads;
         self.ev_derivs = saved_ev_derivs;
@@ -10864,6 +10878,7 @@ impl Checker {
         self.recent_field_call_heads.clear();
         self.ev_formal_reads.get_mut().clear();
         self.cur_def_formal_edges.clear();
+        self.cur_forwarded_tasks.clear();
         self.pending_fn_formals.clear();
         self.ev_uses.get_mut().clear();
         self.tactic_memo.get_mut().clear();
@@ -22725,6 +22740,19 @@ impl Checker {
     /// site.
     pub(crate) fn termination_vocab(&self, module: &str, quals: &[ast::Name], name: &ast::Name, site: Option<ast::Span>) -> Option<&'static str> {
         let value = self.resolve_call_head(module, quals, name)?;
+        // Polymorphic array primitives enter the seed as TopFn units.
+        // Consult the checked intrinsic manifest, including for array
+        // modules outside the implicit prelude closure. A source module
+        // defining an ordinary function with this name confers no facts.
+        if value.module == "data/array" && matches!(value.name.as_str(), "get" | "length") {
+            let (_, entry) = self.module_foreign.iter().find(|(home, entry)|
+                home == &value.module && entry.symbol == value.name && entry.kind == "intrinsic")?;
+            return match entry.external.as_str() {
+                "cinch.runtime.arrayGet" => Some("data/array.get"),
+                "cinch.runtime.arrayLen" => Some("data/array.length"),
+                _ => None,
+            };
+        }
         let (canonical, home) = Self::termination_vocab_home(&value.name, &value.module)?;
         let declared_at_home = value.module == home
             || (!self.prelude_default.is_empty() && value.module == self.prelude_default);
@@ -23529,6 +23557,8 @@ impl Checker {
             ("data/bytes.len-i64", "data/bytes.len-i64"),
             ("data/string.length", "data/string.length"),
             ("data/list.length", "data/list.length"),
+            ("data/list.length-nat", "data/list.length-nat"),
+            ("prim/machine.wrapping-i64-to-u64", "wrapping-i64-to-u64"),
             ("data/nat.from-i64", "data/nat.from-i64"),
             ("data/nat.to-i64", "data/nat.to-i64"),
             ("data/nat.from-int", "data/nat.from-int"),
@@ -29736,6 +29766,13 @@ include!("check_dictionary.rs");
 #[path = "check_dictionary_answers.rs"]
 mod check_dictionary_answers;
 include!("check_handler_loop.rs");
+include!("check_result_facts.rs");
+include!("check_necessary.rs");
+include!("check_list_metrics.rs");
+include!("check_invocation.rs");
+include!("check_invocation_summary.rs");
+include!("check_progress.rs");
+include!("check_producer.rs");
 include!("check_decls.rs");
 #[path = "check_slots.rs"]
 mod slots;

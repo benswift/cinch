@@ -121,7 +121,6 @@ region-key-of ty = case ty of
   UBound id _ KRegion -> Some ("#b:" <> nat-to-string id)
   _ -> None
 
-#[diverges]
 collect-utype-regions: UType -> list/List String -> list/List String
 collect-utype-regions ty acc = case region-key-of ty of
   Some k -> add-str k acc
@@ -416,7 +415,6 @@ callee-diverges context head n-args ret-ty =
           Some g -> scheme-returns-fresh-unconstrained (global-scheme g) n-args
           None -> False
 
-#[diverges]
 peel-scheme-arrows: Nat -> UType -> list/List UType -> Option (list/List UType, UType)
 peel-scheme-arrows rem ty doms =
   if rem == 0 then Some (doms, ty)
@@ -458,7 +456,6 @@ same-probe-unchanged target ty =
     UUsageArrow _ inner -> not (contains-probe inner)
     _ -> True
 
-#[diverges]
 contains-probe: UType -> Bool
 contains-probe ty = case ty of
   UCon "#diverges-probe" KType -> True
@@ -756,7 +753,6 @@ local-all-regions id metas extra =
       ext-regs = case hash-map/lookup id extra of Some rs -> rs; None -> []
   in union-strs ext-regs base-regs
 
-#[diverges]
 used-by-other-in-seq: Nat -> String -> list/List LoanNode -> MetaMap -> HashMap Nat (list/List String) -> Bool
 used-by-other-in-seq root reg nodes metas extra = case nodes of
   [] -> False
@@ -874,7 +870,6 @@ find-direct-conflict a bs metas = case bs of
                    "conflicting arguments in call: cannot borrow `" <> place <> "` exclusively (`Mut`) and as `Ref` in the same call"
            in Some (b.da-span, msg)
 
-#[diverges]
 walk-loan-seq: list/List LoanNode -> list/List (list/List LoanNode) -> list/List String -> list/List String -> MetaMap -> HashMap Nat (list/List String) -> list/List (Nat, LiveState) -> list/List ActiveLoan -> Result (Span, String) (Bool, list/List (Nat, LiveState), list/List ActiveLoan)
 walk-loan-seq nodes cont-stack exit-regs pinned-regs metas extra states loans = case nodes of
   [] -> Ok (False, states, loans)
@@ -888,7 +883,6 @@ walk-loan-seq nodes cont-stack exit-regs pinned-regs metas extra states loans = 
           Err e -> Err e
           Ok (rest-div, states2, loans2) -> Ok (step-div || rest-div, states2, loans2)
 
-#[diverges]
 step-loan-node: LoanNode -> list/List LoanNode -> list/List (list/List LoanNode) -> list/List String -> list/List String -> MetaMap -> HashMap Nat (list/List String) -> list/List (Nat, LiveState) -> list/List ActiveLoan -> Result (Span, String) (Bool, list/List (Nat, LiveState), list/List ActiveLoan)
 step-loan-node node rest cont-stack exit-regs pinned-regs metas extra states loans = case node of
   LNUse lid lname path sp ->
@@ -946,7 +940,6 @@ step-loan-node node rest cont-stack exit-regs pinned-regs metas extra states loa
             joined-ln = dedup-active-loans (concat-map (\x -> x) cont-loans) []
         in Ok (False, joined-st, joined-ln)
 
-#[diverges]
 walk-call-arg-seqs: list/List (list/List LoanNode) -> list/List (list/List LoanNode) -> list/List String -> list/List String -> MetaMap -> HashMap Nat (list/List String) -> list/List (Nat, LiveState) -> list/List ActiveLoan -> Result (Span, String) (Bool, list/List (Nat, LiveState), list/List ActiveLoan)
 walk-call-arg-seqs arg-nss tail-stack exit-regs pinned-regs metas extra states loans = case arg-nss of
   [] -> Ok (False, states, loans)
@@ -959,7 +952,6 @@ walk-call-arg-seqs arg-nss tail-stack exit-regs pinned-regs metas extra states l
           Err e -> Err e
           Ok (d2, st2, ln2) -> Ok (d1 || d2, st2, ln2)
 
-#[diverges]
 walk-branch-arms: list/List (list/List LoanNode) -> list/List (list/List LoanNode) -> list/List String -> list/List String -> MetaMap -> HashMap Nat (list/List String) -> list/List (Nat, LiveState) -> list/List ActiveLoan -> list/List (list/List (Nat, LiveState)) -> list/List (list/List ActiveLoan) -> Result (Span, String) (list/List (list/List (Nat, LiveState)), list/List (list/List ActiveLoan))
 walk-branch-arms arms branch-stack exit-regs pinned-regs metas extra states loans acc-st acc-ln = case arms of
   [] -> Ok (acc-st, acc-ln)

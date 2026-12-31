@@ -84,7 +84,7 @@ import cinch/infer/temporal (
 )
 import cinch/infer/termination (
   check-termination-and-redundant-diverges, collect-initial-div, def-owner-mod, has-decl-lint,
-  has-inline-hint, has-mod-lint, has-profile-tag, imported-diverging
+  has-inline-hint, has-mod-lint, has-profile-tag
 )
 import cinch/infer/termination/inhabited (check-inhabited)
 import cinch/infer/type-conv (builtins, prelim-mod-nat, primitive-kinds)
@@ -666,13 +666,13 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
   let (proof-todo-rows, todo-store) = case store-errors verified of
         [] -> check-proof-todos tuning home ds raw-todos verified
         other -> ([], verified) in
-  let imported-div = case imports of
-        ElaborationImports (Ok loaded) _ _ _ _ _ _ _ -> imported-diverging (list/map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
+  let termination-docs = case imports of
+        ElaborationImports (Ok loaded) _ _ _ _ _ _ _ -> (list/map (\member -> ((member: LoadedInterface).name, member.doc)) (loaded.set-members))
         other -> [] in
-  let (redundant-div-rows, divergence-rows, term-store) = case store-errors verified of
-        [] -> (case check-termination-and-redundant-diverges tuning home ds (is-corec-name kinds) imported-div specs datas core todo-store of
-          (rows, facts, checked) -> (rows, facts, check-inhabited datas (collect-initial-div ds core) core checked))
-        other -> ([], [], todo-store) in
+  let (divergence-rows, term-store) = case store-errors verified of
+        [] -> (case check-termination-and-redundant-diverges tuning home ds (is-corec-name kinds) termination-docs mutation-copy-context specs datas core todo-store of
+          (facts, checked) -> (facts, check-inhabited datas (collect-initial-div ds core) core checked))
+        other -> ([], todo-store) in
   let (redundant-pat-rows, pat-store0) = case store-errors verified of
         [] -> check-redundant-patterns tuning home ds term-store
         other -> ([], term-store) in
@@ -703,10 +703,9 @@ finish-module-context-native-inner inspect-models tuning imports retain home (Pr
     other -> (core, [])) in
   let encoded-repr-sites = list/map (\pair -> case pair of (u, k) -> ("#repr-site:" <> u, k)) repr-sites in
   let encoded-repr-assumps = list/map (\pair -> case pair of (m, e) -> ("#repr-assump:" <> m, e)) repr-assumps in
-  let encoded-redundant-divs = list/map (\pair -> case pair of (m, msg) -> ("#redundant-diverges:" <> m, msg)) redundant-div-rows in
   let encoded-redundant-pats = list/map (\pair -> case pair of (m, msg) -> ("#redundant-pattern:" <> m, msg)) (redundant-pat-rows <> convert-warn-rows) in
   let encoded-divergence = list/map (\(name, stated) -> ("#may-diverge:" <> name, stated)) divergence-rows in
-  let all-proof-rows = proof-todo-rows <> encoded-repr-assumps <> encoded-repr-sites <> encoded-redundant-divs <> encoded-redundant-pats <> encoded-divergence in
+  let all-proof-rows = proof-todo-rows <> encoded-repr-assumps <> encoded-repr-sites <> encoded-redundant-pats <> encoded-divergence in
   let (mutation-laws, mutation-store) = if retain && store-error-count export-store == 0 then
         retain-mutation-laws classes linked-kinds families env rows ds retained-classes instances export-store
         else ([], export-store) in

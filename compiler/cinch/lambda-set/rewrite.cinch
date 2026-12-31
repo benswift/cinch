@@ -1168,7 +1168,6 @@ lss-poly-clauses ctx st caller pvals sid pst clauses = case clauses of
         case lss-poly-clauses ctx st caller pvals sid1 pst1 rest of
           (more, sid2, pst2, rw2) -> ((CoreClause sp pats b1) : more, sid2, pst2, rw1 || rw2)
 
-#[diverges]
 lss-is-escaped-lam-go: String -> Nat -> Nat -> HashMap String Bool -> Bool
 lss-is-escaped-lam-go fname i ar escaped =
   if i > ar then False
