@@ -136,6 +136,12 @@ impl Bytes {
         Bytes { len, data }
     }
 
+    /// Inline buffers keep their bytes immediately after this descriptor.
+    #[inline(always)]
+    pub(crate) fn is_inline(&self) -> bool {
+        std::ptr::eq(self.data, std::ptr::from_ref(self).wrapping_add(1).cast::<u8>())
+    }
+
     /// Free an owned region (a heap buffer's data, never a read-only
     /// constant one or an inline single-allocation `KIND_BYTES` buffer).
     ///
@@ -144,8 +150,7 @@ impl Bytes {
     /// `self` owns its region (its block kind is `KIND_BYTES`) and is not
     /// used again.
     pub(crate) unsafe fn release(&mut self) {
-        let inline_ptr = unsafe { (self as *mut Bytes as *mut u8).add(std::mem::size_of::<Bytes>()) };
-        if self.len > 0 && self.data != inline_ptr {
+        if self.len > 0 && !self.is_inline() {
             let region = std::ptr::slice_from_raw_parts_mut(self.data, self.len as usize);
             drop(unsafe { Box::from_raw(region) });
         }

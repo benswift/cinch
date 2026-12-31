@@ -5324,9 +5324,8 @@ fn scan_body(text: &str, units: &HashSet<String>, extra: Option<&str>) -> UnitSc
 /// happen anywhere" property, so a cycle (or an invisible edge) anywhere
 /// below the unit is what makes it false.
 fn recursive_units(units: &[EmittedUnit]) -> HashSet<String> {
-    // Follow local edges explicitly; opaque external edges seed the
-    // callback-capable set below rather than disappearing from the proof.
-    let defined: HashSet<&str> = units.iter().map(|u| u.name.as_str()).collect();
+    // Keep edges to separately emitted units. Without the body we cannot
+    // rule out a callback into this unit.
     let edges: HashMap<&str, Vec<&str>> = units
         .iter()
         .map(|u| {
@@ -5335,7 +5334,6 @@ fn recursive_units(units: &[EmittedUnit]) -> HashSet<String> {
                 .callees
                 .iter()
                 .map(String::as_str)
-                .filter(|g| defined.contains(g))
                 .collect();
             out.sort_unstable();
             (u.name.as_str(), out)
@@ -5370,9 +5368,11 @@ fn recursive_units(units: &[EmittedUnit]) -> HashSet<String> {
                 recursive = true;
                 break;
             }
-            if let Some(next) = edges.get(n) {
-                stack.extend(next.iter().copied());
-            }
+            let Some(next) = edges.get(n) else {
+                recursive = true;
+                break;
+            };
+            stack.extend(next.iter().copied());
         }
         if recursive || indirect.contains(start) {
             out.insert(u.name.clone());
@@ -5452,7 +5452,16 @@ fn classify_units(units: &[EmittedUnit]) -> HashMap<String, UnitClass> {
             let mut c = out[&u.name];
             for g in &u.scan.callees {
                 let Some(gc) = out.get(g) else {
-                    continue;
+                    // Registry membership proves the symbol exists, but its
+                    // body may live in another object. Treat the call like
+                    // an extern. In particular, LLVM must not coalesce two
+                    // owned results of an allocating imported function.
+                    c.mem = MemClass::ReadWrite;
+                    c.externs = true;
+                    c.speculatable = false;
+                    c.willreturn = false;
+                    c.nofree = false;
+                    break;
                 };
                 c.mem = c.mem.max(gc.mem);
                 c.externs = c.externs || gc.externs;
@@ -5847,7 +5856,7 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
     /// The unit's known tail callees that could be guaranteed, and whether
     /// it makes an unknown tail call.
     #[crate::grows_stack]
-    fn walk(e: &Core, unit: &str, reg: &Registry, blocked: &HashSet<&str>, known: &mut Vec<String>, unknown: &mut bool) {
+    fn walk(e: &Core, unit: &str, reg: &Registry, blocked: &HashSet<&str>, known: &mut Vec<&'static str>, unknown: &mut bool) {
         match e {
             Core::App(head, args) => match &**head {
                 Core::Global(g, _) => {
@@ -5858,7 +5867,7 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
                         && reg.fn_units.contains(g.as_str())
                         && result(reg, &g.symbol()) == result(reg, unit)
                     {
-                        known.push(g.to_string());
+                        known.push(g.as_str());
                     }
                 }
                 Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) => {}
@@ -5889,41 +5898,48 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
             _ => {}
         }
     }
-    let mut edges: HashMap<&str, (Vec<String>, bool)> = HashMap::new();
-    for f in &p.fns {
-        if !reg.fn_units.contains(f.id.as_str()) || blocked.contains(f.id.as_str()) {
+    // Number functions once. A long acyclic chain used to remove one
+    // vertex per full scan. With reverse edges each call is retired once.
+    let indices: HashMap<&str, usize> = p.fns.iter().enumerate()
+        .map(|(i, f)| (f.id.as_str(), i))
+        .collect();
+    let mut callers = vec![Vec::new(); p.fns.len()];
+    let mut live = vec![0usize; p.fns.len()];
+    let mut known = Vec::new();
+    for (i, f) in p.fns.iter().enumerate() {
+        // Value records use the C convention and have no tailcc body.
+        if !reg.fn_units.contains(f.id.as_str())
+            || blocked.contains(f.id.as_str())
+            || reg.val_sigs.contains_key(f.id.as_str())
+        {
             continue;
         }
-        // A unit that passes or returns a value record keeps its own
-        // signature (the record travels by reference under the C
-        // convention), so it has no `tailcc` body and is neither a member
-        // nor a callee a member can reach by a guaranteed tail call. Counting
-        // it as one emitted the unit twice: once with its value signature
-        // and once as a wrapper around a `#cc` body that does not exist.
-        if reg.val_sigs.contains_key(f.id.as_str()) {
-            continue;
-        }
-        let (mut known, mut unknown) = (Vec::new(), false);
-        walk(&f.body, &f.id.symbol(), reg, &blocked, &mut known, &mut unknown);
-        if unknown || !known.is_empty() {
-            edges.insert(f.id.as_str(), (known, unknown));
+        let mut unknown = false;
+        walk(&f.body, f.id.as_str(), reg, &blocked, &mut known, &mut unknown);
+        // An unknown tail call is a permanent edge. Cycles survive as well.
+        live[i] = usize::from(unknown);
+        for callee in known.drain(..) {
+            if let Some(&j) = indices.get(callee) {
+                callers[j].push(i);
+                live[i] += 1;
+            }
         }
     }
-    let mut out: HashSet<String> = edges.keys().map(|u| u.to_string()).collect();
-    loop {
-        let gone: Vec<String> = out
-            .iter()
-            .filter(|u| {
-                let (known, unknown) = &edges[u.as_str()];
-                !unknown && !known.iter().any(|g| out.contains(g))
-            })
-            .cloned()
-            .collect();
-        if gone.is_empty() {
-            return out;
-        }
-        for u in gone {
-            out.remove(&u);
+    retire_terminal_calls(&callers, &mut live);
+    p.fns.iter().zip(live)
+        .filter(|(_, n)| *n != 0)
+        .map(|(f, _)| f.id.to_string())
+        .collect()
+}
+
+fn retire_terminal_calls(callers: &[Vec<usize>], live: &mut [usize]) {
+    let mut pending: Vec<_> = (0..live.len()).filter(|&i| live[i] == 0).collect();
+    while let Some(callee) = pending.pop() {
+        for &caller in &callers[callee] {
+            live[caller] -= 1;
+            if live[caller] == 0 {
+                pending.push(caller);
+            }
         }
     }
 }
@@ -18090,7 +18106,13 @@ impl CoreEmitter<'_, '_> {
                     || s.starts_with("data/table.total-from-rodata")
             }
             Core::Prim(PrimOp::Array { op: crate::arrays::ArrayOp::FromList, packed: None, .. }) => true,
-            Core::Ctor(_, _) => !args.is_empty(),
+            // RC treats a saturated non-nullary constructor as a fresh,
+            // writable allocation. That fact can flow through calls to an
+            // unchecked release in another unit. The release table records
+            // consumers, not allocation sites, so keep ordinary constructors
+            // writable whenever the program uses this optimization. Explicit
+            // static aggregates can still serialize their nested fields.
+            Core::Ctor(_, _) => !args.is_empty() && self.reg.unique_releases.is_empty(),
             _ => false,
         };
         if !is_target_call {
@@ -20430,6 +20452,15 @@ mod tests {
             nat: true,
             digits: s.to_string(),
         }
+    }
+
+    #[test]
+    fn terminal_tail_chains_preserve_cycles_and_indirect_edges() {
+        // 0 -> 1 -> 2 (twice), 3 <-> 4, 4 -> 1, 5 -> 2 plus an indirect call.
+        let callers = [vec![], vec![0, 4], vec![1, 1, 5], vec![4], vec![3], vec![]];
+        let mut live = [1, 2, 0, 1, 2, 2];
+        retire_terminal_calls(&callers, &mut live);
+        assert_eq!(live, [0, 0, 0, 1, 1, 1]);
     }
 
     fn main_prog(mut fns: Vec<FnDef>, body: Core) -> Program {

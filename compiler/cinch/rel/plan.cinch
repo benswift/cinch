@@ -379,7 +379,7 @@ lower-mods-with-clauses scopes lowered ms mod-acc err-acc = case ms of
   m : rest ->
     let (ds1, errs1) = lower-decls-queries (scopes m.name) m.name lowered (module-decls m) [] []
         ds2 = ensure-rel-helper-imports m.span ds1
-        m1 = Module m.span m.name (decl-spine m.span ds2)
+        m1 = Module m.span m.name ds2
     in lower-mods-with-clauses scopes lowered rest (m1 : mod-acc) (err-acc <> errs1)
 
 #[diverges]

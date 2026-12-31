@@ -552,3 +552,46 @@ fn niche_pod_storage() {
     assert_eq!(fields, [(0, 4), (4, 2), (6, 2)]);
     assert_eq!(run_source(src).expect("round-trip both payloads and sentinels"), 0);
 }
+
+#[test]
+fn same_fields_have_distinct_boxed_and_value_abis() {
+    let src = common::cinch_corpus::source(
+        "unboxed_ptr", "same_fields_have_distinct_boxed_and_value_abis",
+    );
+    let ir = emit_ir(src).expect("emit mixed record layouts");
+    let boxed = define_of(&ir, "Main.flipBox");
+    let pair = define_of(&ir, "Main.flipPair");
+    assert!(boxed.contains("i64 @\"") && boxed.contains("(i64 "), "{boxed}");
+    assert!(pair.contains("{ i64, i64 } @\"") && pair.contains("({ i64, i64 } "), "{pair}");
+    assert_eq!(run_source(src).expect("run mixed record layouts"), 0);
+}
+
+#[test]
+fn fixed_array_layout_without_named_value_records() {
+    let src = common::cinch_corpus::source(
+        "unboxed_ptr", "fixed_array_layout_without_named_value_records",
+    );
+    let ir = emit_ir(src).expect("emit standalone fixed array");
+    let fill = define_of(&ir, "Main.fill");
+    assert!(fill.contains("sret([32 x i8])") && fill.contains("align 8"), "{fill}");
+    assert_eq!(run_source(src).expect("run standalone fixed array"), 0);
+}
+
+#[test]
+fn large_fixed_array_field_alignment_and_tail_padding() {
+    // Checking a layout must scale with the field count, even when the
+    // value is much too large to materialize on the stack.
+    let src = common::cinch_corpus::source(
+        "unboxed_ptr", "large_fixed_array_field_alignment_and_tail_padding",
+    );
+    let interfaces = check_source_interfaces(src, "Main.cinch").expect("large array layout");
+    let block = interfaces
+        .iter()
+        .find(|iface| iface.module == "Main")
+        .and_then(|iface| iface.layouts.iter().find(|row| row.name == "Block"))
+        .expect("Block layout");
+    assert_eq!(block.fields[1].offset, 67_108_872);
+    assert_eq!(block.fields[2].offset, 67_108_880);
+    assert_eq!(block.align, 8);
+    assert_eq!(block.size, 67_108_888);
+}

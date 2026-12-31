@@ -247,6 +247,14 @@ pub unsafe fn allocate_shaped(size: usize, kind: u8, field: u32, zeroed: bool) -
     }
     let hdr = header(RC_FRESH, kind, field);
     let total = payload + HEADER_BYTES;
+    if !zeroed && matches!(kind, KIND_CTOR | KIND_CLOSURE | KIND_DICT) && crate::arena::is_active() {
+        let has_counted = unsafe { shaped_has_counted_slots(field, None) };
+        if let Some(p) = unsafe { crate::arena::serve_fast(total, HEADER_BYTES, has_counted) } {
+            unsafe { write_header(p, crate::arena::arena_header(kind, field)) };
+            crate::alloc_kinds::note_arena(kind, total);
+            return p;
+        }
+    }
     if !zeroed && total <= crate::small::MAX_SMALL {
         if let Some(base) = unsafe { crate::heap::alloc_block_fast_small(total, hdr) } {
             let p = unsafe { base.add(HEADER_BYTES) };
@@ -306,6 +314,14 @@ pub unsafe fn allocate_ctor(size: usize, field: u32, zeroed: bool) -> *mut u8 {
 pub unsafe fn allocate_ctor_fixed<const PAYLOAD: usize>(field: u32) -> *mut u8 {
     let hdr = header(RC_FRESH, KIND_CTOR, field);
     let total = PAYLOAD + HEADER_BYTES;
+    if crate::arena::is_active() {
+        let has_counted = shape_field_mask(field) != 0;
+        if let Some(p) = unsafe { crate::arena::serve_fast(total, HEADER_BYTES, has_counted) } {
+            unsafe { write_header(p, crate::arena::arena_header(KIND_CTOR, field)) };
+            crate::alloc_kinds::note_arena(KIND_CTOR, total);
+            return p;
+        }
+    }
     if let Some(base) = unsafe { crate::heap::alloc_block_fast_small(total, hdr) } {
         let p = unsafe { base.add(HEADER_BYTES) };
         unsafe { write_header(p, hdr) };
@@ -490,65 +506,36 @@ pub unsafe fn payload_bytes(p: *const u8, h: u64) -> Option<(usize, bool)> {
     Some((if big { ext as usize } else { l as usize * 8 }, big))
 }
 
-/// The scan codes of the low 32 bits of `mask`, one bit per word: every set
-/// bit `i` becomes code [`SCAN_TOBJ`] at slot `i`.
-#[inline(always)]
-const fn counted_codes(mask: u64) -> u64 {
-    // Spread the 32 low bits to the even bit positions, then move each to
-    // its slot's high bit (`SCAN_TOBJ` is 2).
-    let mut x = mask & 0xFFFF_FFFF;
-    x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF;
-    x = (x | (x << 8)) & 0x00FF_00FF_00FF_00FF;
-    x = (x | (x << 4)) & 0x0F0F_0F0F_0F0F_0F0F;
-    x = (x | (x << 2)) & 0x3333_3333_3333_3333;
-    x = (x | (x << 1)) & 0x5555_5555_5555_5555;
-    x << 1
-}
-
-/// How the drop machinery reads one block's payload: how many words it
-/// has and which of them are counted.
-///
-/// Every block whose codes fit one word (a shaped block whose entry
-/// holds its map, which is every block of at most 16 words, and every
-/// fixed kind but the arrays, quote blocks, tensors and column trees)
-/// keeps them in `map`, validated once, so [`Scan::counted_below`] finds
-/// the next counted slot with one bit search instead of decoding every
-/// slot. The rest decode slot by slot.
+/// How the drop machinery reads one block's payload. Shaped blocks store
+/// one bit per counted word, all SCAN_TOBJ. The fixed kinds with inline
+/// maps have at most one counted word. Keep the mask and its common code
+/// separately so a reverse walk can use the mask directly, including on
+/// return from a dying child. Arrays and wider maps use their own formats.
 pub struct Scan {
     words: usize,
     kind: u8,
-    /// An array's element format, or zero.
+    /// Code of a set bit for inline masks, element format for arrays.
     entry: u64,
     /// A wide escaped block's counted mask, one bit per payload word.
     ext: &'static [u64],
-    /// The codes of the payload words below `words`, `SCAN_BITS` each,
-    /// when `inline`.
-    map: u64,
+    mask: u64,
     inline: bool,
 }
 
-/// The map bits of the codes of the first `words` slots.
+/// Mask of the first `words` slots, saturating at one mask word.
 #[inline]
 const fn slots_below(words: usize) -> u64 {
-    if words >= (64 / SCAN_BITS) as usize {
-        !0
-    } else {
-        (1u64 << (SCAN_BITS as usize * words)) - 1
-    }
+    if words >= 64 { u64::MAX } else { (1u64 << words) - 1 }
 }
 
-/// The low bit of every code in a map word.
-const CODE_LOW_BITS: u64 = 0x5555_5555_5555_5555;
-const _: () = assert!(SCAN_BITS == 2 && SCAN_TOBJ == 2 && SCAN_CODE_MASK == 3);
-
 /// Fast 1-bit counted-slot mask for inline shaped blocks (`CTOR`, `CLOSURE`,
-/// `DICT` with `!shape_escaped(layout)`), bypassing the 2-bit-per-slot SWAR
-/// `counted_codes` expansion in [`Scan::of`]. Every set bit represents a
+/// `DICT` with `!shape_escaped(layout)`), without constructing a [`Scan`].
+/// Every set bit represents a
 /// `SCAN_TOBJ` slot. Returns `None` for non-shaped or escaped blocks.
 #[inline(always)]
 pub unsafe fn inline_tobj_mask(p: *const u8, h: u64) -> Option<u64> {
     let k = kind(h);
-    if !kind_has_shape(k) {
+    if !kind_has_shape(k) || k == KIND_FINALIZED {
         return None;
     }
     let l = layout(h);
@@ -557,10 +544,7 @@ pub unsafe fn inline_tobj_mask(p: *const u8, h: u64) -> Option<u64> {
     }
     let mut mask = shape_field_mask(l) << (shape_prefix_words(k) as usize);
     if k == KIND_CLOSURE {
-        let words = unsafe { closure_words(p) };
-        if words < 64 {
-            mask &= (1u64 << words) - 1;
-        }
+        mask &= slots_below(unsafe { closure_words(p) });
     }
     Some(mask)
 }
@@ -588,14 +572,12 @@ impl Scan {
             let mut mask = shape_field_mask(l) << prefix;
             let words = if k == KIND_CLOSURE {
                 let words = unsafe { closure_words(p) };
-                if words < 64 {
-                    mask &= (1u64 << words) - 1;
-                }
+                mask &= slots_below(words);
                 words
             } else {
                 64 - mask.leading_zeros() as usize
             };
-            return Scan { words, kind: k, entry: 0, ext: &[], map: counted_codes(mask), inline: true };
+            return Scan { words, kind: k, entry: SCAN_TOBJ, ext: &[], mask, inline: true };
         }
         let desc = unsafe { descriptor(p) };
         let described = desc[DESC_WORDS_WORD] as usize;
@@ -609,11 +591,11 @@ impl Scan {
             described
         };
         let mask = &desc[DESC_MASK_WORD..];
-        if words <= 32 {
-            let low = mask.first().copied().unwrap_or(0) & if words == 32 { u32::MAX as u64 } else { (1u64 << words) - 1 };
-            return Scan { words, kind: k, entry: 0, ext: &[], map: counted_codes(low), inline: true };
+        if words <= 64 {
+            let mask = mask.first().copied().unwrap_or(0) & slots_below(words);
+            return Scan { words, kind: k, entry: SCAN_TOBJ, ext: &[], mask, inline: true };
         }
-        Scan { words, kind: k, entry: 0, ext: mask, map: 0, inline: false }
+        Scan { words, kind: k, entry: 0, ext: mask, mask: 0, inline: false }
     }
 
     /// The scan of a block whose kind fixes its map.
@@ -626,10 +608,10 @@ impl Scan {
         match k {
             KIND_ARRAY => {
                 let entry = unsafe { p.cast::<u64>().read() };
-                Scan { words, kind: k, entry, ext: &[], map: 0, inline: false }
+                Scan { words, kind: k, entry, ext: &[], mask: 0, inline: false }
             }
-            KIND_TENSOR | KIND_COLUMNAR | KIND_CODE => Scan { words, kind: k, entry: 0, ext: &[], map: 0, inline: false },
-            KIND_MEMO => Scan::mapped(words, k, 0, scan_slot(SCAN_OBJ, MEMO_OWNED_WORD) & slots_below(words)),
+            KIND_TENSOR | KIND_COLUMNAR | KIND_CODE => Scan { words, kind: k, entry: 0, ext: &[], mask: 0, inline: false },
+            KIND_MEMO => Scan::single(words, k, SCAN_OBJ, MEMO_OWNED_WORD),
             KIND_TVAR => {
                 // The format word is written once, before the cell is
                 // handed out, so reading it here races with nothing.
@@ -637,25 +619,23 @@ impl Scan {
                 if code > SCAN_TOBJ || words != TVAR_WORDS as usize {
                     crate::abi::panic_exit(b"compiler bug: corrupt transactional variable cell");
                 }
-                Scan::mapped(words, k, 0, scan_slot(code, TVAR_VALUE_WORD))
+                Scan::single(words, k, code, TVAR_VALUE_WORD)
             }
             KIND_BYTES_VIEW => {
                 if words != BYTES_VIEW_OWNER_WORD as usize + 1 {
                     crate::abi::panic_exit(b"compiler bug: corrupt byte view");
                 }
-                Scan::mapped(words, k, 0, scan_slot(SCAN_OBJ, BYTES_VIEW_OWNER_WORD))
+                Scan::single(words, k, SCAN_OBJ, BYTES_VIEW_OWNER_WORD)
             }
-            _ => Scan::mapped(words, k, 0, 0),
+            _ => Scan::single(words, k, SCAN_RAW, 0),
         }
     }
 
-    /// A scan whose codes are `map`, trapping on an invalid code.
-    #[inline(always)]
-    fn mapped(words: usize, kind: u8, entry: u64, map: u64) -> Scan {
-        if map & (map >> 1) & CODE_LOW_BITS != 0 {
-            crate::abi::panic_exit(b"compiler bug: invalid pointer map code");
-        }
-        Scan { words, kind, entry, ext: &[], map, inline: true }
+    /// A fixed block with at most one counted field.
+    #[inline]
+    fn single(words: usize, kind: u8, entry: u64, slot: u64) -> Scan {
+        let mask = if entry != SCAN_RAW && slot < words as u64 { 1 << slot } else { 0 };
+        Scan { words, kind, entry, ext: &[], mask, inline: true }
     }
 
     /// The number of payload words to visit.
@@ -668,7 +648,7 @@ impl Scan {
     #[inline]
     pub fn code(&self, slot: usize) -> u64 {
         if self.inline {
-            return scan_code_at(self.map, slot as u64);
+            return if slot < 64 && self.mask & (1 << slot) != 0 { self.entry } else { SCAN_RAW };
         }
         let slot = slot as u64;
         let code = if self.kind == KIND_ARRAY {
@@ -705,12 +685,11 @@ impl Scan {
             }
             return self.decode_below(below);
         }
-        let m = self.map & slots_below(below);
+        let m = self.mask & slots_below(below);
         if m == 0 {
             return None;
         }
-        let slot = (63 - m.leading_zeros() as usize) / SCAN_BITS as usize;
-        Some((slot, scan_code_at(m, slot as u64)))
+        Some((63 - m.leading_zeros() as usize, self.entry))
     }
 
     /// [`Scan::counted_below`] for a block whose codes are decoded slot
@@ -718,6 +697,42 @@ impl Scan {
     #[inline(never)]
     fn decode_below(&self, below: usize) -> Option<(usize, u64)> {
         (0..below).rev().find_map(|slot| match self.code(slot) {
+            SCAN_RAW => None,
+            code => Some((slot, code)),
+        })
+    }
+
+    /// The lowest slot at or above `from` whose code is not `SCAN_RAW`,
+    /// with that code: the next slot a forward walk visits. Forward
+    /// traversal lets `Cons(head, tail)` visit `head` first and
+    /// tail-descend on `tail` in O(1) stack depth.
+    #[inline(always)]
+    pub fn counted_from(&self, from: usize) -> Option<(usize, u64)> {
+        if !self.inline {
+            if self.kind == KIND_ARRAY {
+                if self.entry == SCAN_RAW || self.entry > SCAN_TOBJ {
+                    return None;
+                }
+                let start = from.max(2);
+                return (start < self.words).then(|| (start, self.entry));
+            }
+            return self.decode_from(from);
+        }
+        if from >= 64 {
+            return None;
+        }
+        let m = self.mask & !slots_below(from);
+        if m == 0 {
+            return None;
+        }
+        Some((m.trailing_zeros() as usize, self.entry))
+    }
+
+    /// [`Scan::counted_from`] for a block whose codes are decoded slot
+    /// by slot.
+    #[inline(never)]
+    fn decode_from(&self, from: usize) -> Option<(usize, u64)> {
+        (from..self.words).find_map(|slot| match self.code(slot) {
             SCAN_RAW => None,
             code => Some((slot, code)),
         })
@@ -944,6 +959,39 @@ mod tests {
         assert_eq!(unsafe { payload_bytes(p, h) }, Some((8 * WIDE_WORDS as usize, true)));
         unsafe { p.add(8 * WIDE_WORDS as usize - 1).write(0xAB) };
         unsafe { free(p) };
+    }
+
+    #[test]
+    fn scan_resumes_at_every_slot_across_mask_widths() {
+        for words in [1, 16, 31, 32, 33, 63, 64, 65] {
+            let mask = 0xc000_0001_8000_8001;
+            let desc = interned_descriptor(0, words, mask);
+            let p = unsafe { allocate_ctor_desc(words as usize * 8, desc, true) };
+            let scan = unsafe { Scan::of(p, read_header(p)) };
+            let mut last = None;
+            for slot in 0..words as usize {
+                assert_eq!(scan.counted_below(slot), last);
+                if slot < 64 && mask & (1 << slot) != 0 {
+                    assert_eq!(scan.code(slot), SCAN_TOBJ);
+                    last = Some((slot, SCAN_TOBJ));
+                } else {
+                    assert_eq!(scan.code(slot), SCAN_RAW);
+                }
+            }
+            assert_eq!(scan.counted_below(scan.words()), last);
+            unsafe { free(p) };
+        }
+    }
+
+    #[test]
+    fn single_slot_masks_preserve_the_pointer_code() {
+        for entry in [SCAN_RAW, SCAN_OBJ, SCAN_TOBJ] {
+            let scan = Scan::single(3, KIND_TVAR, entry, TVAR_VALUE_WORD);
+            let expected = (entry != SCAN_RAW).then_some((1, entry));
+            assert_eq!(scan.counted_below(3), expected);
+            assert_eq!(scan.counted_below(1), None);
+            assert_eq!(scan.code(1), entry);
+        }
     }
 
     #[test]

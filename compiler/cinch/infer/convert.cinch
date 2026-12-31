@@ -47,7 +47,7 @@ import data/hash-map as hash-map
 import data/list (all, any, elem, filter, foldl, foldr, length-nat, map, reverse)
 import data/list as list
 import text/lex/token (Span)
-import text/scan (string-drop, string-split-on, string-starts-with, string-strip)
+import text/scan (string-drop, string-ends-with, string-split-on, string-starts-with, string-strip)
 import text/show (nat-to-string)
 
 export attach-env-repr-graph, build-repr-graph
@@ -608,19 +608,33 @@ attach-env-repr-graph graph env = case env of
 -- 3. Path-sensitive refinement upgrade for `into` / `as` / `from`
 -- ---------------------------------------------------------------------------
 
+maybe-convert-symbol: String -> Bool
+maybe-convert-symbol sym =
+  string-starts-with "i.data$2fconvert$2e" sym
+    || string-starts-with "m.data$2fconvert." sym
+    || string-starts-with "data/convert." sym
+
+is-retype-decl-symbol: String -> Bool
+is-retype-decl-symbol raw =
+  raw == "m.data$2fconvert.retype"
+    || raw == "i.data$2fconvert$2eretype"
+    || raw == "data/convert.retype"
+    || (string-ends-with "retype" raw && defining-name raw == "data/convert.retype")
+
 is-convert-upgrade-callee: CoreTerm -> Bool
 is-convert-upgrade-callee fun = case fun of
   CPolyElim _ _ inner _ -> is-convert-upgrade-callee inner
   CQualElim _ _ inner _ -> is-convert-upgrade-callee inner
   CDischarge _ _ _ _ inner -> is-convert-upgrade-callee inner
   CQualifiedUse _ _ (GlobalSymbol sym) _ _ _ ->
-    let d = defining-name sym in d == "data/convert.into" || d == "data/convert.As.as" || d == "data/convert.From.from"
+    maybe-convert-symbol sym && (let d = defining-name sym in d == "data/convert.into" || d == "data/convert.As.as" || d == "data/convert.From.from")
   CUse _ _ (GlobalSymbol sym) _ _ ->
-    let d = defining-name sym in d == "data/convert.into" || d == "data/convert.As.as" || d == "data/convert.From.from"
+    maybe-convert-symbol sym && (let d = defining-name sym in d == "data/convert.into" || d == "data/convert.As.as" || d == "data/convert.From.from")
   CMethod _ _ sym owner _ _ _ ->
-    let d = defining-name sym
-        o = defining-name owner
-    in o == "data/convert.As" || o == "data/convert.From" || d == "data/convert.As.as" || d == "data/convert.From.from"
+    (maybe-convert-symbol owner || maybe-convert-symbol sym)
+      && (let d = defining-name sym
+              o = defining-name owner
+          in o == "data/convert.As" || o == "data/convert.From" || d == "data/convert.As.as" || d == "data/convert.From.from")
   _ -> False
 
 should-defer-convert-dom: CoreTerm -> UType -> UType -> Store -> Bool
@@ -706,7 +720,7 @@ env-inventory-from env = case env of
 
 check-retype-cast: list/List CheckedBinding -> list/List CoreGiven -> UType -> UType -> Store -> Bool
 check-retype-cast env givens actual wanted st =
-  defining-name (store-current-decl st) == "data/convert.retype"
+  is-retype-decl-symbol (store-current-decl st)
     && repr-into-holds 16 (inventory-repr-graph (env-inventory-from env)) givens actual wanted st
 
 -- ---------------------------------------------------------------------------

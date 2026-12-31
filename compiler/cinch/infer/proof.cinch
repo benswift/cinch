@@ -215,14 +215,18 @@ module-needs ms = case ms of
   [] -> False
   m : rest -> let ds = module-decls m in
     needs-decls ds || unknown-declaration-types ds (data-names ds) || module-needs rest
-unknown-type-names: list/List String -> list/List String -> Bool
-unknown-type-names names known = any (\name -> not (primitive name) && not (elem name known)) names
-unknown-constructor-types: list/List (String, TypeExpr) -> list/List String -> Bool
-unknown-constructor-types cs known = any (\(name, ty) -> unknown-type-names (type-names ty) known) cs
-unknown-declaration-types: list/List Decl -> list/List String -> Bool
+-- A type parameter is local to its declaration. Keep that small list
+-- separate from the shared module index so it cannot leak to a sibling.
+unknown-type-names: list/List String -> list/List String -> HashMap String () -> Bool
+unknown-type-names names params known = any (\name ->
+  not (primitive name) && not (elem name params)
+    && (case hash-map/lookup name known of Some _ -> False; None -> True)) names
+unknown-constructor-types: list/List (String, TypeExpr) -> list/List String -> HashMap String () -> Bool
+unknown-constructor-types cs params known = any (\(name, ty) -> unknown-type-names (type-names ty) params known) cs
+unknown-declaration-types: list/List Decl -> HashMap String () -> Bool
 unknown-declaration-types ds known = any (\decl -> case decl of
-  DSig s name ty -> unknown-type-names (type-names ty) known
-  DData s name ps cs -> unknown-constructor-types cs (parameter-names-for-check ps <> known)
+  DSig s name ty -> unknown-type-names (type-names ty) [] known
+  DData s name ps cs -> unknown-constructor-types cs (parameter-names-for-check ps) known
   d -> False) ds
 find-data-param-kinds: String -> String -> list/List (String, list/List (Option PromotedDataKind)) -> list/List (Option PromotedDataKind)
 find-data-param-kinds raw canon entries = case entries of
@@ -1300,11 +1304,11 @@ array-quantifiers-match actual expected = case (actual, expected) of
   ([], []) -> True
   (a : rest, b : more) -> a.id == b.id && kind-equal (a.kind) (b.kind) && (kind-equal (a.kind) KType || kind-equal (a.kind) KRegion || kind-equal (a.kind) KRow) && array-quantifiers-match rest more
   other -> False
-data-names: list/List Decl -> list/List String
-data-names ds = filter-map (\d -> case d of
-    DData s name ps cs -> Some name
-    DDataFamily s name ps -> Some name
-    other -> None) ds
+data-names: list/List Decl -> HashMap String ()
+data-names ds = foldl (\known d -> case d of
+    DData s name ps cs -> hash-map/insert name () known
+    DDataFamily s name ps -> hash-map/insert name () known
+    other -> known) hash-map/empty ds
 type-names: TypeExpr -> list/List String
 type-names ty = case ty of
   TName s name -> [name]

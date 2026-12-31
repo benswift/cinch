@@ -1379,12 +1379,19 @@ mod tests {
         assert_eq!(stack.last_above(0).copied(), Some(42));
     }
 
+    // Replay is synchronous. Count only its thread's allocations and
+    // releases so concurrent tests cannot create or hide a leak. An
+    // adopted heap can start with a nonzero tally, so compare deltas.
+    fn replay_block_balance() -> u64 {
+        crate::heap::thread_header_blocks().0.wrapping_sub(crate::heap::thread_freed())
+    }
+
     #[test]
     fn singleton_replay_preserves_shared_capture_then_moves_unique_fields() {
         let _heavy = crate::heap::TEST_HEAVY
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let before = crate::heap::live_blocks();
+        let before = replay_block_balance();
         unsafe {
             let vt = allocate_ctor(8, shape_field(0, 1), false).cast::<i64>();
             vt.write(make_test_closure(ret_double_apply, 1, &[], 0));
@@ -1413,7 +1420,7 @@ mod tests {
             assert_eq!(driver.spare_resume, k);
             assert_eq!(driver.run(5), 16);
         }
-        assert_eq!(crate::heap::live_blocks(), before);
+        assert_eq!(replay_block_balance(), before);
     }
 
     #[test]
@@ -1444,7 +1451,7 @@ mod tests {
     #[test]
     fn capture_multishot_and_drop_release_cleanly() {
         let _heavy = crate::heap::TEST_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
-        let before = crate::heap::live_blocks();
+        let before = replay_block_balance();
 
         unsafe {
             // Handler vtable: 1-slot tuple `[ret_double_clo]`.
@@ -1489,13 +1496,13 @@ mod tests {
             cinch_drop(dispatch);
         }
 
-        assert_eq!(crate::heap::live_blocks(), before, "zero bytes leaked across multi-shot & 0-shot");
+        assert_eq!(replay_block_balance(), before, "zero blocks leaked across multi-shot & 0-shot");
     }
 
     #[test]
     fn deep_prompt_replay() {
         let _heavy = crate::heap::TEST_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
-        let before = crate::heap::live_blocks();
+        let before = replay_block_balance();
         unsafe {
             let vt = allocate_ctor(8, shape_field(0, 0b1), false).cast::<i64>();
             vt.write(make_test_closure(add_k_apply, 1, &[1], 0));
@@ -1511,13 +1518,13 @@ mod tests {
             cinch_drop(vt);
             cinch_drop(dispatch);
         }
-        assert_eq!(crate::heap::live_blocks(), before);
+        assert_eq!(replay_block_balance(), before);
     }
 
     #[test]
     fn multishot_reyield_and_nested_rehandle() {
         let _heavy = crate::heap::TEST_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
-        let before = crate::heap::live_blocks();
+        let before = replay_block_balance();
 
         unsafe {
             // Outer Amb handler (label 777): return x -> x * 2; op 1 -> k(1) + k(2).
@@ -1562,7 +1569,7 @@ mod tests {
             cinch_drop(disp_inner);
         }
 
-        assert_eq!(crate::heap::live_blocks(), before, "zero bytes leaked across re-yield & rehandle");
+        assert_eq!(replay_block_balance(), before, "zero blocks leaked across re-yield & rehandle");
     }
 }
 

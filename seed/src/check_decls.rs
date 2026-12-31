@@ -47558,7 +47558,7 @@ enum StageFlow {
 
 /// The compile-time evaluation context: everything the interpreter needs
 /// beyond the checker itself.
-struct StageCx {
+struct StageCx<'a> {
     code_types: StageTypeBindings,
     invocations: HashMap<String, (GlobalId, StageTypeBindings)>,
     /// Function definitions available to interpretation (compiled units).
@@ -47588,7 +47588,7 @@ struct StageCx {
     /// Inputs captured so far.
     inputs: Vec<StageInput>,
     /// Captured inputs of the previous build (replay mode).
-    prior: Vec<StageInput>,
+    prior: &'a [StageInput],
     /// Call and expansion depth guard.
     depth: usize,
     /// Maximum nested call depth permitted in this evaluation context.
@@ -47596,18 +47596,18 @@ struct StageCx {
     /// Evaluation step budget (the staging termination policy).
     steps: u64,
     /// The entry directory: file capabilities resolve against it.
-    workdir: std::path::PathBuf,
+    workdir: &'a std::path::Path,
     /// Per-module fixity tables, for parsing spliced `Syntax`.
-    fixities: HashMap<String, crate::parser::FixityTable>,
+    fixities: &'a HashMap<String, crate::parser::FixityTable>,
     /// Spawned subprocesses, killed if the stage fails (resource release).
     children: Vec<std::process::Child>,
     /// The database schema introspection tool (decision D65).
     schema_tool: Option<String>,
 }
 
-impl StageCx {
+impl<'a> StageCx<'a> {
     #[crate::grows_stack]
-    fn new(scx: &StagingCx) -> StageCx {
+    fn new(scx: &'a StagingCx) -> Self {
         StageCx {
             code_types: StageTypeBindings::default(),
             invocations: HashMap::new(),
@@ -47623,12 +47623,12 @@ impl StageCx {
             emitted: Vec::new(),
             snapshot: Vec::new(),
             inputs: Vec::new(),
-            prior: scx.prior_inputs.clone(),
+            prior: &scx.prior_inputs,
             depth: 0,
             max_depth: 2048,
             steps: 8_000_000,
-            workdir: scx.workdir.clone(),
-            fixities: scx.fixities.clone(),
+            workdir: &scx.workdir,
+            fixities: &scx.fixities,
             children: Vec::new(),
             schema_tool: scx.schema_tool.clone(),
         }
@@ -47638,7 +47638,7 @@ impl StageCx {
 /// Kill any subprocess still running when the stage ends (modules
 /// specification section 10: cancellation and stage failure release
 /// resources).
-impl Drop for StageCx {
+impl Drop for StageCx<'_> {
     fn drop(&mut self) {
         for c in &mut self.children {
             let _ = c.kill();
@@ -60668,11 +60668,11 @@ impl Checker {
         }
         let materialized_subs = crate::meta_plan::deduplicate_subplans(&mut compiled_rules);
 
-        struct StageMetaBridge<'a> {
+        struct StageMetaBridge<'a, 'inputs> {
             checker: &'a mut Checker,
-            stage_cx: &'a mut StageCx,
+            stage_cx: &'a mut StageCx<'inputs>,
         }
-        impl crate::meta_eval::MetaFnEvaluator for StageMetaBridge<'_> {
+        impl crate::meta_eval::MetaFnEvaluator for StageMetaBridge<'_, '_> {
             fn eval_closure(
                 &mut self,
                 site: u32,
@@ -64313,11 +64313,11 @@ impl Checker {
                 if materialized_subs.is_empty() {
                     materialized_subs = crate::meta_plan::deduplicate_subplans(&mut compiled_rules);
                 }
-                struct Step34Bridge<'a> {
+                struct Step34Bridge<'a, 'inputs> {
                     checker: &'a mut Checker,
-                    stage_cx: &'a mut StageCx,
+                    stage_cx: &'a mut StageCx<'inputs>,
                 }
-                impl crate::meta_eval::MetaFnEvaluator for Step34Bridge<'_> {
+                impl crate::meta_eval::MetaFnEvaluator for Step34Bridge<'_, '_> {
                     fn eval_closure(
                         &mut self,
                         site: u32,
@@ -64610,7 +64610,8 @@ mod stage_join_tests {
     }
 
     fn evaluate(core: &Core, frame: &mut Vec<Value>, steps: u64) -> Result<Value> {
-        let mut cx = StageCx::new(&StagingCx::default());
+        let staging = StagingCx::default();
+        let mut cx = StageCx::new(&staging);
         cx.steps = steps;
         Checker::new().eval_core(&mut cx, core, frame)
     }
@@ -64862,7 +64863,8 @@ mod staged_word_boundary_tests {
     fn evaluate(bits: u32, op: PrimOp, args: &[i64]) -> Value {
         let mut checker = Checker::new();
         checker.usize_bits = bits;
-        let mut cx = StageCx::new(&StagingCx::default());
+        let staging = StagingCx::default();
+        let mut cx = StageCx::new(&staging);
         let values = args.iter().copied().map(Value::Word).collect::<Vec<_>>();
         checker.eval_prim(&mut cx, op, &values).unwrap()
     }

@@ -800,7 +800,7 @@ mod tests {
         unsafe {
             let values: Vec<i64> = (0..8).map(|i| abi::cinch_nat_from_i64(i)).collect();
             let a = cinch_array_replicate(8, values[0], 2);
-            let before = heap::stats().0;
+            let before = heap::local_blocks_allocated();
             for (i, value) in values.iter().enumerate() {
                 let written = cinch_array_set_inplace(a, i as i64, *value);
                 assert_eq!(written, a, "an exclusive array is written in place");
@@ -809,7 +809,7 @@ mod tests {
                 rc::cinch_drop(written);
                 assert_eq!(block::rc(block::read_header(a as usize as *const u8)), 1);
             }
-            assert_eq!(heap::stats().0 - before, 0, "in-place writes allocate nothing");
+            assert_eq!(heap::local_blocks_allocated(), before, "in-place writes allocate nothing");
             for (i, value) in values.iter().enumerate() {
                 assert_eq!(cinch_array_get(a, i as i64), *value);
             }

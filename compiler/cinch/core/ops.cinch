@@ -1442,6 +1442,9 @@ data TotalCoreSources = {
   primitives: HashMap String (list/List Scheme, PrimitiveImplementation),
   declarations: list/List CoreData,
   profile: Option TargetProfile,
+  -- Conservative across duplicate names and replacements. False rules
+  -- out inherited proof holes, but says nothing about totality.
+  may-have-proof-todo: Bool,
 }
 structural-core-actual-pairs: list/List Quant -> list/List UType -> Option (list/List (Nat, UType))
 structural-core-actual-pairs quants actuals = case (quants, actuals) of

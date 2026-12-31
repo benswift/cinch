@@ -10602,6 +10602,9 @@ fn write_object(
     // out of line.
     let opt_level = opts.opt_level.unwrap_or(2);
     assemble.arg(format!("-O{opt_level}")).arg("-c").arg(&ir_path).arg("-o").arg(&out);
+    if opt_level >= 2 && std::env::var("CINCH_THINLTO").ok().as_deref() == Some("1") {
+        assemble.arg("-flto=thin");
+    }
     // Each unit in its own section on ELF, so a consumer's
     // `--gc-sections` keeps only what it reaches (Mach-O's subsections do
     // the same by default).

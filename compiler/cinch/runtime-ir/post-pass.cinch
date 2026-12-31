@@ -26,18 +26,17 @@ import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string)
 import text/scan (string-split-on, string-starts-with, string-ends-with, string-contains)
-import prim/machine (lt-i64, wrapping-add-i64, wrapping-add-u32)
+import prim/machine (gt-u32, le-u32, lt-i64, lt-u32, u32-to-u64, wrapping-add-i64, wrapping-add-u32, wrapping-sub-u32)
 import data/string (find-byte-from, find-substring-from, byte-length-i64, byte-length, to-bytes, slice, unpack, Builder, sb-with-capacity, sb-push-str, sb-finish)
 import text/lex/token (Span)
 import text/lex (span-line as span-line)
 import cinch/ast (DSource)
 import data/array as data-array
-import data/array-list (arraylist-empty, arraylist-to-list)
 import cinch/lowering-scope (lowering-scope-allows-cross-def, lowering-scope-allows-cross-module)
-import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size, tuning-lowering-scope, chunk-list, flatten-lists)
+import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size, tuning-lowering-scope, chunk-list, flatten-lists, lpt-bin-count, lpt-pack-bins)
 import cinch/anf/ownership (anf-compute-all-ownership)
 import cinch/anf/slab (
-  anf-summary-uses-par, anf-summary-uses-view-proxies
+  DefId, anf-slab-def, anf-summary-uses-par, anf-summary-uses-view-proxies
 )
 import cinch/anf/summary (
   AnfBundle, anf-build-with-methods, anf-check-test-and-bench-boundaries, anf-def-uses-ev-and-val-ops,
@@ -49,7 +48,8 @@ import cinch/typing/mult (declared-nominal-mult, structural-type-is-deep-unique)
 import cinch/usage (UsageShape, export-mult-usage-shape, source-mult-usage-shape)
 import cinch/document
 import cinch/target (TargetProfile, host-profile)
-import data/list (split-at, map, any, all, foldl, foldr, concat-map, find, partition)
+import data/list (split-at, map, any, all, foldl, foldr, concat-map, find, partition, sort-by)
+import data/ordering (EQ, GT, LT, Ordering)
 
 import data/hash-map (HashMap)
 import cinch/runtime-ir/promotion (forward-depth, ww-plan)
@@ -65,7 +65,7 @@ import cinch/runtime-ir/tail (proof-worker-stages-named, source-tail-clauses)
 import cinch/runtime-ir/coalesce (coalesce-fn-ir)
 import cinch/runtime-ir/workers (dispatch-demand, workers)
 
-export apply-entry-with-linkage, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf
+export apply-entry-with-linkage, build-anf-bundle, check-bench-boundary, check-runtime-entry, check-test-boundary, collect-inline-hints, collect-inline-hints-parts, collect-program-bench-attrs, collect-program-test-attrs, collect-specialize-hints, data-word-class, declarations-counting-vp-arch, drain-workers-tuned, emit-runtime-library-with-object, emit-runtime-library-with-object-mode, empty-writer, entry-mode, entry-parameters, finish-binding-index, foreign-export-bridges, foreign-export-roots, index-bindings, index-bindings-and-anf, index-bindings-and-anf-tuned, index-bindings-meta, library-root-bindings, inline-plan, instance-definitions, par-preamble, program-data, program-uses-view-proxies, resolve-global-alloc-init, runtime-entry, settled-workers-with-plan-cached, settled-workers-with-plan-cached-anf, settled-workers-with-plan-tuned, settled-workers-with-plan-tuned-anf
 
 program-data: ProgramInfo -> list/List CoreData
 program-data info = case info.index-of of DataIndex datas types constructors unpacked vlayouts -> datas
@@ -153,22 +153,60 @@ index-definitions-from-anf defs bundle idx table = case defs of
 -- Biased Perceus: generic RC helpers unconditionally emit `load atomic monotonic`
 -- and the cold `%mt:` branch, so `OwnershipPlan.concurrent` is always `True`.
 
-index-bindings-and-anf: CheckedProgram -> list/List CoreDefinition -> (BindingIndex, AnfBundle)
-index-bindings-and-anf checked definitions =
-  let elab = checked.elaboration
-      bindings = reverse (elaboration-bindings elab)
-      callable = index-callable bindings (CallableBindings hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty)
+-- Root discovery asks word-class about opaque foreign pointers. It
+-- doesn't emit calls, inspect workers or propagate ISA requirements.
+-- Fold the original binding order to match the full index, which
+-- prepends each boundary while walking the reversed bindings.
+library-root-bindings: list/List CheckedBinding -> BindingIndex
+library-root-bindings bindings =
+  let pointers = foldr (\binding rest -> case checked-foreign-plan binding of
+        None -> rest
+        Some abi -> prepend-pointer-types abi rest) [] bindings
+      callable = CallableBindings hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty
+      foreigns = ForeignBindings hash-map/empty hash-map/empty pointers hash-map/empty
+  in BindingIndex callable foreigns None hash-map/empty empty-ownership-plan []
+
+index-bindings-meta: list/List CheckedBinding -> list/List Decl -> list/List CoreData -> list/List Module -> list/List CoreInstance -> list/List CoreClass -> (CallableBindings, ForeignBindings, Bool, OwnershipPlan, list/List U64, Option (HashMap String FunctionHints))
+index-bindings-meta bindings decls datas mods instances classes =
+  let callable = index-callable bindings (CallableBindings hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty)
       (foreigns-raw, has-isa) = index-foreign-with-isa bindings (ForeignBindings hash-map/empty hash-map/empty [] hash-map/empty) False
-      anf-bundle = anf-build-with-methods (closed-methods (elaboration-instances elab)) definitions
-      foreigns = if has-isa then propagate-foreign-isa-on-bundle anf-bundle foreigns-raw else foreigns-raw
-      decls = elaboration-declarations elab
       mult-usage = collect-decl-mult-usage decls hash-map/empty
-      datas = elaboration-data elab
       seed-flags = seed-mult-ownership-flags datas (build-data-map-pp datas hash-map/empty) mult-usage hash-map/empty
       init-own = OwnershipPlan { ..empty-ownership-plan, concurrent = True, returns-unique = seed-flags }
-      origins = foldl (\acc m -> source-origins-of (module-decls m) acc) [] (checked.surface.modules)
-      worker-table = index-definitions-from-anf definitions anf-bundle 0 hash-map/empty
-  in (BindingIndex callable foreigns (index-function-hints (instance-inline-decls checked) (collect-function-hints (checked.surface.modules) None)) worker-table init-own origins, anf-bundle)
+      origins = foldl (\acc m -> source-origins-of (module-decls m) acc) [] mods
+      hints = index-function-hints (instance-inline-decls-parts decls instances classes) (collect-function-hints mods None)
+  in (callable, foreigns-raw, has-isa, init-own, origins, hints)
+
+build-anf-bundle: list/List CoreInstance -> list/List CoreDefinition -> AnfBundle
+build-anf-bundle instances definitions = anf-build-with-methods (closed-methods instances) definitions
+
+finish-binding-index: list/List CoreDefinition -> AnfBundle -> (CallableBindings, ForeignBindings, Bool, OwnershipPlan, list/List U64, Option (HashMap String FunctionHints)) -> BindingIndex
+finish-binding-index definitions anf-bundle meta-res = case meta-res of
+  (callable, foreigns-raw, has-isa, init-own, origins, hints) ->
+    let foreigns = if has-isa then propagate-foreign-isa-on-bundle anf-bundle foreigns-raw else foreigns-raw
+        worker-table = index-definitions-from-anf definitions anf-bundle 0 hash-map/empty
+    in BindingIndex callable foreigns hints worker-table init-own origins
+
+index-bindings-and-anf-tuned: CompileTuning -> CheckedProgram -> list/List CoreDefinition -> (BindingIndex, AnfBundle)
+index-bindings-and-anf-tuned tuning checked definitions =
+  let elab = checked.elaboration
+      bindings = reverse (elaboration-bindings elab)
+      decls = elaboration-declarations elab
+      datas = elaboration-data elab
+      mods = checked.surface.modules
+      insts = elaboration-instances elab
+      classes = elaboration-classes elab
+      (anf-bundle, meta-res) =
+        if tuning.workers == 1 then
+          (build-anf-bundle insts definitions, index-bindings-meta bindings decls datas mods insts classes)
+        else
+          parBoth
+            (\() -> build-anf-bundle insts definitions)
+            (\() -> index-bindings-meta bindings decls datas mods insts classes)
+  in (finish-binding-index definitions anf-bundle meta-res, anf-bundle)
+
+index-bindings-and-anf: CheckedProgram -> list/List CoreDefinition -> (BindingIndex, AnfBundle)
+index-bindings-and-anf checked definitions = index-bindings-and-anf-tuned default-tuning checked definitions
 
 index-bindings: CheckedProgram -> list/List CoreDefinition -> BindingIndex
 index-bindings checked definitions = case index-bindings-and-anf checked definitions of
@@ -299,13 +337,9 @@ instance-class-methods name instances classes = case find-instance name instance
 
 -- Project the same private worker names for online PE and LLVM. Only
 -- annotated instances need to look up their checked class description.
-instance-inline-decls: CheckedProgram -> list/List Decl
-instance-inline-decls checked =
-  let typed = checked.elaboration
-      decls = elaboration-declarations typed
-      defaults = collect-inline-hints-decls decls hash-map/empty
-      instances = elaboration-instances typed
-      classes = elaboration-classes typed
+instance-inline-decls-parts: list/List Decl -> list/List CoreInstance -> list/List CoreClass -> list/List Decl
+instance-inline-decls-parts decls instances classes =
+  let defaults = collect-inline-hints-decls decls hash-map/empty
       project = \decl -> case decl of
         DInstance sp _ name _ _ body ->
           let members = decls-of body
@@ -321,10 +355,20 @@ instance-inline-decls checked =
         _ -> []
   in concat-map project decls
 
+instance-inline-decls: CheckedProgram -> list/List Decl
+instance-inline-decls checked =
+  let typed = checked.elaboration
+  in instance-inline-decls-parts (elaboration-declarations typed) (elaboration-instances typed) (elaboration-classes typed)
+
+collect-inline-hints-parts: list/List Module -> list/List Decl -> list/List CoreInstance -> list/List CoreClass -> HashMap String String
+collect-inline-hints-parts modules decls instances classes =
+  let hints = foldl (\acc m -> collect-inline-hints-decls (module-decls m) acc) hash-map/empty modules
+  in collect-inline-hints-decls (instance-inline-decls-parts decls instances classes) hints
+
 collect-inline-hints: CheckedProgram -> HashMap String String
 collect-inline-hints checked =
-  let hints = foldl (\acc m -> collect-inline-hints-decls (module-decls m) acc) hash-map/empty (checked.surface.modules)
-  in collect-inline-hints-decls (instance-inline-decls checked) hints
+  let typed = checked.elaboration
+  in collect-inline-hints-parts (checked.surface.modules) (elaboration-declarations typed) (elaboration-instances typed) (elaboration-classes typed)
 index-foreign-with-isa: list/List CheckedBinding -> ForeignBindings -> Bool -> (ForeignBindings, Bool)
 index-foreign-with-isa bindings index has-isa = case bindings of
   [] -> (index, has-isa)
@@ -343,15 +387,16 @@ index-foreign-with-isa bindings index has-isa = case bindings of
           let pmask = prim-plan-isa-mask abi
               next-isa = if pmask /= 0 then hash-map/insert bname pmask isa-masks else isa-masks
               next-has = has-isa || pmask /= 0
-          in index-foreign-with-isa rest (ForeignBindings next (prepend-binding ((abi.boundary).symbol) abi symbols) (add-pointer-types ((abi.boundary).parameters) (add-pointer-type ((abi.boundary).result) pointers)) next-isa) next-has
+          in index-foreign-with-isa rest (ForeignBindings next (prepend-binding ((abi.boundary).symbol) abi symbols) (prepend-pointer-types abi pointers) next-isa) next-has
 propagate-foreign-isa-on-bundle: AnfBundle -> ForeignBindings -> ForeignBindings
 propagate-foreign-isa-on-bundle bundle fb = case fb of
   ForeignBindings names symbols pointers isa-seed ->
     ForeignBindings names symbols pointers (anf-propagate-foreign-isa-bundle bundle isa-seed)
 add-pointer-type: ForeignParameter -> list/List UType -> list/List UType
 add-pointer-type parameter tail = if parameter.class == "ptr" then (parameter.parameter-type) : tail else tail
-add-pointer-types: list/List ForeignParameter -> list/List UType -> list/List UType
-add-pointer-types params tail = foldr add-pointer-type tail params
+prepend-pointer-types: ForeignPlan -> list/List UType -> list/List UType
+prepend-pointer-types abi tail =
+  foldr add-pointer-type (add-pointer-type ((abi.boundary).result) tail) ((abi.boundary).parameters)
 
 with-tail-groups: HashMap String (Nat, Nat) -> ProgramInfo -> ProgramInfo
 with-tail-groups groups info = case info of
@@ -821,12 +866,12 @@ emit-one-demand definitions info plan demand =
   let base-version-count = length-nat (info.versions) in
   let emitted-dict = case plain-demand demand of DictionaryDemand name classes -> is-source-dict-name name && bool/not (is-published-monomorphic-dict info name classes); other -> False in
   let unit-writer = Writer 0 (GlobalOutput (sb-with-capacity 256) hash-map/empty [] (runtime-source-trace info)) (sb-with-capacity 512) [] (LayoutPlan [])
-        (RuntimeContext info [] [] (WorkerQueue arraylist-empty hash-map/empty emitted-dict (llvm-data-bytes key) 0 True (0, "", [])) plan) "entry" [] hash-map/empty in
+        (RuntimeContext info [] [] (WorkerQueue [] hash-map/empty emitted-dict (llvm-data-bytes key) 0 True (0, "", [])) plan) "entry" [] hash-map/empty in
   case dispatch-demand definitions demand unit-writer of
     Writer next (GlobalOutput own-globals defined shared source-trace) code errors (LayoutPlan layouts) (RuntimeContext after-info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) after-plan) blk ptrs ibounds ->
       let new-versions = drop-prefix-versions base-version-count (after-info.versions)
           allow-coalesce = case source-trace of None -> True; Some _ -> False
-      in EmittedUnit key (sb-finish own-globals) (reverse shared) (finalize-unit-ir allow-coalesce (sb-finish code)) serial (reverse errors) (reverse layouts) (arraylist-to-list pending) new-versions dict source-trace
+      in EmittedUnit key (sb-finish own-globals) (reverse shared) (finalize-unit-ir allow-coalesce (sb-finish code)) serial (reverse errors) (reverse layouts) (reverse pending) new-versions dict source-trace
 
 join-replaced-sb: String -> list/List String -> Builder %1 -> Builder
 join-replaced-sb replacement parts sb = case parts of
@@ -866,9 +911,9 @@ merge-shared-globals: list/List (String, String) -> GlobalOutput -> GlobalOutput
 merge-shared-globals rows acc = case rows of
   [] -> acc
   (key, line-text) : rest -> case acc of
-    GlobalOutput output defined shared source-trace -> case hash-map/lookup key defined of
+    GlobalOutput output defined shared source-trace -> case hash-map/lookup-str key defined of
       Some written -> merge-shared-globals rest acc
-      None -> merge-shared-globals rest (GlobalOutput output (hash-map/insert key 1 defined) ((key, line-text) : shared) source-trace)
+      None -> merge-shared-globals rest (GlobalOutput output (hash-map/insert-str key 1 defined) ((key, line-text) : shared) source-trace)
 
 merge-unit-layouts: list/List (String, list/List BlockShape) -> list/List (String, list/List BlockShape) -> list/List (String, list/List BlockShape)
 merge-unit-layouts incoming acc = case incoming of
@@ -896,27 +941,27 @@ enqueue-frontier-demands from-miss demands seen dirty-keys next-backwards = case
   d : rest ->
     let key = demand-key d in
     let next-dirty = (if bool/not from-miss then dirty-keys else case plain-demand d of
-          LambdaDemand name a b c p body -> hash-map/insert key 1 dirty-keys
-          RecursiveDemand member group a b c -> hash-map/insert key 1 dirty-keys
-          EvDispatchDemand name a b label c ops -> hash-map/insert key 1 dirty-keys
+          LambdaDemand name a b c p body -> hash-map/insert-str key 1 dirty-keys
+          RecursiveDemand member group a b c -> hash-map/insert-str key 1 dirty-keys
+          EvDispatchDemand name a b label c ops -> hash-map/insert-str key 1 dirty-keys
           other -> dirty-keys) in
-    case hash-map/lookup key seen of
+    case hash-map/lookup-str key seen of
       Some already -> enqueue-frontier-demands from-miss rest seen next-dirty next-backwards
-      None -> enqueue-frontier-demands from-miss rest (hash-map/insert key () seen) next-dirty (d : next-backwards)
+      None -> enqueue-frontier-demands from-miss rest (hash-map/insert-str key () seen) next-dirty (d : next-backwards)
 
 demand-cacheable: HashMap String Nat -> HashMap String Nat -> Demand -> Bool
 demand-cacheable dirty-names dirty-keys demand =
   let key = demand-key demand in
-  case hash-map/lookup key dirty-keys of
+  case hash-map/lookup-str key dirty-keys of
     Some marked -> False
     None -> case plain-demand demand of
-      Demand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      CprDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      CprWwDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      CsrDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      WwDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      BorrowDemand name classes -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
-      EvDemand name classes actuals -> (case hash-map/lookup name dirty-names of Some d -> False; None -> True)
+      Demand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      CprDemand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      CprWwDemand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      CsrDemand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      WwDemand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      BorrowDemand name classes -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
+      EvDemand name classes actuals -> (case hash-map/lookup-str name dirty-names of Some d -> False; None -> True)
       DictionaryDemand name classes -> False
       other -> True
 
@@ -1000,9 +1045,53 @@ merge-unit unit from-miss acc = case acc of
         let next-state = FrontierState merged-globals merged-code merged-errors merged-layouts next-seen (dict || udict) (serial + umeta) merged-info merged-collected next-dirty (if from-miss then emitted-n + 1 else emitted-n) (if from-miss then reused-n else reused-n + 1) in
         (next-state, more-next)
 
+anf-def-weights-loop: list/List CoreDefinition -> AnfBundle -> U32 -> HashMap String U32 -> HashMap String U32
+anf-def-weights-loop defs bundle idx acc = case defs of
+  [] -> acc
+  d : rest ->
+    let w = case anf-slab-def (bundle.abun-slab) (DefId idx) of
+          Some row ->
+            if le-u32 (row.adef-start-node) (row.adef-root-node) then
+              wrapping-add-u32 (wrapping-sub-u32 (row.adef-root-node) (row.adef-start-node)) 1
+            else 1
+          None -> 1
+    in anf-def-weights-loop rest bundle (wrapping-add-u32 idx 1) (hash-map/insert-str (d.name) w acc)
+
+anf-def-weight-map: list/List CoreDefinition -> AnfBundle -> HashMap String U32
+anf-def-weight-map defs bundle = anf-def-weights-loop defs bundle 0 hash-map/empty
+
+demand-weight: HashMap String U32 -> Demand -> U32
+demand-weight weights demand =
+  let name-opt = case plain-demand demand of
+        Demand nm _ -> Some nm
+        BorrowDemand nm _ -> Some nm
+        CprDemand nm _ -> Some nm
+        CprWwDemand nm _ -> Some nm
+        CsrDemand nm _ -> Some nm
+        WwDemand nm _ -> Some nm
+        EvDemand nm _ _ -> Some nm
+        _ -> None
+  in case name-opt of
+    None -> 1
+    Some nm -> case hash-map/lookup-str nm weights of
+      Some w -> w
+      None -> 1
+
+tag-demands-weight: HashMap String U32 -> list/List Demand -> Nat -> list/List (Nat, U64, Demand) -> list/List (Nat, U64, Demand)
+tag-demands-weight weights ds idx acc = case ds of
+  [] -> reverse acc
+  d : rest -> tag-demands-weight weights rest (idx + 1) ((idx, u32-to-u64 (demand-weight weights d), d) : acc)
+
+compare-indexed-unit: (Nat, EmittedUnit) -> (Nat, EmittedUnit) -> Ordering
+compare-indexed-unit a b = case (a, b) of
+  ((ia, _), (ib, _)) ->
+    if ia < ib then LT
+    else if ia > ib then GT
+    else EQ
+
 #[diverges]
-workers-frontier-loop: CompileTuning -> list/List CoreDefinition -> InlinePlan -> HashMap String EmittedUnit -> HashMap String Nat -> list/List Demand -> FrontierState -> FrontierState
-workers-frontier-loop tuning definitions plan cache dirty-names frontier state = case frontier of
+workers-frontier-loop: CompileTuning -> list/List CoreDefinition -> InlinePlan -> HashMap String U32 -> HashMap String EmittedUnit -> HashMap String Nat -> list/List Demand -> FrontierState -> FrontierState
+workers-frontier-loop tuning definitions plan weights cache dirty-names frontier state = case frontier of
   [] -> state
   first : rest -> case state of
     FrontierState globals code errors layouts seen dict serial info collected dirty-keys emitted-n reused-n ->
@@ -1013,23 +1102,37 @@ workers-frontier-loop tuning definitions plan cache dirty-names frontier state =
             [only] -> [emit-one-demand definitions info plan only]
             many ->
               let count = length-nat many in
-              if count < 16 || tuning.workers == 1 then map (emit-one-demand definitions info plan) many
+              if count < 2 || tuning.workers == 1 then map (emit-one-demand definitions info plan) many
+              else if hash-map/is-empty weights then parMap (emit-one-demand definitions info plan) many
               else
-                let width = tuning-chunk-size tuning count in
-                if width == 1 then parMap (emit-one-demand definitions info plan) many
-                else flatten-lists (parMap (\batch -> map (emit-one-demand definitions info plan) batch) (chunk-list width many)) in
+                let tagged = tag-demands-weight weights many 0 []
+                    bins = lpt-pack-bins (lpt-bin-count tuning count) tagged
+                    emitted = flatten-lists (parMap (\batch -> map (\item -> case item of (idx, d) -> (idx, emit-one-demand definitions info plan d)) batch) bins)
+                in map (\pair -> case pair of (_, unit) -> unit) (sort-by compare-indexed-unit emitted) in
       case merge-frontier-ordered hits fresh-units (state, []) of
         (next-state, next-frontier) ->
-          workers-frontier-loop tuning definitions plan cache dirty-names next-frontier next-state
+          workers-frontier-loop tuning definitions plan weights cache dirty-names next-frontier next-state
+
+workers-frontier-tuned-with-weights: Bool -> CompileTuning -> list/List CoreDefinition -> HashMap String U32 -> HashMap String EmittedUnit -> HashMap String Nat -> Writer -> (Writer, Option (HashMap String EmittedUnit), Nat, Nat)
+workers-frontier-tuned-with-weights retain tuning definitions weights cache dirty-names w = case w of
+  Writer next globals code errors (LayoutPlan layouts) (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) plan) blk ptrs ibounds ->
+    let initial-frontier = reverse pending
+        start = FrontierState globals code errors layouts keys dict serial info (if retain then Some hash-map/empty else None) hash-map/empty 0 0
+    in case workers-frontier-loop tuning definitions plan weights cache dirty-names initial-frontier start of
+      FrontierState fg fc fe fl fs fd fserial finfo collected fdirty emitted-n reused-n ->
+        (Writer 0 fg fc fe (LayoutPlan fl) (RuntimeContext finfo [] [] (WorkerQueue [] fs fd "" fserial False (0, "", [])) plan) "entry" [] hash-map/empty, collected, emitted-n, reused-n)
 
 workers-frontier-tuned: Bool -> CompileTuning -> list/List CoreDefinition -> HashMap String EmittedUnit -> HashMap String Nat -> Writer -> (Writer, Option (HashMap String EmittedUnit), Nat, Nat)
-workers-frontier-tuned retain tuning definitions cache dirty-names w = case w of
-  Writer next globals code errors (LayoutPlan layouts) (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) plan) blk ptrs ibounds ->
-    let initial-frontier = arraylist-to-list pending
-        start = FrontierState globals code errors layouts keys dict serial info (if retain then Some hash-map/empty else None) hash-map/empty 0 0
-    in case workers-frontier-loop tuning definitions plan cache dirty-names initial-frontier start of
-      FrontierState fg fc fe fl fs fd fserial finfo collected fdirty emitted-n reused-n ->
-        (Writer 0 fg fc fe (LayoutPlan fl) (RuntimeContext finfo [] [] (WorkerQueue arraylist-empty fs fd "" fserial False (0, "", [])) plan) "entry" [] hash-map/empty, collected, emitted-n, reused-n)
+workers-frontier-tuned retain tuning definitions cache dirty-names w =
+  workers-frontier-tuned-with-weights retain tuning definitions hash-map/empty cache dirty-names w
+
+drain-workers-tuned: Option AnfBundle -> CompileTuning -> list/List CoreDefinition -> Writer -> Writer
+drain-workers-tuned prebuilt-anf tuning definitions w =
+  let weights = case prebuilt-anf of
+        Some b -> anf-def-weight-map definitions b
+        None -> hash-map/empty
+  in case workers-frontier-tuned-with-weights False tuning definitions weights hash-map/empty hash-map/empty w of
+    (emitted, _, _, _) -> emitted
 -- The four pooled parallel entries (runtime ABI 8). They are declared
 -- only when the program contains a parallel primitive, so a program that
 -- uses none emits the same IR bytes as before the builtins existed
@@ -1273,8 +1376,19 @@ def-frame-borrow-unsafe w0 d =
   || (case csr-plan w0 d [] of Some _ -> True; None -> False)
   || (case ww-plan w0 d [] of Some _ -> True; None -> False)
 
-collect-frame-unsafe-defs: list/List CoreDefinition -> Writer -> HashMap String Bool -> HashMap String Bool
-collect-frame-unsafe-defs defs w0 acc = foldl (\acc d -> if def-frame-borrow-unsafe w0 d then hash-map/insert (d.name) True acc else acc) acc defs
+collect-frame-unsafe-defs: CompileTuning -> list/List CoreDefinition -> ProgramInfo -> HashMap String Bool
+collect-frame-unsafe-defs tuning defs info =
+  if tuning.workers == 1 || length-nat defs < 32 then
+    let w0 = empty-writer-with-plan info NoInline in
+    foldl (\acc d -> if def-frame-borrow-unsafe w0 d then hash-map/insert-str (d.name) True acc else acc) hash-map/empty defs
+  else
+    -- Share the read-only plan. Each batch owns its writer and returns
+    -- just the unsafe names, in definition order.
+    let chunks = parMap (\batch ->
+          let w0 = empty-writer-with-plan info NoInline in
+          list/filter-map (\d -> if def-frame-borrow-unsafe w0 d then Some (d.name) else None) batch)
+          (chunk-list 16 defs)
+    in foldl (\acc names -> foldl (\indexed name -> hash-map/insert-str name True indexed) acc names) hash-map/empty chunks
 
 
 -- None means a one-shot build. Some empty-unit-ir-cache starts a
@@ -1289,20 +1403,40 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
     scope = tuning-lowering-scope tuning
     allow-cross-def = lowering-scope-allows-cross-def scope
     allow-cross-mod = lowering-scope-allows-cross-module scope
-    planned-tails = plan-tail-groups definitions info
+    (planned-tails, frame-unsafe, anf-bundle) =
+      if tuning.workers == 1 then
+        let pt = plan-tail-groups definitions info
+            fu = if allow-cross-def then collect-frame-unsafe-defs tuning definitions pt else hash-map/empty
+            ab = case prebuilt-anf of Some b -> b; None -> anf-build-with-methods (closed-methods (info.instances)) definitions
+        in (pt, fu, ab)
+      else case prebuilt-anf of
+        Some b ->
+          if allow-cross-def then
+            let (pt, fu) = parBoth
+                  (\() -> plan-tail-groups definitions info)
+                  (\() -> collect-frame-unsafe-defs tuning definitions info)
+            in (pt, fu, b)
+          else (plan-tail-groups definitions info, hash-map/empty, b)
+        None ->
+          let (ab, (pt, fu)) = parBoth
+                (\() -> anf-build-with-methods (closed-methods (info.instances)) definitions)
+                (\() ->
+                  if allow-cross-def then
+                    parBoth
+                      (\() -> plan-tail-groups definitions info)
+                      (\() -> collect-frame-unsafe-defs tuning definitions info)
+                  else (plan-tail-groups definitions info, hash-map/empty))
+          in (pt, fu, ab)
     new-tails = planned-tails.tail-groups
     imported-borrows = if allow-cross-def then program-imported-borrows planned-tails else empty-imported-borrows
-    w0 = empty-writer-with-plan planned-tails NoInline
-    frame-unsafe = if allow-cross-def then collect-frame-unsafe-defs definitions w0 hash-map/empty else hash-map/empty
     imported-unique = if allow-cross-mod then (case info.object of Some provider -> object-unique-fns provider; None -> hash-map/empty) else hash-map/empty
-    anf-bundle = (case prebuilt-anf of Some b -> b; None -> anf-build-with-methods (closed-methods (info.instances)) definitions)
     anf-sum = anf-bundle.abun-summary
     has-vp-anf = anf-summary-uses-view-proxies anf-sum
     has-par-anf = anf-summary-uses-par anf-sum
     anf-own = anf-compute-all-ownership anf-bundle allow-cross-def new-tails imported-borrows frame-unsafe imported-unique (program-returns-unique info)
     new-arenas = compute-arena-phases definitions new-tails
     base-ret-uniq = preserve-hash-flags (hash-map/to-list (program-returns-unique info)) anf-own.aown-returns-unique
-    new-ret-uniq = if has-par-anf then hash-map/insert "#has-par" True base-ret-uniq else base-ret-uniq
+    new-ret-uniq = if has-par-anf then hash-map/insert-str "#has-par" True base-ret-uniq else base-ret-uniq
     new-ownership = OwnershipPlan {
       byte-readers = if allow-cross-def then byte-readers allow-cross-mod definitions else hash-map/empty,
       borrows = anf-own.aown-borrows,
@@ -1323,13 +1457,14 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
         else (hash-map/empty, planned)
       other -> (hash-map/empty, planned)
     retain = case cache of None -> False; Some _ -> True
+    weights = anf-def-weight-map definitions anf-bundle
   in case usable of
     (seed-units, seeded-info) ->
-      settle-method-versions-cached retain tuning plan definitions roots seeded-info seed-units dirty-names
+      settle-method-versions-cached retain tuning plan definitions weights roots seeded-info seed-units dirty-names
 #[diverges]
-settle-method-versions-cached: Bool -> CompileTuning -> InlinePlan -> list/List CoreDefinition -> list/List (String, list/List Nat) -> ProgramInfo -> HashMap String EmittedUnit -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
-settle-method-versions-cached retain tuning plan definitions roots info seed-units dirty-names =
-  case workers-frontier-tuned retain tuning definitions seed-units dirty-names (demand-roots roots (empty-writer-with-plan info plan)) of
+settle-method-versions-cached: Bool -> CompileTuning -> InlinePlan -> list/List CoreDefinition -> HashMap String U32 -> list/List (String, list/List Nat) -> ProgramInfo -> HashMap String EmittedUnit -> HashMap String Nat -> (Writer, UnitIrCache, Nat, Nat)
+settle-method-versions-cached retain tuning plan definitions weights roots info seed-units dirty-names =
+  case workers-frontier-tuned-with-weights retain tuning definitions weights seed-units dirty-names (demand-roots roots (empty-writer-with-plan info plan)) of
     (emitted, collected, emitted-n, reused-n) ->
       let after-info = writer-program emitted in
       if length-nat (after-info.versions) == length-nat (info.versions)
@@ -1340,7 +1475,7 @@ settle-method-versions-cached retain tuning plan definitions roots info seed-uni
         (emitted, next-cache, emitted-n, reused-n)
       else
         -- Method versions grew: re-settle cleanly without stale cached units.
-        settle-method-versions-cached retain tuning plan definitions roots after-info hash-map/empty dirty-names
+        settle-method-versions-cached retain tuning plan definitions weights roots after-info hash-map/empty dirty-names
 root-symbols: list/List (String, list/List Nat) -> list/List String
 root-symbols roots = case roots of [] -> []; (name, classes) : rest -> (specialized-name name classes) : (root-symbols rest)
 demand-roots: list/List (String, list/List Nat) -> Writer -> Writer
@@ -1352,22 +1487,26 @@ demand-roots roots w = case roots of
 -- Group only direct, saturated source calls in return position. An
 -- edge through an erased stage, projected dictionary method, or external
 -- ABI has no shared internal worker. Checked source evidence is a word prefix.
-source-tail-arities: list/List CoreDefinition -> Writer -> HashMap String Nat
-source-tail-arities definitions w = case definitions of
-  [] -> hash-map/empty
+source-tail-arities-acc: list/List CoreDefinition -> Writer -> HashMap String Nat -> HashMap String Nat
+source-tail-arities-acc definitions w acc = case definitions of
+  [] -> acc
   d : rest ->
     let name = d.name
         parameters = definition-parameters d
         arity = length-nat parameters
-        arities = source-tail-arities rest w
-    in if arity == 0 || arity /= length-nat (definition-all-parameters d) || builtin-known name || wide-definition d
-          || value-signature (w.context) d (pattern-types parameters) then arities else
-      (case opening-value-types (d.openings) of
-        [] -> case field-owner name ((writer-program w).instances) of
-          None -> let context = runtime-givens w d in
-            if wide-givens context then arities else hash-map/insert name (length-nat context + arity) arities
-          Some _ -> arities
-        other -> arities)
+        next =
+          if arity == 0 || arity /= length-nat (definition-all-parameters d) || builtin-known name || wide-definition d
+            || value-signature (w.context) d (pattern-types parameters) then acc
+          else case opening-value-types (d.openings) of
+            [] -> case field-owner name ((writer-program w).instances) of
+              None -> let context = runtime-givens w d in
+                if wide-givens context then acc else hash-map/insert-str name (length-nat context + arity) acc
+              Some _ -> acc
+            other -> acc
+    in source-tail-arities-acc rest w next
+
+source-tail-arities: list/List CoreDefinition -> Writer -> HashMap String Nat
+source-tail-arities definitions w = source-tail-arities-acc (reverse definitions) w hash-map/empty
 
 -- A definition whose own parameters or result are wide scalars: its
 -- arguments do not fit the group's word slots.
@@ -1387,10 +1526,15 @@ source-tail-graphs definitions arities graph reversed vertices = case definition
   [] -> (graph, reversed, vertices)
   d : rest ->
     let name = d.name in
-    case hash-map/lookup name arities of
+    case hash-map/lookup-str name arities of
       Some arity ->
         let edges = source-tail-clauses arities (d.clauses) in
-        source-tail-graphs rest arities (hash-map/insert name edges graph) (reverse-graph-edges name edges reversed) (name : vertices)
+        -- Keep every vertex for stable component numbering. A missing
+        -- adjacency list means no outgoing edges, including on replacement.
+        let next = case edges of
+              [] -> hash-map/delete-str name graph
+              _ -> hash-map/insert-str name edges graph in
+        source-tail-graphs rest arities next (reverse-graph-edges name edges reversed) (name : vertices)
       None -> source-tail-graphs rest arities graph reversed vertices
 
 tail-group-width: HashMap String Nat -> list/List String -> Nat
@@ -1398,12 +1542,12 @@ tail-group-width arities members = case members of
   [] -> 0
   name : rest ->
     let width = tail-group-width arities rest in
-    case hash-map/lookup name arities of Some count -> if count > width then count else width; None -> width
+    case hash-map/lookup-str name arities of Some count -> if count > width then count else width; None -> width
 
 record-tail-group: list/List String -> Nat -> Nat -> HashMap String (Nat, Nat) -> HashMap String (Nat, Nat)
 record-tail-group members group width groups = case members of
   [] -> groups
-  name : rest -> record-tail-group rest group width (hash-map/insert name (group, width) groups)
+  name : rest -> record-tail-group rest group width (hash-map/insert-str name (group, width) groups)
 
 source-tail-group: HashMap String Nat -> HashMap String (list/List String) -> Nat -> String -> list/List String -> HashMap String (Nat, Nat) -> HashMap String (Nat, Nat)
 source-tail-group arities graph group _ members groups =
@@ -1415,7 +1559,8 @@ plan-tail-groups definitions info =
   let arities = source-tail-arities definitions (empty-writer info) in
   case source-tail-graphs definitions arities hash-map/empty hash-map/empty [] of
     (graph, reversed, vertices) ->
-      with-tail-groups (fold-graph-components graph reversed vertices (source-tail-group arities graph) hash-map/empty) info
+      if hash-map/is-empty graph then with-tail-groups hash-map/empty info
+      else with-tail-groups (fold-graph-components graph reversed vertices (source-tail-group arities graph) hash-map/empty) info
 
 -- The caller selects checked definitions and explicit Raw/Obj/TObj
 -- specializations. Every root and reached helper uses the same checked

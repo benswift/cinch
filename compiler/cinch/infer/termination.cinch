@@ -34,12 +34,15 @@ import cinch/infer/effects/progress (check-shutdown)
 import cinch/infer/effects/reach (action-reach)
 import cinch/infer/termination/list-metrics (list-descent)
 import cinch/logical (
-  check-local-sct, check-runtime-sct-scc-reason, check-runtime-with-results
+  check-local-sct, check-runtime-sct-scc-reason, check-runtime-sct-scc-reason-tuned,
+  check-runtime-with-results
 )
 import cinch/logical/results (ResultIndex, index-result, no-results)
 import cinch/nominal (GlobalSymbol, dotted-owner)
 import cinch/nominal (interface-global)
-import cinch/parallel (CompileTuning)
+import cinch/parallel (
+  CompileTuning, chunk-list, default-tuning, flatten-lists, tuning-chunk-size
+)
 import cinch/proof (
   AArgument, AArgumentsEnd, ACall, AInteger, AMinus, APlus, ATimes, AVariable, Arithmetic, AtLeast,
   AtMost, Comparison, Equal, Greater, Less, PBoth, PCompare, PEither, PFalsehood, PNegate, PTruth,
@@ -49,10 +52,11 @@ import cinch/typing/context (TypingContext)
 import cinch/type (Scheme, mono, scheme-body)
 import cinch/type/subst (refinement-view)
 import cinch/type/syntax (KType, Store, UCon, UError, UType, add-error)
+import data/array as array
 import data/bool
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
-import data/list (all, any, concat-map, filter, filter-map, length-nat, map, reverse, take)
+import data/list (all, any, concat-map, filter, filter-map, foldl, length-nat, map, reverse, take)
 import data/list as list
 import data/nat (to-int)
 import data/option (None, Option, Some)
@@ -66,8 +70,8 @@ import text/scan (
 )
 import text/show (nat-to-string)
 
-export check-termination-and-redundant-diverges, collect-initial-div, def-owner-mod,
-  imported-diverging, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag
+export check-termination-and-redundant-diverges, collect-initial-div,
+  def-owner-mod, has-decl-lint, has-inline-hint, has-mod-lint, has-profile-tag
 
 data CallSite = {
   cs-callee: String,
@@ -191,12 +195,20 @@ collect-skipped-in ds = case ds of
   (DPrim _ name _ _ _) : rest -> name : collect-skipped-in rest
   other : rest -> collect-skipped-in rest
 
-is-internal-or-prop-def: list/List String -> CoreDefinition -> Bool
+name-set: list/List String -> HashMap String ()
+name-set names = foldl (\m n -> hash-map/insert-str n () m) empty names
+
+in-name-set: String -> HashMap String () -> Bool
+in-name-set name set = case hash-map/lookup-str name set of
+  Some _ -> True
+  None -> False
+
+is-internal-or-prop-def: HashMap String () -> CoreDefinition -> Bool
 is-internal-or-prop-def skipped def =
   string-starts-with "$" (def.name)
     || string-starts-with "$" (short-global-name (def.name))
     || scheme-concludes-prop (def.scheme)
-    || total-core-has (def.name) skipped
+    || in-name-set (def.name) skipped
 
 -- ---------------------------------------------------------------------------
 -- Module & short name helpers
@@ -356,6 +368,8 @@ zip-args-by-positions idx env pos-map args = case args of
 -- Collect call edges in first-use order and remember which definitions
 -- can require a second, path-sensitive walk for local recursion. References
 -- in implicit type arguments contain no recursive function bindings.
+-- Keep the list for deterministic edge order. Only allocate a membership
+-- index once there are two distinct callees, then keep it in sync.
 data CallSummary = {
   reversed-edges: list/List String,
   imported-edges: list/List String,
@@ -394,7 +408,7 @@ collect-refs definitions imported pending summary =
 -- with new facts is entered through `collect-calls-in-term`, which prunes
 -- the path if they contradict.
 #[diverges]
-collect-calls-in-term: list/List String -> TermEnv -> CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
+collect-calls-in-term: HashMap String () -> TermEnv -> CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
 collect-calls-in-term targets env term =
   -- Reachability only matters for a subtree that contributes a call or
   -- a recursive group. Check the path conditions on the way out, so an
@@ -409,11 +423,11 @@ collect-calls-in-term targets env term =
 same-facts: TermEnv -> TermEnv -> Bool
 same-facts before after = length-nat (before.te-hyps) == length-nat (after.te-hyps)
 
-calls-after: TermEnv -> list/List String -> TermEnv -> CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
+calls-after: TermEnv -> HashMap String () -> TermEnv -> CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
 calls-after before targets env term =
   if same-facts before env then calls-in-live-term targets env term else collect-calls-in-term targets env term
 
-calls-in-live-term: list/List String -> TermEnv -> CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
+calls-in-live-term: HashMap String () -> TermEnv -> CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
 calls-in-live-term targets env term =
   case term of
     CLet _ _ id lnm sc rhs body ->
@@ -454,14 +468,14 @@ calls-in-live-term targets env term =
     CApplyEff _ _ _ _ _ -> collect-app-calls targets env term
     CErasedApply _ _ _ _ _ -> collect-app-calls targets env term
     CUse _ _ (GlobalSymbol name) role _ ->
-      if role /= "constructor" && total-core-has name targets then ([CallSite name [] env], []) else ([], [])
+      if role /= "constructor" && in-name-set name targets then ([CallSite name [] env], []) else ([], [])
     CQualifiedUse _ _ (GlobalSymbol name) role _ _ ->
-      if role /= "constructor" && total-core-has name targets then ([CallSite name [] env], []) else ([], [])
+      if role /= "constructor" && in-name-set name targets then ([CallSite name [] env], []) else ([], [])
     CLocal _ _ _ name _ ->
-      if total-core-has name targets then ([CallSite name [] env], []) else ([], [])
+      if in-name-set name targets then ([CallSite name [] env], []) else ([], [])
     other -> calls-in-live-list targets env (term-children other)
 
-unwrap-app-calls-acc: list/List String -> TermEnv -> CoreTerm -> list/List CoreTerm -> (TermEnv, CoreTerm, list/List CoreTerm, list/List CallSite, list/List LocalRecGroup)
+unwrap-app-calls-acc: HashMap String () -> TermEnv -> CoreTerm -> list/List CoreTerm -> (TermEnv, CoreTerm, list/List CoreTerm, list/List CallSite, list/List LocalRecGroup)
 unwrap-app-calls-acc targets env term args =
   case unwrap-wrappers term of
     CApply _ _ f arg -> unwrap-app-calls-acc targets env f (arg : args)
@@ -487,19 +501,19 @@ unwrap-app-calls-acc targets env term args =
       else (env, term, args, [], [])
     other -> (env, other, args, [], [])
 
-collect-app-calls: list/List String -> TermEnv -> CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
+collect-app-calls: HashMap String () -> TermEnv -> CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
 collect-app-calls targets env term =
   let (env1, hd, sp, c-let, l-let) = unwrap-app-calls-acc targets env term [] in
   let head-site = case unwrap-wrappers hd of
-        CUse _ _ (GlobalSymbol name) role _ -> if role /= "constructor" && total-core-has name targets then [CallSite name sp env1] else []
-        CQualifiedUse _ _ (GlobalSymbol name) role _ _ -> if role /= "constructor" && total-core-has name targets then [CallSite name sp env1] else []
-        CLocal _ _ _ name _ -> if total-core-has name targets then [CallSite name sp env1] else []
+        CUse _ _ (GlobalSymbol name) role _ -> if role /= "constructor" && in-name-set name targets then [CallSite name sp env1] else []
+        CQualifiedUse _ _ (GlobalSymbol name) role _ _ -> if role /= "constructor" && in-name-set name targets then [CallSite name sp env1] else []
+        CLocal _ _ _ name _ -> if in-name-set name targets then [CallSite name sp env1] else []
         other -> [] in
   let (c-args, l-args) = if same-facts env env1 then calls-in-live-list targets env1 sp else collect-calls-in-list targets env1 sp in
   let (c-hd, l-hd) = case head-site of [] -> calls-after env targets env1 hd; _ -> ([], []) in
   (c-let <> head-site <> c-hd <> c-args, l-let <> l-hd <> l-args)
 
-collect-calls-in-alts: list/List String -> TermEnv -> CoreTerm -> CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
+collect-calls-in-alts: HashMap String () -> TermEnv -> CoreTerm -> CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
 collect-calls-in-alts targets env scrut alts =
   case alts of
     CAlternative _ pat body rest ->
@@ -509,7 +523,7 @@ collect-calls-in-alts targets env scrut alts =
       (c1 <> c2, l1 <> l2)
     other -> ([], [])
 
-collect-calls-in-list: list/List String -> TermEnv -> list/List CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
+collect-calls-in-list: HashMap String () -> TermEnv -> list/List CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
 collect-calls-in-list targets env ts =
   case ts of
     [] -> ([], [])
@@ -518,7 +532,7 @@ collect-calls-in-list targets env ts =
       let (c2, l2) = collect-calls-in-list targets env rest in
       (c1 <> c2, l1 <> l2)
 
-calls-in-live-list: list/List String -> TermEnv -> list/List CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
+calls-in-live-list: HashMap String () -> TermEnv -> list/List CoreTerm -> (list/List CallSite, list/List LocalRecGroup)
 calls-in-live-list targets env ts =
   case ts of
     [] -> ([], [])
@@ -575,7 +589,7 @@ check-explicit-measures-for-clause: list/List Decl -> list/List CoreDefinition -
 check-explicit-measures-for-clause ds scc-defs owner measures pos-map base-env clause = case clause of
   CoreClause _ pats body ->
     let entry-env = pattern-entry-facts pats (scheme-binder-facts-positional (owner.scheme) (clause-pos-ariths 0 pats) (scheme-param-facts (owner.scheme) base-env)) in
-    let names = map (\d -> (d: CoreDefinition).name) scc-defs in
+    let names = name-set (map (\d -> (d: CoreDefinition).name) scc-defs) in
     let (calls, _) = collect-calls-in-term names entry-env body in
     case calls of
       [] -> True
@@ -804,10 +818,10 @@ zip-pos-ariths-at idx env args = case args of
     let (env2, more) = zip-pos-ariths-at (idx + 1) env1 arest in
     (env2, one <> more)
 
-def-frames: list/List String -> TermEnv -> CoreDefinition -> list/List Frame
+def-frames: HashMap String () -> TermEnv -> CoreDefinition -> list/List Frame
 def-frames names base-env def = clause-frames names def (scheme-param-facts (def.scheme) base-env) (def.clauses)
 
-clause-frames: list/List String -> CoreDefinition -> TermEnv -> list/List CoreClause -> list/List Frame
+clause-frames: HashMap String () -> CoreDefinition -> TermEnv -> list/List CoreClause -> list/List Frame
 clause-frames names def env clauses = case clauses of
   [] -> []
   CoreClause _ pats body : rest ->
@@ -913,12 +927,35 @@ try-shapes group frames seen shapes = case shapes of
     else if shape-proves-group group frames shape then True
     else try-shapes group frames (shape : seen) rest
 
+dedup-shapes: list/List Arithmetic -> list/List Arithmetic -> list/List Arithmetic
+dedup-shapes seen shapes = case shapes of
+  [] -> reverse seen
+  shape : rest ->
+    if any (arithmetic-equal shape) seen then dedup-shapes seen rest
+    else dedup-shapes (shape : seen) rest
+
 -- | Some guard-derived measure proves every member of the group terminating.
+synth-group-ok-tuned: CompileTuning -> TermEnv -> list/List CoreDefinition -> Bool
+synth-group-ok-tuned tuning base-env group =
+  let names = name-set (map (\d -> (d: CoreDefinition).name) group)
+      total = length-nat group
+      frames =
+        if tuning.workers == 1 || total < 4 then
+          concat-map (def-frames names base-env) group
+        else
+          let chunks = chunk-list (tuning-chunk-size tuning total) group
+          in flatten-lists (parMap (concat-map (def-frames names base-env)) chunks)
+      unique-shapes = dedup-shapes [] (take 64 (concat-map frame-shapes frames))
+      shape-count = length-nat unique-shapes
+  in if tuning.workers == 1 || shape-count < 4 then
+       any (shape-proves-group group frames) unique-shapes
+     else
+       let schunks = chunk-list (tuning-chunk-size tuning shape-count) unique-shapes
+           hits = parMap (\batch -> any (shape-proves-group group frames) batch) schunks
+       in any (\b -> b) hits
+
 synth-group-ok: TermEnv -> list/List CoreDefinition -> Bool
-synth-group-ok base-env group =
-  let names = map (\d -> (d: CoreDefinition).name) group in
-  let frames = concat-map (def-frames names base-env) group in
-  try-shapes group frames [] (take 64 (concat-map frame-shapes frames))
+synth-group-ok base-env group = synth-group-ok-tuned default-tuning base-env group
 
 -- ---------------------------------------------------------------------------
 -- Local CRecursiveFunctions verification + top-level SCC verification
@@ -931,7 +968,7 @@ collect-local-groups-clauses def base-env clauses = case clauses of
   [] -> []
   CoreClause _ pats body : rest ->
     let entry-env = pattern-entry-facts pats (scheme-binder-facts-positional (def.scheme) (clause-pos-ariths 0 pats) (scheme-param-facts (def.scheme) base-env)) in
-    let (_, grps) = collect-calls-in-term [] entry-env body in
+    let (_, grps) = collect-calls-in-term empty entry-env body in
     grps <> collect-local-groups-clauses def base-env rest
 
 verify-local-rec-group: Store -> LocalRecGroup -> Bool
@@ -953,8 +990,8 @@ scc-has-self-or-multi fwd members = case members of
   [single] -> total-core-has single (graph-neighbors fwd single)
   _ : _ : _ -> True
 
-verify-scc-terminates: ResultIndex -> Store -> list/List Decl -> TermEnv -> HashMap String (list/List String) -> list/List CoreDefinition -> Option String
-verify-scc-terminates results st ds base-env fwd scc-defs = case scc-defs of
+verify-scc-terminates: CompileTuning -> ResultIndex -> Store -> list/List Decl -> TermEnv -> HashMap String (list/List String) -> list/List CoreDefinition -> Option String
+verify-scc-terminates tuning results st ds base-env fwd scc-defs = case scc-defs of
   [] -> None
   [single] ->
     let recursive = total-core-has (single.name) (graph-neighbors fwd (single.name)) in
@@ -971,14 +1008,14 @@ verify-scc-terminates results st ds base-env fwd scc-defs = case scc-defs of
               <> "; supply structural/size-change descent, `#[decreases(...)]`, or mark `#[diverges]`")
   many ->
     -- Check if any/all carry #[decreases(...)] with identical measure string, else SCT
-    case check-mutual-explicit st ds base-env many of
+    case check-mutual-explicit tuning results st ds base-env many of
       Some None -> None
       Some (Some err) -> Some err
       None ->
-        case check-runtime-with-results results st many of
+        case check-runtime-sct-scc-reason-tuned tuning results st many of
           None -> None
           Some reason ->
-            if synth-group-ok base-env many then None
+            if synth-group-ok-tuned tuning base-env many then None
             else Some ("mutually recursive definitions " <> quoted-names many <> " are not proved terminating" <> (if reason == "" then "" else ": " <> reason) <> "; add structural/size-change descent, `#[decreases(...)]`, or mark `#[diverges]`")
 
 -- | The members of a recursive group as a diagnostic names them.
@@ -1002,13 +1039,21 @@ check-all-explicit-in-scc st ds base-env all-defs rem = case rem of
     Some err -> Some err
     None -> check-all-explicit-in-scc st ds base-env all-defs rest
 
-check-mutual-explicit: Store -> list/List Decl -> TermEnv -> list/List CoreDefinition -> Option (Option String)
-check-mutual-explicit st ds base-env defs =
+-- Each member checks its own calls against the same immutable group.
+-- Keep the serial traversal order when choosing a failure, even if a
+-- later batch completes first.
+check-mutual-explicit: CompileTuning -> ResultIndex -> Store -> list/List Decl -> TermEnv -> list/List CoreDefinition -> Option (Option String)
+check-mutual-explicit tuning results st ds base-env defs =
   if all-defs-have-decreases ds defs then
-    Some (check-all-explicit-in-scc st ds base-env defs defs)
+    let total = if tuning.workers == 1 then 0 else length-nat defs in
+    if total < 4 then Some (check-all-explicit-in-scc st ds base-env defs defs)
+    else
+      let chunks = chunk-list (tuning-chunk-size tuning total) defs
+          results = parMap (\batch -> check-all-explicit-in-scc st ds base-env defs batch) chunks
+      in Some (list/find-map (\result -> result) results)
   else case any-def-has-decreases ds defs of
     True ->
-      case check-runtime-sct-scc-reason st defs of
+      case check-runtime-sct-scc-reason-tuned tuning results st defs of
         None -> Some None
         Some _ -> Some (Some ("mutually recursive definitions with `#[decreases(...)]` must annotate every member in the cycle"))
     False -> None
@@ -1096,14 +1141,14 @@ process-sccs results productive tuning home ds st graph helpers all-defs sccs = 
       -- Use its exact binding index for the outer cycle only. Mixed
       -- groups and local recursive helpers still need termination.
       let reason-opt = if all (\d -> productive ((d: CoreDefinition).name)) scc-defs then None
-                       else verify-scc-terminates results st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs in
+                       else verify-scc-terminates tuning results st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs in
       case reason-opt of
         Some reason -> (roots, add-error (hd.s) reason st2)
         None ->
           if check-all-local-groups st2 (graph.local-owners) scc-defs then (roots, st2)
           else (roots, add-error (hd.s) ("local recursive function in `" <> short-global-name (hd.name) <> "` must terminate (add `#[decreases(...)]` or `#[diverges]`)") st2)
     else
-      case verify-scc-terminates results st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs of
+      case verify-scc-terminates tuning results st2 ds (with-helpers helpers empty-term-env) (graph.callees) scc-defs of
         None -> if check-all-local-groups st2 (graph.local-owners) scc-defs then (roots, st2)
           else (map (\d -> (d: CoreDefinition).name) scc-defs <> roots, st2)
         Some _ -> (map (\d -> (d: CoreDefinition).name) scc-defs <> roots, st2)
@@ -1180,7 +1225,7 @@ report-redundant home indexed reach marked st = case marked of
 check-termination-and-redundant-diverges: CompileTuning -> String -> list/List Decl -> (String -> Bool) -> list/List (String, Json) -> Option TypingContext -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> (list/List (String, String), Store)
 check-termination-and-redundant-diverges tuning home ds productive docs context specs datas all-defs st =
   let imported = imported-diverging docs in
-  let skipped = skipped-decl-names ds specs in
+  let skipped = name-set (skipped-decl-names ds specs) in
   let defs = filter-runtime-defs skipped all-defs in
   let names = map (\d -> (d: CoreDefinition).name) defs in
   let indexed = core-def-index defs in
@@ -1293,7 +1338,7 @@ report-undeclared-in home ds marked reach fwd outside defs st = case defs of
       let through = concat-all (map (\callee -> " `" <> short-global-name callee <> "`") (filter (\callee -> reaches-divergence callee reach) (graph-neighbors fwd (d.name)) <> outside-refs (d.name) outside)) in
       add-error (d.s) ("`" <> short <> "` in `" <> owner <> "` may diverge through" <> through <> " but is not marked `#[diverges]` (denied by `deny(undeclared-diverges)`)") next
 
-filter-runtime-defs: list/List String -> list/List CoreDefinition -> list/List CoreDefinition
+filter-runtime-defs: HashMap String () -> list/List CoreDefinition -> list/List CoreDefinition
 filter-runtime-defs skipped defs = case defs of
   [] -> []
   d : rest ->

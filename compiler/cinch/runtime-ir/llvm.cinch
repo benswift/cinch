@@ -1236,15 +1236,23 @@ is-source-dict-name: String -> Bool
 is-source-dict-name name =
   let bs = to-bytes name in
   len bs > 2 && get bs 0 == 109 && get bs 1 == 46
-library-monomorphic-instance: CoreInstance -> Bool
-library-monomorphic-instance inst =
+instance-field-dict-supported: RuntimeContext -> CoreDictionaryField -> Bool
+instance-field-dict-supported ctx field =
+  let ty = scheme-body (field.field-definition.scheme) in
+  not (wide-type ctx (final-result ty))
+    && not (wide-type ctx ty)
+    && not (is-value-type ctx ty)
+library-monomorphic-instance: ProgramInfo -> CoreInstance -> Bool
+library-monomorphic-instance info inst =
   is-source-dict-name (inst.name)
     && repr-param-count (scheme-params (inst.scheme)) == 0
     && list-null (scheme-requirements (inst.scheme))
+    && (let ctx = RuntimeContext info [] [] empty-queue NoInline in
+        all (instance-field-dict-supported ctx) (inst.fields))
 is-published-monomorphic-dict: ProgramInfo -> String -> list/List Nat -> Bool
 is-published-monomorphic-dict info name classes = case classes of
   [] -> (case instance-named name (info.instances) of
-    Some inst -> library-monomorphic-instance inst
+    Some inst -> library-monomorphic-instance info inst
     None -> False)
   other -> False
 data-inline-tags-only: Writer -> UType -> Bool

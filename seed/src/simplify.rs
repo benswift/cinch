@@ -11124,6 +11124,8 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
     if ctor_call_sites.is_empty() {
         return false;
     }
+    // A worker with word parameters cannot stand in for an aggregate ABI.
+    let non_word = |class: &Class| matches!(class, Class::Wide | Class::Val { .. });
     let mut candidates: Vec<Candidate> = Vec::new();
     for (idx, f) in program.fns.iter().enumerate() {
         if f.prim.is_some()
@@ -11132,8 +11134,8 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
             || program.main.as_ref() == Some(&f.id)
             || f.id.symbol().matches("#ww").count() >= 2
             || f.repr.params.len() != f.arity()
-            || f.repr.params.contains(&Class::Wide)
-            || f.repr.result == Some(Class::Wide)
+            || f.repr.params.iter().any(non_word)
+            || f.repr.result.as_ref().is_some_and(non_word)
         {
             continue;
         }
@@ -11151,7 +11153,7 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
         }
         let CPat::Con { tag, fields, classes } = &alts[0].pat else { continue };
         let k = fields.len();
-        if k == 0 || k > 3 || classes.len() != k || classes.contains(&Class::Wide) {
+        if k == 0 || k > 3 || classes.len() != k || classes.iter().any(non_word) {
             continue;
         }
         if f.arity() - 1 + k > 8 {

@@ -28,7 +28,8 @@ import data/nat (to-int)
 import text/lex/token (Span)
 
 export native-expansion, native-expansion-partition, native-proof-expansion-partition,
-  native-root-requested, native-declaration-names
+  native-root-requested, native-declaration-names, decl-mutator-roots,
+  prepared-native-root-requested
 export native-mutation-targets, native-definition-roots, native-mutation-definition-roots
 export native-core-demands, native-machine-core-demands
 export native-materialized-type-contracts
@@ -84,10 +85,34 @@ marked-roots used declarations = case declarations of
   other : rest -> marked-roots used rest
 binding-roots: (String -> Bool) -> Json -> list/List String
 binding-roots used rows = case rows of
-  JArr row rest -> (case (field "identity" row, field "mutator" row) of
-    (JStr identity, JBool True) -> let name = interface-global identity in if used name then [name] else []
-    other -> []) <> binding-roots used rest
+  JArr row rest ->
+    let more = binding-roots used rest in
+    (case field "mutator" row of
+      JBool True -> (case field "identity" row of
+        JStr identity -> let name = interface-global identity in if used name then name : more else more
+        other -> more)
+      other -> more)
   other -> []
+binding-mutator-roots: Json -> list/List String -> list/List String
+binding-mutator-roots rows acc = case rows of
+  JArr row rest ->
+    let next = (case field "mutator" row of
+          JBool True -> (case field "identity" row of
+            JStr identity -> interface-global identity : acc
+            other -> acc)
+          other -> acc)
+    in binding-mutator-roots rest next
+  other -> acc
+decl-mutator-roots: Decl -> (list/List String, Bool)
+decl-mutator-roots declaration = case declaration of
+  DMutateAttr _ name (Ok (MkMutateAttrSpec MutatePluginKind [])) -> ([name], False)
+  DInterface _ _ _ doc -> (binding-mutator-roots (native-source-bindings doc) [], False)
+  DInstance _ _ _ _ subject _ -> ([], sample-target subject)
+  DForeign _ "import" "ccall" "cinch.compiler.core-value" name _ -> ([name], False)
+  _ -> ([], False)
+prepared-native-root-requested: (String -> Bool) -> list/List String -> Bool -> Bool
+prepared-native-root-requested used roots has-sample =
+  has-sample || any used property-functions || any used roots
 sample-target: TypeExpr -> Bool
 sample-target subject = case subject of
   TName sp name -> canonical name == "effect/test/property.Sample"

@@ -205,7 +205,23 @@ pub fn build_with_compiler(ctx: &BootstrapContext, output: &Path, cargo_target: 
     let entry = library.join("CinchBaseObject.cinch");
     let entry_bytes = bootstrap_objects::artifact_entry_for_roots(&roots_doc, &base_mods, &compiler_sources);
     fs::write(&entry, &entry_bytes).map_err(|e| e.to_string())?;
-    execute(vec![arg(&output.join("cinch")), "emit-object".into(), arg(&entry), "--object-roots".into(), arg(&roots), "--interface-package-only".into(), "--interface-package-private".into(), "CinchBaseObject".into(), "--opt-level".into(), "2".into(), "-o".into(), arg(&output.join("library.o"))], &library, &output.join("object-build.log"), &emit_environment)?;
+    emit_environment.entry("CINCH_CLANG".into()).or_insert_with(|| arg(&ctx.shard_ir_wrapper()));
+    emit_environment.entry("CINCH_CLANG_REAL".into()).or_insert_with(|| {
+        std::env::var("CINCH_CLANG")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| sys::which("clang").map(|p| p.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "clang".into())
+    });
+    emit_environment
+        .entry("CINCH_BOOTSTRAP_JOBS".into())
+        .or_insert_with(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).to_string());
+    emit_environment.insert("CINCH_SHARD_ARCHIVE".into(), "1".into());
+    // Keep portable prebuilt `library.a` members as standard native `.o` files so GNU ld,
+    // lld, ld64, debug (-O0/-O1), release (-O2), and external test linkers all accept it
+    // without requiring `-flto=thin`. ThinLTO release builds still link native archives cleanly.
+    emit_environment.insert("CINCH_THINLTO".into(), "0".into());
+    execute(vec![arg(&output.join("cinch")), "emit-object".into(), arg(&entry), "--object-roots".into(), arg(&roots), "--interface-package-only".into(), "--interface-package-private".into(), "CinchBaseObject".into(), "--opt-level".into(), "2".into(), "-o".into(), arg(&output.join("library.a"))], &library, &output.join("object-build.log"), &emit_environment)?;
     let current = ctx.override_seed_sources.clone().map(Ok).unwrap_or_else(|| ctx.seed_sources(&ctx.root))?;
     if bootstrap::source_hash(&current) != source_hash { return Err("compiler/base sources changed during the artifact build".into()); }
     let metadata = bootstrap_objects::packed_provider_metadata(&output.join("library.cpk"), &package)?;
@@ -213,7 +229,7 @@ pub fn build_with_compiler(ctx: &BootstrapContext, output: &Path, cargo_target: 
     let runtime_authority = crate::runtime_build::build_native_runtime(
         &ctx.root, &runtime_sources, &metadata, &output.join("libcinchruntime.a"),
     )?;
-    let mut retained: BTreeSet<String> = ["cinch", "libcinchruntime.a", "library.o", "library.ll", "library.cpk", "base/package.toml", "roots.json", "library/CinchBaseObject.cinch", "compiler-build.log", "runtime-build.log", "object-build.log"].into_iter().map(str::to_owned).collect();
+    let mut retained: BTreeSet<String> = ["cinch", "libcinchruntime.a", "library.a", "library.ll", "library.cpk", "base/package.toml", "roots.json", "library/CinchBaseObject.cinch", "compiler-build.log", "runtime-build.log", "object-build.log"].into_iter().map(str::to_owned).collect();
     for row in sources.values() { retained.insert(row.get_str("path").unwrap().into()); }
     let mut artifacts = BTreeMap::new(); for name in retained { artifacts.insert(name.clone(), hash(&output.join(name))?); }
     let receipt = json::obj([("schema", Json::Int(1)), ("kind", Json::Str("current-base-artifact".into())), ("host", ctx.host.clone()), ("target", metadata.get("target").cloned().ok_or("metadata has no target")?), ("runtime_abi", metadata.get("runtime_abi").cloned().ok_or("metadata has no runtime ABI")?), ("producer", json::obj([("compiler_sha256", artifacts["cinch"].clone()), ("source_sha256", Json::Str(source_hash.clone())), ("mode", Json::Str("fresh-embedded".into())), ("commands", Json::Array(commands)), ("builder_script_sha256", Json::Str(sha256::digest(include_bytes!("base_artifact.rs"))))])), ("runtime", json::obj([("runtime_abi", metadata.get("runtime_abi").unwrap().clone()), ("sha256", artifacts["libcinchruntime.a"].clone()), ("source_sha256", Json::Str(bootstrap::source_hash(&runtime_sources)))])), ("sources", Json::Object(sources.clone())), ("artifacts", Json::Object(artifacts))]);

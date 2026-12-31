@@ -136,7 +136,7 @@ import cinch/index
 import cinch/math-tactics
 import cinch/nominal (
   GlobalSymbol, global-data-core-cons, global-data-core-list, global-data-core-nil,
-  global-data-string-length
+  global-data-string-length, interface-global, raw-interface-global
 )
 import cinch/promote (
   PValList, PromotedFn, is-promoted-fn-name, strip-promoted-fn-name
@@ -163,14 +163,14 @@ import cinch/type/subst (
   typed-index-admissible, typed-index-carrier, valid-type
 )
 import cinch/type/syntax (
-  BufferLength, KProp, KType, Kind, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd,
+  BufferLength, KFun, KProp, KType, Kind, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd,
   UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall,
   UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote,
   UIndexStringLength, UIndexStructural, UIndexTuple, UPi, UProofFun, UPropAnd, UPropAscii,
   UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative,
   UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered,
   UPropPositive, UQual, URefine, URequire, URigid, URow, UTuple, UType, UUsageArrow, UsageZero,
-  WordToNat, index-measure-name, index-of-type, integer-carrier, integer-literal-valid,
+  WordToNat, index-measure-name, index-of-type, integer-bounds, integer-carrier, integer-literal-valid,
   nonzero-decimal, normalize-index, promoted-ctor-name, type-text, value-kind
 )
 import data/hash-map as hash-map
@@ -609,10 +609,36 @@ float-builtin-condition: ProofScope -> list/List Proposition -> CoreTerm -> Opti
 float-builtin-condition gamma facts term = case scoped-core-wrapper-call gamma facts term of
   Some actual -> float-primitive-builtin-condition gamma facts actual
   None -> float-primitive-builtin-condition gamma facts term
+method-comparison: ProofScope -> CoreTerm -> CoreTerm -> CoreTerm -> Option Comparison
+method-comparison gamma method first second = case scoped-numeric-method-comparison gamma method first second of
+  Some relation -> Some relation
+  None -> if same-integer-carrier (core-type first) (core-type second)
+    then machine-method-comparison gamma method (core-type first) else None
+
+-- Some machine widths have no TotalFunction encoding. Only accept their
+-- canonical imported dictionaries, with the exact class layout and type.
+-- A checked implementation always takes precedence over this fallback.
+machine-method-comparison: ProofScope -> CoreTerm -> UType -> Option Comparison
+machine-method-comparison gamma method carrier = case (method, carrier) of
+  (CMethod _ ty name owner slot [actual] [CEInstance _ factory dict [] (CEArgumentsEnd _)], UCon word KType) ->
+    (case (integer-bounds carrier, raw-interface-global name, selected-method-body dict slot (scope-bodies gamma)) of
+      (Some _, Some selector, None) ->
+        let base = if word == "U128" || word == "I128" then "data/wide." else "data/machine."
+            matches cls prefix = owner == interface-global cls && dict == interface-global (base <> prefix <> word)
+        in if not (contract-equal actual carrier && contract-equal factory (UApp (UCon owner (KFun KType KType)) carrier)
+          && contract-equal ty (UFun carrier (UFun carrier (UCon "Bool" KType)))) then None
+        else case selector of
+          "relation/eq.Eq.==" | slot == 0 && matches "relation/eq.Eq" "Eq_" -> Some Equal
+          "relation/eq.Eq./=" | slot == 1 && matches "relation/eq.Eq" "Eq_" -> Some Unequal
+          "relation/ord.Ord.<" | slot == 0 && matches "relation/ord.Ord" "Ord_" -> Some Less
+          "relation/ord.Ord.<=" | slot == 1 && matches "relation/ord.Ord" "Ord_" -> Some AtMost
+          "relation/ord.Ord.>" | slot == 2 && matches "relation/ord.Ord" "Ord_" -> Some Greater
+          "relation/ord.Ord.>=" | slot == 3 && matches "relation/ord.Ord" "Ord_" -> Some AtLeast
+          other -> None
+      other -> None)
+  other -> None
 machine-condition: ProofScope -> list/List Proposition -> CoreTerm -> Option Proposition
-machine-condition gamma facts term = case (case term of
-    CApply _ _ (CApply _ _ (CMethod _ _ name _ _ _ [CEInstance _ _ _ [] (CEArgumentsEnd _)]) first) second -> Some ("method:" <> name, [first, second])
-    other -> core-primitive-operation gamma facts (case scoped-core-wrapper-call gamma facts term of Some actual -> actual; None -> term)) of
+machine-condition gamma facts term = case core-primitive-operation gamma facts (case scoped-core-wrapper-call gamma facts term of Some actual -> actual; None -> term) of
   Some (operation, [first, second]) | same-integer-carrier (core-type first) (core-type second) ->
     (case (machine-comparison operation (core-type first), core-arithmetic gamma facts first, core-arithmetic gamma facts second) of
       (Some relation, Some a, Some b) -> Some (PCompare relation a b)
@@ -637,7 +663,7 @@ scoped-core-condition gamma facts term = if not (bool-type (core-type term)) the
   CApply s ty (CApply partial function method first) second ->
     (case float-builtin-condition gamma facts term of
       Some fp -> Some fp
-      None -> case scoped-numeric-method-comparison gamma method first second of
+      None -> case method-comparison gamma method first second of
         Some relation -> case core-arithmetic gamma facts first of
           Some a -> case core-arithmetic gamma facts second of Some b -> Some (PCompare relation a b); None -> None
           None -> None

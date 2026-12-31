@@ -2,7 +2,8 @@ import data/list as list
 import data/string as string
 import cinch/nominal (GlobalSymbol, interface-global, global-data-core-cons, global-data-core-list, global-data-core-nil, global-data-core-option, global-data-core-some, global-data-core-none, global-data-core-ok, global-data-core-err, global-data-fromlist-fromlist, global-data-fromlist-fromlist-from-list, global-stage-code)
 import cinch/ast
-import cinch/type/syntax (Quant, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UMeta, UPi, UProofFun, UPropAnd, UPropAscii, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQual, UQCons, UQEnd, UQuals, URefine, URequire, URigid, URow, USigma, UTuple, UType, UVia, add-error, borrow-constructor-kind, cell, core-list-type, escapes, index-of-type, mapped, quants-list, quants-of, store-error-count, type-all-ids, type-text, value-kind)
+import cinch/type/syntax (Quant, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UMeta, UPi, UProofFun, UPropAnd, UPropAscii, UPropFinite, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQual, UQCons, UQEnd, UQuals, URefine, URequire, URigid, URow, USigma, UTuple, UType, UVia, add-error, borrow-constructor-kind, cell, core-list-type, escapes, has-nullary-family, index-of-type, lookup-family, mapped, quants-list, quants-of, store-error-count, type-all-ids, type-text, value-kind)
+import cinch/type/mismatch (record-field-errors)
 import cinch/type/pretty (apply-app-spine, display-type-text, enter-level, fresh-id, promoted-fn-kind, repr-type-key, restore-level, store-active-reprs)
 import cinch/type/subst (ascii-carrier, borrow-type-parts, float-carrier, fresh-meta, include-effects, instantiate-params, kind-equal, length-carrier, make-index-math, normalize, ordered-carrier, refinement-view, same-shape, store-errors, substitute-rigid-types, type-kind, typed-index-carrier, unify, union-effects)
 import cinch/type (scheme-params, MkScheme, Requirement, Scheme, arrow-shape, closure-parts, qualified-closure, clocked-later-parts, clocked-later-type, erased-value-arrow, finish-numbers, generalize-application-with, later-parts, later-type, lazy-parts, lazy-type, make-same-type, make-sing-type, mono, open-pi, open-qualified, open-scheme, open-sigma, pending-comparison, pending-container, record-closed-quote-origin, scheme-body, scheme-requirements, scheme-runtime-arity, sing-type-parts, store-collect-goals, store-current-decl, store-intrinsic-origins, store-raw-goals, store-with-goals, substitute-bound, thunk-parts, thunk-type, uquals-list, with-active-reprs)
@@ -33,7 +34,7 @@ import algebra/semigroup
 import data/hash-map as hash-map
 import cinch/mutation-core (MutationSymbols, reflected-core, closed-mutation-code)
 import cinch/closed-mutation (quotation-key, quotation-handle, quotation-source-present)
-import cinch/elaboration (CheckedBinding, ConstructorFamilies, MkCheckedBinding, MkErasedBinding, MkGivenBinding, MkLocalBinding, MkMemoBinding, MkProofDefinition, MkSyntaxBinding, MkValueBinding, checked-name, checked-role, checked-scheme, lookup-binding, mutation-global-bindings, primitive-type, same-type, source-method-symbol)
+import cinch/elaboration (CheckedBinding, ConstructorFamilies, MkCheckedBinding, MkErasedBinding, MkGivenBinding, MkLocalBinding, MkMemoBinding, MkProofDefinition, MkSyntaxBinding, MkValueBinding, checked-name, checked-role, checked-scheme, has-binding, lookup-binding, lookup-binding-scheme, lookup-memo-binding, mutation-global-bindings, primitive-type, same-type, source-method-symbol)
 import data/list (elem, map, foldr)
 import cinch/infer/context (RecordShape, TypeContext, byte-length-binding, canonical-ctor-name, checked-class-type, context-aliases, context-records, context-total-observation, expect-type, field, function-type, implicit-row-regions, index-number, inferred-forall-parameters, is-codata-carrier, latent-regions, literal-type, lookup-promoted-fn-in, math-carrier, predicate-base-carrier, proof-context, quant-locals, quantifiers-ok, record-proposition-type, region-names, region-parameters, root-name, string-length-binding)
 import cinch/infer/type-conv (desugar-elided-borrows-local, desugar-elided-borrows-nested, domains, later-or-clocked-inner, lookup-typed-field, peel-pure-index-arrow, record-storage-name, record-typed-fields, result-type, ty-contains-erased-universe)
@@ -645,9 +646,10 @@ infer-sing-eq sp classes kinds families env locals e1 e2 st =
           in case emit-sing-eq-bool sp kinds families env carrier (CCast sp carrier t1) (CCast sp carrier t2) s3 of
             (eq-term, s4) ->
               let same-ty = make-same-type nv1 nv2 in
-              let opt-con = case lookup-binding global-data-core-some env of Some _ -> global-data-core-option; None -> "m.data/core.Option" in
-              let some-sym = case lookup-binding global-data-core-some env of Some _ -> global-data-core-some; None -> "m.data/core.Some" in
-              let none-sym = case lookup-binding global-data-core-none env of Some _ -> global-data-core-none; None -> "m.data/core.None" in
+              let has-some = has-binding global-data-core-some env in
+              let opt-con = if has-some then global-data-core-option else "m.data/core.Option" in
+              let some-sym = if has-some then global-data-core-some else "m.data/core.Some" in
+              let none-sym = if has-binding global-data-core-none env then global-data-core-none else "m.data/core.None" in
               let opt-ty = UApp (UCon opt-con (KFun KType KType)) same-ty
                   refl-term = CCast sp same-ty (CUse sp (make-same-type nv1 nv1) (GlobalSymbol "Refl") "constructor" [nv1])
                   some-term = CApply sp opt-ty (CUse sp (UFun same-ty opt-ty) (GlobalSymbol some-sym) "constructor" [same-ty]) refl-term
@@ -703,10 +705,61 @@ infer-sing-args-list classes kinds families env locals args st = case args of
         (ts, cvs, all-sing, s2) -> (term : ts, (normalize s2 c, normalize s2 v) : cvs, all-sing, s2)
       None -> ([], [], False, s1)
 
+type-might-be-sing-head: Store -> UType -> Bool
+type-might-be-sing-head st ty = case ty of
+  UCon name _ -> case lookup-family name (st.type-family-map) of Some _ -> True; None -> False
+  UApp f _ -> type-might-be-sing-head st f
+  _ -> True
+
+type-might-be-sing: Store -> UType -> Bool
+type-might-be-sing st ty = case sing-type-parts ty of
+  Some _ -> True
+  None -> case thunk-parts ty of
+    Some _ -> True
+    None -> case ty of
+      UCon name _ -> has-nullary-family name (st.type-family-map)
+      UApp f _ -> type-might-be-sing-head st f
+      UFun _ _ -> False
+      UFunEff _ _ _ -> False
+      UPi _ _ _ _ _ -> False
+      UProofFun _ _ _ -> False
+      UTuple _ -> False
+      USigma _ _ _ _ -> False
+      URefine _ _ base _ -> type-might-be-sing st base
+      URequire _ body -> type-might-be-sing st body
+      UVia base _ -> type-might-be-sing st base
+      UQual _ body -> type-might-be-sing st body
+      UForall _ body -> type-might-be-sing st body
+      _ -> True
+
+expr-might-infer-sing: list/List CheckedBinding -> Store -> Expr -> Bool
+expr-might-infer-sing env st e = case e of
+  ELitInt _ _ -> False
+  ELitFloat _ _ -> False
+  ELitStr _ _ -> False
+  ELitBytes _ _ -> False
+  ELitChar _ _ -> False
+  ELitSym _ _ -> False
+  EUnit _ -> False
+  ELam _ _ _ -> False
+  EList _ _ -> False
+  EMap _ _ -> False
+  ERecord _ _ _ -> False
+  ETuple _ _ -> False
+  ERange _ _ -> False
+  EQuote _ _ -> False
+  EVar _ name -> case lookup-binding-scheme name env of
+    Some sc -> type-might-be-sing st (normalize st (scheme-body sc))
+    None -> False
+  ECon _ cname (EArgsEnd _) -> case lookup-binding-scheme cname env of
+    Some sc -> type-might-be-sing st (normalize st (scheme-body sc))
+    None -> False
+  _ -> True
+
 try-infer-sing-lifted-app: Span -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> Store -> Option (CoreTerm, Store)
 try-infer-sing-lifted-app sp classes kinds families env locals expr st =
   case application-spine expr [] of
-    (EVar at fname, [a, b]) | elem (diagnostic-member-name fname) ["+", "-", "*"] ->
+    (EVar at fname, [a, b]) | expr-might-infer-sing env st a && expr-might-infer-sing env st b && elem (diagnostic-member-name fname) ["+", "-", "*"] ->
       let op = diagnostic-member-name fname in
       (case infer-sing-args-list classes kinds families env locals [a, b] st of
         ([ta, tb], [(c1, v1), (c2, v2)], True, s1) | store-error-count s1 == store-error-count st ->
@@ -716,11 +769,12 @@ try-infer-sing-lifted-app sp classes kinds families env locals expr st =
               pval = normalize s2 (make-index-math op (normalize s2 v1) (normalize s2 v2))
           in Some (CCast sp (make-sing-type carrier pval) raw-op, s2)
         other -> None)
-    (EVar at fname, args) | not (is-nil-list args) ->
-      case lookup-binding fname env of
-        Some b | not (scheme-expects-sing (checked-scheme b)) ->
-          case lookup-promoted-fn-in kinds fname of
-            Some (canon, arity, ret-idx) | length-nat args == arity ->
+    (EVar at fname, first : rest) ->
+      let args = first : rest in
+      case lookup-promoted-fn-in kinds fname of
+        Some (canon, arity, ret-idx) | length-nat args == arity && expr-might-infer-sing env st first ->
+          case lookup-binding-scheme fname env of
+            Some sc | not (scheme-expects-sing sc) ->
               case infer-sing-args-list classes kinds families env locals args st of
                 (terms, cvs, True, s1) | store-error-count s1 == store-error-count st ->
                   case lookup-expression-value at kinds fname env s1 of
@@ -741,21 +795,23 @@ try-infer-sing-lifted-app sp classes kinds families env locals expr st =
 
 try-infer-sing-lifted-con: Span -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> String -> Expr -> Store -> Option (CoreTerm, Store)
 try-infer-sing-lifted-con sp classes kinds families env locals cname args-spine st =
-  let args = exprs-of args-spine in
-  if is-nil-list args then None
-  else case lookup-binding cname env of
-    Some b | not (scheme-expects-sing (checked-scheme b)) ->
-      case infer-sing-args-list classes kinds families env locals args st of
-        (terms, cvs, True, s1) | store-error-count s1 == store-error-count st ->
-          case lookup-expression-value sp kinds cname env s1 of
-            (ctor-term, s2) -> case apply-unwrapped-sing-args sp ctor-term terms cvs s2 of
-              (call-term, s3) ->
-                let ret-carrier = normalize s3 (core-type call-term) in
-                let arg-vals = map (\p -> case p of (_, v) -> v) cvs in
-                let pval = normalize s3 (apply-app-spine (UCon (canonical-ctor-name cname) (sing-ctor-promoted-kind arg-vals)) arg-vals) in
-                Some (CCast sp (make-sing-type ret-carrier pval) call-term, s3)
+  case exprs-of args-spine of
+    [] -> None
+    first : rest ->
+      if not (expr-might-infer-sing env st first) then None
+      else case lookup-binding-scheme cname env of
+        Some sc | not (scheme-expects-sing sc) ->
+          case infer-sing-args-list classes kinds families env locals (first : rest) st of
+            (terms, cvs, True, s1) | store-error-count s1 == store-error-count st ->
+              case lookup-expression-value sp kinds cname env s1 of
+                (ctor-term, s2) -> case apply-unwrapped-sing-args sp ctor-term terms cvs s2 of
+                  (call-term, s3) ->
+                    let ret-carrier = normalize s3 (core-type call-term) in
+                    let arg-vals = map (\p -> case p of (_, v) -> v) cvs in
+                    let pval = normalize s3 (apply-app-spine (UCon (canonical-ctor-name cname) (sing-ctor-promoted-kind arg-vals)) arg-vals) in
+                    Some (CCast sp (make-sing-type ret-carrier pval) call-term, s3)
+            other -> None
         other -> None
-    other -> None
 
 -- Resolve visible applications against the same fresh instantiation used
 -- by ordinary calls. Inferred quantifiers stay in Core but consume no @T.
@@ -772,15 +828,15 @@ visible-arguments kinds locals qs actuals args st = case args of
 visible-application: list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> list/List TypeExpr -> Store -> (CoreTerm, Store)
 visible-application classes kinds env locals head args st = case head of
   ETypeApp _ input arg -> visible-application classes kinds env locals input (arg : args) st
-  EVar sp name -> case (lookup-binding name env, lookup-expression-value sp kinds name env st) of
-    (Some binding, (term, opened)) ->
+  EVar sp name -> case (lookup-binding-scheme name env, lookup-expression-value sp kinds name env st) of
+    (Some sc, (term, opened)) ->
       let actuals = case term of
             CUse _ _ _ _ ts -> ts
             CLocal _ _ _ _ ts -> ts
             CMethod _ _ _ _ _ ts _ -> ts
             CQualifiedUse _ _ _ _ ts _ -> ts
             _ -> []
-          checked = visible-arguments kinds (value-locals env locals) (scheme-params (checked-scheme binding)) actuals args opened
+          checked = visible-arguments kinds (value-locals env locals) (scheme-params sc) actuals args opened
       in discharge-call classes sp env term checked
     (_, result) -> result
   _ -> term-error (expr-span head) "visible type arguments require a named function" st
@@ -1386,9 +1442,9 @@ infer-handle classes kinds families env locals sp body handled-by st = case infe
 -- named parameters have the same capability type.
 infer-supplied: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> Expr -> Store -> (CoreTerm, Store)
 infer-supplied classes kinds families env locals sp head fields st = case (head, record-expression-fields fields) of
-  (EVar at name, Some supplies) -> (case lookup-binding name env of
-    Some binding -> (case lookup-value at name env st of
-      (callee, opened) -> let requirements = scheme-requirements (checked-scheme binding) in
+  (EVar at name, Some supplies) -> (case lookup-binding-scheme name env of
+    Some sc -> (case lookup-value at name env st of
+      (callee, opened) -> let requirements = scheme-requirements sc in
         let apply = supply-context classes kinds families env locals sp name supplies requirements in
         (case callee of
           CQualifiedUse pos ty owner role actuals holes -> apply holes (\evidence -> CQualifiedUse pos ty owner role actuals evidence) opened
@@ -1485,8 +1541,8 @@ infer-let-binding classes kinds families env locals sp at name rest body level w
             (result, done) -> (bind-local-term at (core-type result) id name scheme (abstract-term st pairs value) result, done)
 infer-memo-demand: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> Store -> (CoreTerm, Store)
 infer-memo-demand classes kinds families env locals sp input st = case input of
-  EVar at name -> (case lookup-binding name env of
-    Some (MkMemoBinding source ty id) -> (memo-demand-term sp (normalize st ty) (CLocal at ty id source []), st)
+  EVar at name -> (case lookup-memo-binding name env of
+    Some (source, ty, id) -> (memo-demand-term sp (normalize st ty) (CLocal at ty id source []), st)
     other -> check-memo-demand classes kinds families env locals sp input st)
   other -> check-memo-demand classes kinds families env locals sp input st
 check-memo-demand: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> Store -> (CoreTerm, Store)
@@ -1991,7 +2047,7 @@ record-initializers classes kinds families env locals declared fields st = case 
     None -> (env, [], add-error (expr-span expression) "record initializer has no declared field type" st)
     Some expected | record-proposition-type expected -> record-initializers classes kinds families env locals declared rest st
     Some expected -> (case check classes kinds families env locals expression expected st of
-      (value, checked) -> (case fresh-id checked of
+      (value, checked) -> (case fresh-id (record-field-errors label st checked) of
         (id, ready) -> let name = record-local-name label in let sc = mono expected in
           (case let-binding (expr-span expression) env name sc id (ready.level) value ready of
             (binding, prepared) ->

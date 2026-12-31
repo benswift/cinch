@@ -162,7 +162,7 @@ retain-lint-inputs: List (String, String) -> Module -> Module
 retain-lint-inputs snaps m =
   let ds = module-decls m
   in if not (any late-lint ds) then m else
-    Module (m.span) (m.name) (decl-spine (m.span) (map (retain-lint-input snaps) ds))
+    Module (m.span) (m.name) (map (retain-lint-input snaps) ds)
 
 retain-lint-input: List (String, String) -> Decl -> Decl
 retain-lint-input snaps d = case d of
@@ -895,7 +895,7 @@ augment-modules has-mc fn-env store ms injected rev-mods rev-errs = case ms of
     let imp-src = imp-mc <> imp-sym in
     let (syn-decls, syn-errs) = parse-synthetic-list mname msp (imp-src <> builtin-src <> syn-srcs) [] [] in
     let extra-decls = case hash-map/lookup mname injected of Some ds -> ds; None -> [] in
-    let updated = Module msp mname (decl-spine msp (syn-decls <> rewritten-decls <> extra-decls)) in
+    let updated = Module msp mname (syn-decls <> rewritten-decls <> extra-decls) in
     augment-modules has-mc fn-env store rest injected (updated : rev-mods) (rev-errs <> eval-errs <> syn-errs)
 
 rewrite-eval-decls: MetaEvalState -> String -> List Decl -> List Decl -> List Diagnostic -> (List Decl, List Diagnostic)

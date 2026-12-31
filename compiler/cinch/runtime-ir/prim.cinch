@@ -23,7 +23,7 @@ import cinch/elaboration (scalar-intrinsic-scheme)
 import cinch/foreign
 import cinch/index
 import cinch/instance
-import cinch/layout (fixed-array-parts, pod-type-layout)
+import cinch/layout (align-up, fixed-array-parts, pod-type-layout)
 import cinch/nominal (
   global-data-core-err, global-data-core-none, global-data-core-ok, global-data-core-option,
   global-data-core-result, global-data-core-some
@@ -55,7 +55,7 @@ import cinch/runtime-ir/foreign (
   ascii-word, comparison, emit-prim-runtime-dispatcher, float-nonneg-word, float-nonzero-word,
   float-positive-word, float-pred-word, foreign-parameter-types, machine-ordering, ordered-word,
   primitive-register, primitive-registers, resolve-runtime-value-path, scalar, stack-cell-local,
-  val-array-element, value-align-up, wide-array-element, wide-parallel-refusal
+  val-array-element, wide-array-element, wide-parallel-refusal
 )
 import cinch/runtime-ir/intrinsics (
   array-argument-classes, array-borrow-mask, array-class-actuals, array-drop-classes,
@@ -1419,7 +1419,7 @@ value-primitive hooks definitions locals w sp ty op args =
       (Some (count, elem), CArgument at init-term (CArgumentsEnd end)) ->
         (case pod-type-layout word-bits datas elem of
           Some (esz, eal) ->
-            let stride = value-align-up esz eal
+            let stride = align-up esz eal
                 total = count * stride
                 alloc-sz = if total == 0 then 1 else total
             in case hooks.hook-expr definitions locals w init-term of
@@ -1439,7 +1439,7 @@ value-primitive hooks definitions locals w sp ty op args =
         (case fixed-array-parts arr-ty of
           Some (count, elem) -> (case pod-type-layout word-bits datas elem of
             Some (esz, eal) ->
-              let stride = value-align-up esz eal in
+              let stride = align-up esz eal in
               let (w1, base-ptr) = if is-borrowed then (eval-place-ptr hooks) definitions locals w arr-term
                     else (case hooks.hook-expr definitions locals w arr-term of
                       (wa, val) -> materialize-value-ptr wa arr-ty val) in
@@ -1459,7 +1459,7 @@ value-primitive hooks definitions locals w sp ty op args =
           Some (region, arr-ty) -> (case fixed-array-parts arr-ty of
             Some (count, elem) -> (case pod-type-layout word-bits datas elem of
               Some (esz, eal) ->
-                let stride = value-align-up esz eal in
+                let stride = align-up esz eal in
                 case (eval-place-ptr hooks) definitions locals w place of
                   (w1, base-ptr) -> case hooks.hook-expr definitions locals w1 idx-term of
                     (w2, idx-val) -> case hooks.hook-expr definitions locals w2 val-term of
@@ -1479,7 +1479,7 @@ value-primitive hooks definitions locals w sp ty op args =
           Some (is-mut, region, arr-ty) -> (case fixed-array-parts arr-ty of
             Some (count, elem) -> (case pod-type-layout word-bits datas elem of
               Some (esz, eal) ->
-                let stride = value-align-up esz eal in
+                let stride = align-up esz eal in
                 case (eval-place-ptr hooks) definitions locals w place of
                   (w1, base-ptr) -> case hooks.hook-expr definitions locals w1 idx-term of
                     (w2, idx-val) ->

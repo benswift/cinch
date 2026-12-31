@@ -4517,9 +4517,9 @@ pub struct FnMeta {
     /// mult)`); every unlisted parameter behaves as `%many`. Driving
     /// never duplicates or drops these (section 3, linear values).
     pub linear: Vec<(usize, crate::types::Mult)>,
-    /// Owned `Obj` parameters whose type is statically non-`Copy` with `%1`/`%aff`
-    /// usage: any non-nullary heap block passed here is guaranteed uniquely owned
-    /// (`rc == 1`), enabling branchless `Release` and unconditional `Reuse`.
+    /// Parameters whose source type is non-`Copy` with `%1`/`%aff` usage.
+    /// Lowering can retain temporary aliases, so branchless release also
+    /// requires the post-RC call-site proof in `rc::prove_uniqueness`.
     pub unique_params: Vec<usize>,
     /// Parameters whose type is a closed uniform nullary-only `data` enum
     /// (every inhabitant is an immortal static block, so dup/drop are no-ops).
@@ -9739,7 +9739,7 @@ struct Driver<'a> {
     instances: &'a [InstanceDef],
     imported_units: &'a std::collections::BTreeMap<String, ImportedUnitAbi>,
     imported_dictionaries: &'a std::collections::BTreeMap<String, ImportedDictionaryAbi>,
-    rules: &'a [RewriteRule],
+    rules: &'a [(&'a RewriteRule, std::collections::HashSet<LocalId>)],
     rule_tree: &'a crate::discr_tree::DiscrTree,
     rule_interner: &'a mut crate::meta_eval::TwoTierInterner,
     active_guards: Vec<ActiveGuard>,
@@ -10277,7 +10277,7 @@ impl<'a> Driver<'a> {
     /// and its barriers hold; the template's weights replace the target's
     /// entirely (attribute annotations specification section 2.4).
     fn try_rules(&mut self, e: &mut Core) -> bool {
-        let rules: &'a [RewriteRule] = self.rules;
+        let rules = self.rules;
         if rules.is_empty() {
             return false;
         }
@@ -10285,14 +10285,12 @@ impl<'a> Driver<'a> {
         let qkeys = crate::discr_tree::flatten_core(e, &empty_holes, self.rule_interner);
         let candidates = self.rule_tree.query(&qkeys);
         for cand_id in candidates {
-            let Some(rule) = rules.get(cand_id as usize) else {
+            let Some(&(rule, ref holes)) = rules.get(cand_id as usize) else {
                 continue;
             };
-            let holes: std::collections::HashSet<LocalId> =
-                rule.holes.iter().copied().collect();
             let mut binds: HashMap<LocalId, Core> = HashMap::new();
             let mut cb: Vec<Option<Class>> = Vec::new();
-            if !match_pat(&rule.pattern, &holes, e, &mut binds, &mut cb) {
+            if !match_pat(&rule.pattern, holes, e, &mut binds, &mut cb) {
                 continue;
             }
             if self.fuel_left == 0 {
@@ -10331,7 +10329,7 @@ impl<'a> Driver<'a> {
             // pattern met; a parameter the pattern does not mention has no
             // word in the residual's space and stays uncounted.
             let cv: Vec<Class> = cb.iter().map(|c| c.unwrap_or(Class::Raw)).collect();
-            let inst = instantiate(&rule.template, &holes, &binds, &mut next, &cv);
+            let inst = instantiate(&rule.template, holes, &binds, &mut next, &cv);
             self.fresh = next.max(self.fresh);
             *e = inst;
             self.changed = true;
@@ -11519,12 +11517,14 @@ pub(crate) fn optimize_with_projection_owned(mut program: Program, profile: &Tar
     };
     program.checked_builtin_constructors = Some(checked_builtin_constructors);
     let mut rule_interner = crate::meta_eval::TwoTierInterner::new();
+    let mut rules = Vec::with_capacity(program.rewrites.len());
     let rule_tree = {
         let mut b = crate::discr_tree::DiscrTreeBuilder::new();
         for (idx, r) in program.rewrites.iter().enumerate() {
             let holes: std::collections::HashSet<LocalId> = r.holes.iter().copied().collect();
             let keys = crate::discr_tree::flatten_core(&r.pattern, &holes, &mut rule_interner);
             b.insert(&keys, idx as u32);
+            rules.push((r, holes));
         }
         b.freeze()
     };
@@ -11548,7 +11548,7 @@ pub(crate) fn optimize_with_projection_owned(mut program: Program, profile: &Tar
                 instances: &program.instances,
                 imported_units: &program.imported_units,
                 imported_dictionaries: &program.imported_dictionaries,
-                rules: &program.rewrites,
+                rules: &rules,
                 rule_tree: &rule_tree,
                 rule_interner: &mut rule_interner,
                 active_guards: Vec::new(),

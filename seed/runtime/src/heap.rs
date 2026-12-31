@@ -148,6 +148,20 @@ impl<'a> Counter<'a> {
     }
 }
 
+/// Allocation assertions on one thread must exclude concurrent test traffic.
+#[cfg(test)]
+pub(crate) fn local_blocks_allocated() -> u64 {
+    small::local().expect("test thread heap").tally.blocks.load(Relaxed)
+}
+
+/// Net live header blocks (`header_blocks - freed`) on the calling thread's
+/// small heap, excluding concurrent test traffic on other threads.
+#[cfg(test)]
+pub(crate) fn local_live_blocks() -> i64 {
+    let t = &small::local().expect("test thread heap").tally;
+    t.header_blocks.load(Relaxed).wrapping_sub(t.freed.load(Relaxed)) as i64
+}
+
 /// The sum of one counter over every tally.
 fn total(field: fn(&Tally) -> &AtomicU64) -> u64 {
     small::heaps().fold(field(&UNHOMED).load(Relaxed), |n, h| n.wrapping_add(field(&h.tally).load(Relaxed)))
@@ -522,11 +536,13 @@ pub(crate) fn track_lifetimes(enabled: bool) {
     }
 }
 
-/// Whether generated code may pop directly from `CINCH_FAST_SOLE_HEAP_V2`:
-/// requires zero active slow hooks, `MODE == BATCHED`, and no
-/// `CINCH_ALLOC_STATS`, `CINCH_LEAK_CHECK`, `CINCH_RC_DEBUG`, or explicit
-/// `CINCH_HEAP_LIMIT`.
-pub(crate) fn inline_alloc_allowed() -> bool {
+/// Whether per-thread TLS inline allocation (`CINCH_TLS_FAST_HEAP` +
+/// `CINCH_FAST_ALLOC_ENABLED`) is permitted: requires zero active slow hooks,
+/// `MODE == BATCHED`, and no `CINCH_ALLOC_STATS`, `CINCH_LEAK_CHECK`,
+/// `CINCH_RC_DEBUG`, or explicit `CINCH_HEAP_LIMIT`. Arena entry/exit is
+/// tracked per-thread by nulling/restoring `CINCH_TLS_FAST_HEAP` locally in
+/// `arena::replace_current`, so other threads remain unaffected.
+pub(crate) fn tls_inline_alloc_allowed() -> bool {
     if SLOW_ALLOC_HOOKS.load(Relaxed) != 0 {
         return false;
     }
@@ -539,6 +555,12 @@ pub(crate) fn inline_alloc_allowed() -> bool {
         let _ = MODE.compare_exchange(UNREAD, BATCHED, Relaxed, Relaxed);
     }
     MODE.load(Relaxed) == BATCHED
+}
+
+/// Whether generated code may pop directly from `CINCH_FAST_SOLE_HEAP_V2`:
+/// requires [`tls_inline_alloc_allowed`] and no active process-wide arena.
+pub(crate) fn inline_alloc_allowed() -> bool {
+    !crate::arena::is_active() && tls_inline_alloc_allowed()
 }
 
 #[inline(always)]
@@ -574,6 +596,9 @@ pub(crate) unsafe fn alloc_block_fast_small(total: usize, header: u64) -> Option
         return None;
     }
     let local = small::local()?;
+    if local.in_arena.get() {
+        return None;
+    }
     let class = small::class_of(total, 8)?;
     let base = unsafe { local.alloc(class) };
     if base.is_null() {
@@ -801,12 +826,28 @@ pub(crate) unsafe fn free_raw_system(ptr: *mut u8, layout: Layout) {
 ///
 /// `base` is the start of a live block [`alloc_block`] returned, not
 /// used again.
+#[inline]
+pub(crate) fn finish_release_batch(local: Option<&Heap>, blocks: u64, bytes: usize) {
+    if blocks != 0 {
+        Counter::of(local).add(|t| &t.freed, blocks);
+        #[cfg(test)]
+        THREAD_FREED.with(|c| c.set(c.get() + blocks));
+    }
+    if bytes != 0 {
+        discharge(local, bytes);
+    }
+}
+
 #[inline(always)]
-pub(crate) unsafe fn try_free_small_fast(local: Option<&Heap>, base: *mut u8) -> bool {
+pub(crate) unsafe fn try_free_small_fast(
+    local: Option<&Heap>,
+    base: *mut u8,
+    batch: Option<&mut small::RemoteBatch>,
+) -> bool {
     if fast_free_enabled() && small::owns(base) {
         count_freed(local);
         discharge(local, unsafe { small::block_size(base) });
-        unsafe { small::free(base, local) };
+        unsafe { small::free_in_batch(base, local, batch) };
         true
     } else {
         false

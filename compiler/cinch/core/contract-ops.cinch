@@ -23,7 +23,7 @@ import cinch/guarded
 import cinch/index
 import cinch/math-tactics
 import cinch/nominal (GlobalSymbol)
-import cinch/nominal (global-data-core-cons, global-data-core-nil)
+import cinch/nominal (global-data-core-cons, global-data-core-nil, interface-global)
 import cinch/proof
 import cinch/simp
 import cinch/soa/index (nat-to-u64-clamped)
@@ -605,14 +605,29 @@ core-bv-instructions little lines registers = case lines of
     Some (output, value) -> if bool/not (string-starts-with "%" output) || core-bv-register-present output registers then None else core-bv-instructions little rest ((output, value) : registers)
     None -> None
   [] -> None
-core-bv-constructor: String -> list/List CoreData -> Option CoreConstructor
-core-bv-constructor name declarations = case declarations of
+core-bv-constructor-encoded: String -> String -> list/List CoreData -> Option CoreConstructor
+core-bv-constructor-encoded name encoded-i declarations = case declarations of
   [] -> None
-  declaration : rest -> case core-bv-find-constructor name (core-data-constructors declaration) of Some constructor -> Some constructor; None -> core-bv-constructor name rest
+  declaration : rest -> case core-bv-find-constructor-encoded name encoded-i (core-data-constructors declaration) of
+    Some constructor -> Some constructor
+    None -> core-bv-constructor-encoded name encoded-i rest
+core-bv-constructor: String -> list/List CoreData -> Option CoreConstructor
+core-bv-constructor name declarations =
+  core-bv-constructor-encoded name (interface-global name) declarations
+core-bv-constructor-matches: String -> String -> CoreConstructor -> Bool
+core-bv-constructor-matches name encoded-i first =
+  let c = first.constructor-name in
+  if name == c || encoded-i == c then True
+  else if string-starts-with "i." c then False
+  else if string-starts-with "m." c || string-starts-with "b." c || string-starts-with "#" c || c == "main" then
+    case export-global c of Ok pub -> name == pub; Err _ -> False
+  else False
+core-bv-find-constructor-encoded: String -> String -> list/List CoreConstructor -> Option CoreConstructor
+core-bv-find-constructor-encoded name encoded-i constructors =
+  find (core-bv-constructor-matches name encoded-i) constructors
 core-bv-find-constructor: String -> list/List CoreConstructor -> Option CoreConstructor
-core-bv-find-constructor name constructors = find (\first ->
-  name == first.constructor-name
-    || (case export-global (first.constructor-name) of Ok pub -> name == pub; Err _ -> False)) constructors
+core-bv-find-constructor name constructors =
+  core-bv-find-constructor-encoded name (interface-global name) constructors
 core-bv-constructor-authorized: TotalCoreSources -> String -> UType -> list/List UType -> Bool
 core-bv-constructor-authorized sources name function actuals =
   if (name == "True" || name == "False") && bool-type function then (case actuals of [] -> True; other -> False) else
@@ -845,9 +860,19 @@ imported-machine-bin-op short =
   else if string-starts-with "wrapping-mul-" short then Some ("mul", string-drop 13 short)
   else None
 
+maybe-machine-symbol: String -> Bool
+maybe-machine-symbol sym =
+  string-starts-with "i.data$2fmachine$2e" sym
+    || string-starts-with "i.prim$2fmachine$2e" sym
+    || string-starts-with "m.data$2fmachine." sym
+    || string-starts-with "m.prim$2fmachine." sym
+    || string-starts-with "data/machine." sym
+    || string-starts-with "prim/machine." sym
+
 imported-machine-primitive-operation: String -> UType -> list/List CoreTerm -> Option (String, list/List CoreTerm)
 imported-machine-primitive-operation symbol result-ty arguments =
-  case export-global symbol of
+  if bool/not (maybe-machine-symbol symbol) then None
+  else case export-global symbol of
     Err _ -> None
     Ok pub ->
       if bool/not (string-starts-with "data/machine." pub || string-starts-with "prim/machine." pub) then None

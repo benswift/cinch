@@ -4,8 +4,9 @@ import cinch/ast (
   module-name-index, strip-test-declarations
 )
 import cinch/check (
-  check-and-retain, check-and-retain-with-interfaces-tuned, prepare-admitted-check-cached,
-  prepare-admitted-check-dynamic
+  PendingCheck, check-and-retain, check-and-retain-with-interfaces-tuned, finish-pending-check,
+  pending-check-ready, pending-speculative-inputs, prepare-admitted-check-cached,
+  prepare-admitted-check-dynamic, prepare-admitted-check-split-cached
 )
 import cinch/contracts (interface-fixity-headers, interface-headers)
 import cinch/core-body (dense-claims-verified)
@@ -17,7 +18,7 @@ import cinch/elaboration (
   elaboration-class-context, elaboration-core, elaboration-instances, elaboration-proof-todos,
   elaboration-redundant-patterns, elaboration-repr-sites
 )
-import cinch/elaboration (CheckedProgram, with-generated)
+import cinch/elaboration (CheckedProgram, SpeculativeLowerInputs, with-generated)
 import cinch/epoch (compiler-epoch)
 import cinch/export (
   attach-specialization-sites, build-generated-manifest-hashed, checked-primitive-rows,
@@ -120,8 +121,9 @@ export after-check-artifacts-tuned, after-check-tuned, after-emit, after-object-
 export after-object-client-tuned, after-parse-tuned, after-parse-with-tuned, after-resolve-tuned
 export arena-first-chunk, arena-leave, arena-new, build-manifest-path, capability-array,
   check-expanded-source
-export prepare-object-client-cached, prepare-object-client, check-expanded-source-raw,
-  check-object-client-tuned, check-object-client-using, check-object-source
+export PendingObjectCheck, finish-pending-object-check, pending-object-speculative-inputs,
+  prepare-object-client-cached, prepare-object-client-split-cached, prepare-object-client,
+  check-expanded-source-raw, check-object-client-tuned, check-object-client-using, check-object-source
 export check-source-phase, check-source-phase-tuned, check-source-using,
   checked-admitted-source-tuned
 export checked-object-bytes, checked-overlay-source, checked-source
@@ -1144,6 +1146,50 @@ check-object-client-using profile interfaces check source program = case object-
   None -> case check-object-source profile interfaces check source program of
     Err errors -> Err (render-source-diagnostics source errors)
     Ok result -> Ok result
+data PendingObjectCheck
+  | PendingObjectReady: Result String CheckedProgram -> PendingObjectCheck
+  | PendingObjectStage2: TargetProfile -> Program -> Program -> list/List (String, list/List String) -> PendingCheck -> PendingObjectCheck
+pending-object-speculative-inputs: PendingObjectCheck -> Option SpeculativeLowerInputs
+pending-object-speculative-inputs pending = case pending of
+  PendingObjectReady _ -> None
+  PendingObjectStage2 _ _ _ _ check -> pending-speculative-inputs check
+finish-pending-object-check: PendingObjectCheck -> Result (list/List Diagnostic) (Result String CheckedProgram)
+finish-pending-object-check pending = case pending of
+  PendingObjectReady res -> Ok res
+  PendingObjectStage2 profile program expanded generated check ->
+    let res = case finish-pending-check check of
+          Err errs -> Err errs
+          Ok checked -> case target-literal-errors (profile.word-size) (checked.elaboration) of
+            [] -> check-runtime-entry checked
+            errs -> Err errs in
+    case res of
+      Err errs -> Err (explain-expansion-errors expanded errs)
+      Ok checked -> case run-resolution-lints program (elaboration-core (checked.elaboration)) of
+        [] -> Ok (Ok (with-generated generated checked))
+        errs -> Err errs
+prepare-object-client-split-cached: ResolutionCache -> ContractCache -> CompileTuning -> TargetProfile -> ValidatedInterfaces -> (Bytes -> Program -> Result String CheckedProgram, Bytes -> Program -> PendingObjectCheck)
+prepare-object-client-split-cached scopes cache tuning profile checked =
+  let ptuning = profile-tuning profile tuning
+      interfaces = checked.interfaces-members
+      admitted = canonical-interface-validation checked
+      resolve = prepare-admitted-resolution-with scopes admitted
+      (full-check, stage1-check) = case admitted of
+        Ok canonical -> prepare-admitted-check-split-cached cache canonical
+        Err _ -> let fb = \t _ p -> check-and-retain-with-interfaces-tuned t interfaces p in (fb, \t _ p -> pending-check-ready (fb t False p))
+      full-src = \overlays program ->
+        let stage-resolve = \input -> case resolve input overlays of (resolved, errors, _) -> (resolved, errors) in
+        check-expanded-source interfaces stage-resolve (\expanded -> case resolve expanded overlays of (resolved, errors, retained) -> retain-resolved-source profile (full-check ptuning retained) (resolved, errors)) program
+      recheck = \source program -> check-object-client-using profile interfaces full-src source program
+      start = \source program -> case object-source-conflict (program.modules) interfaces of
+        Some name -> PendingObjectReady (Err ("bootstrap.object: module " <> name <> " is already supplied by the library object; rebuild the library to change it"))
+        None -> if has-signature-overlay (program.modules) || has-any-compile-fail-or-mutation-attr program then PendingObjectReady (recheck source program)
+          else let stage-resolve = \input -> case resolve input [] of (resolved, errors, _) -> (resolved, errors) in
+            case expand-stages-with-report check-and-retain stage-resolve (\_ -> interface-headers interfaces) program of
+              Err errs -> PendingObjectReady (Err (render-source-diagnostics source errs))
+              Ok (expanded, generated) -> case resolve expanded [] of
+                (resolved, [], retained) -> PendingObjectStage2 profile program expanded generated (stage1-check ptuning retained resolved)
+                (_, errs, _) -> PendingObjectReady (Err (render-source-diagnostics source (explain-expansion-errors expanded errs)))
+  in (recheck, start)
 
 compile-source-interfaces-tuned: CompileTuning -> TargetProfile -> list/List LoadedInterface -> String -> Path -> [IO] Int
 compile-source-interfaces-tuned tuning profile interfaces source prefix =

@@ -15,7 +15,6 @@ import cinch/nominal (
 import cinch/nominal (GlobalSymbol)
 import cinch/report (Diagnostic)
 import cinch/soa/index (nat-to-u64-clamped)
-import cinch/soa/table (index-by, index-by-into)
 import data/array as array
 import data/bool as bool
 import data/hash-map (HashMap, empty, to-list)
@@ -190,11 +189,11 @@ data Visible = {
   abstracts: HashMap String (String, String),
 }
 binding-index: list/List Binding -> HashMap String Binding
-binding-index = index-by (\(Binding n _ _) -> n)
+binding-index = foldr (\b acc -> hash-map/insert-str (b: Binding).name b acc) empty
 
 visible-lookup: String -> Visible -> Option Binding
 visible-lookup name entries = case entries of
-  Visible (LexicalScope origin captured order index bindings) homes caller scopes abstracts -> hash-map/lookup name index
+  Visible (LexicalScope origin captured order index bindings) homes caller scopes abstracts -> hash-map/lookup-str name index
 
 visible-order: Visible -> list/List Binding
 visible-order entries = case entries of Visible (LexicalScope origin captured order index bindings) homes caller scopes abstracts -> order
@@ -302,11 +301,11 @@ collect-own-bindings home ds acc = case ds of
 
 add-declared: String -> String -> (() -> String) -> BindingRows -> BindingRows
 add-declared label owner symbol entries = case entries of
-  BindingRows rows index -> case hash-map/lookup label index of
+  BindingRows rows index -> case hash-map/lookup-str label index of
     Some binding -> entries
     None ->
       let binding = declared-binding owner label (symbol ()) in
-      BindingRows (binding : rows) (hash-map/insert label binding index)
+      BindingRows (binding : rows) (hash-map/insert-str label binding index)
 add-macro: String -> String -> BindingRows -> BindingRows
 add-macro home name entries = add-declared name home (\unit -> "#macro." <> name) entries
 macro-binding: Binding -> Bool
@@ -578,10 +577,12 @@ filter-implicit-ctors xs ambig taken seen = case xs of
     else filter-implicit-ctors rest ambig taken seen
 
 unambiguous-implicit-ctors: list/List Binding -> list/List Binding -> list/List Binding -> list/List Binding
-unambiguous-implicit-ctors declared bare raw =
-  let ambig = count-distinct-ctor-symbols raw empty empty
-      taken = binding-index (declared <> bare)
-  in filter-implicit-ctors raw ambig taken empty
+unambiguous-implicit-ctors declared bare raw = case raw of
+  [] -> []
+  _ ->
+    let ambig = count-distinct-ctor-symbols raw empty empty
+        taken = binding-index (declared <> bare)
+    in filter-implicit-ctors raw ambig taken empty
 
 select-members: Span -> String -> list/List (String, Option String) -> HashMap String Binding -> HashMap String Scoped -> (list/List Binding, list/List Diagnostic)
 select-members sp path members surface done = case members of
@@ -994,17 +995,25 @@ module-visibility m done base checked =
   in (declared, visible, views, errors <> clashes <> qualified-duplicates (m.span) qualified empty)
 
 hide-mutation-selectors: list/List Decl -> list/List Binding -> list/List Binding
-hide-mutation-selectors body bindings = list/filter (\b -> case b of Binding name owner (GlobalId _ _ (GlobalSymbol symbol)) -> bool/not (mutation-selector-symbol symbol body || opaque-data-ctor-symbol symbol body)) bindings
+hide-mutation-selectors body bindings = case bindings of
+  [] -> []
+  _ ->
+    let hidden = hidden-symbols body empty
+    in if hash-map/is-empty hidden then bindings
+       else list/filter (\b -> bool/not (referenced (binding-symbol b) hidden)) bindings
 
-opaque-data-ctor-symbol: String -> list/List Decl -> Bool
-opaque-data-ctor-symbol symbol declarations = any (\d -> case d of
-  DOpaqueData _ _ ctors -> elem symbol ctors
-  other -> False) declarations
-
-mutation-selector-symbol: String -> list/List Decl -> Bool
-mutation-selector-symbol symbol declarations = any (\d -> case d of
-  DSource sp "#mutation-targets" metadata -> (case context-field "helper" metadata of JStr helper -> symbol == helper; other -> False)
-  other -> False) declarations
+-- Index definition-site symbols once. An alias changes a binding's visible
+-- name, but must never expose an opaque constructor or mutation helper.
+hidden-symbols: list/List Decl -> HashMap String Bool -> HashMap String Bool
+hidden-symbols declarations hidden = case declarations of
+  [] -> hidden
+  d : rest -> case d of
+    DOpaqueData _ _ ctors ->
+      hidden-symbols rest (foldl (\acc symbol -> hash-map/insert symbol True acc) hidden ctors)
+    DSource _ "#mutation-targets" metadata -> case context-field "helper" metadata of
+      JStr helper -> hidden-symbols rest (hash-map/insert helper True hidden)
+      _ -> hidden-symbols rest hidden
+    _ -> hidden-symbols rest hidden
 
 mutation-requested: list/List Decl -> Bool
 mutation-requested declarations = any (\d -> case d of

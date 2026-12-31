@@ -43,7 +43,7 @@ export PTOThroughputBytes, PTOThroughputElements, PTOTimeout, PTOWarmup, PTOpt, 
 export ParsedTestItem, ParsedTestOpt, attach-module-hotpatch-name, compile-fail-attribute,
   con-name-p
 export recover-decl, recover-field, exported-fixities, field-attribute-tail, hotpatch-attribute
-export indexed-exported-fixities, indexed-module-scope-fixes, is-boundary-tok, is-eof-t
+export indexed-exported-fixities, indexed-module-scope-fixes, is-boundary-tok, is-eof-t, section-scopes
 export resolve-keyword-t, resolve-is-tilde, clause-stop, is-word-t, list-end-span, list-start-span,
   lookup-fix, module-fix-errors
 export module-scope-fixes, name-seen, op-expr-of, parse-check-mutations-body, profile-attribute,
@@ -434,6 +434,36 @@ indexed-module-scope-fixes name headers fallback = case hash-map/lookup name hea
   None -> fallback
   Some m -> (private-module-fixes (fix-walk-fuel headers) m headers ([name]) hash-map/empty).fixes
 
+-- Reuse completed export surfaces across roots in a source bundle.
+-- module-fixes checks seen before the cache and excludes cyclic results.
+-- A fuel cutoff is also path dependent. A simple path visits each module
+-- once, descending at most one export list and one declaration list plus
+-- the fixed calls between them. Keep independent walks if that upper bound
+-- could exhaust the original fuel, including unusually large interfaces.
+section-scopes: HashMap String Module -> List Module -> HashMap String (List (String, Fix))
+section-scopes headers roots = case roots of
+  _ : _ : _ -> shared-scopes headers roots
+  _ -> hash-map/empty
+
+shared-scopes: HashMap String Module -> List Module -> HashMap String (List (String, Fix))
+shared-scopes headers roots =
+  let fuel = fix-walk-fuel headers
+      bound = foldl (\total m ->
+        total + 12 + length-nat (module-decls m) + length-nat (fix-export-items (module-decls m))) 0 (hash-map/values headers)
+  in if bound >= fuel then hash-map/empty
+    else gather-scopes fuel headers roots hash-map/empty hash-map/empty
+
+gather-scopes: Nat -> HashMap String Module -> List Module ->
+  HashMap String (List (String, Fix)) -> HashMap String (List (String, Fix)) -> HashMap String (List (String, Fix))
+gather-scopes fuel headers roots cache acc = case roots of
+  [] -> acc
+  Module _ name _ : rest ->
+    -- Resolve duplicate names through the same complete index as the parser.
+    case hash-map/lookup name headers of
+      None -> gather-scopes fuel headers rest cache acc
+      Some m -> case private-module-fixes fuel m headers [name] cache of
+        FixWalk scope next _ -> gather-scopes fuel headers rest next (hash-map/insert name scope acc)
+
 -- Interface output uses the same defining facts as source parsing,
 -- including selected/renamed reexports and prefix-only shadowing.
 -- Ordinary export names need no traversal of the import fixity graph.
@@ -477,8 +507,10 @@ fix-conflict sp name current seen = case seen of
 module-fix-errors: List Module -> List Error
 module-fix-errors = foldr (\m acc ->
   let ds = module-decls m
-  in duplicate-fixes (m: Module).span (declared-fixes ds) []
-    <> owner-fix-errors ds (operator-declarations ds) <> acc) []
+  in case declared-fixes ds of
+    [] -> acc
+    fixes -> duplicate-fixes (m: Module).span fixes []
+      <> owner-fix-errors ds (operator-declarations ds) <> acc) []
 
 owner-fix-errors: List Decl -> List String -> List Error
 owner-fix-errors ds declared = foldr (\d acc -> (case d of

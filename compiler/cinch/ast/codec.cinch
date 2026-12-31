@@ -355,8 +355,7 @@ decls-unmodeled ds = case ds of
   other -> 0
 
 module-unmodeled-count: Module -> Nat
-module-unmodeled-count m = case m of
-  Module s name decls -> decl-unmodeled-count decls
+module-unmodeled-count m = sum 0 (list/map decl-unmodeled-count (module-decls m))
 
 program-unmodeled-count: Program -> Nat
 program-unmodeled-count p = case p of

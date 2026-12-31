@@ -54,7 +54,7 @@ import cinch/type (
   MkScheme, Requirement, Scheme, arrow-shape, closure-arrow, qualified-closure, erased-value-arrow, fresh-for-types, mono, open-pi,
   open-scheme, pi-dependent, record-proof-goal, reduce-types, scheme-body, scheme-requirements,
   sing-type-parts, store-collect-goals, store-current-decl, substitute-bound, thunk-parts,
-  thunk-type, uquals-list, with-families-and-promoted, with-let-depth
+  thunk-type, uquals-list, with-let-depth, with-promoted
 )
 import cinch/type/pretty (display-type-text, fresh-id, strip-str-prefix, unwrap-app-spine)
 import cinch/type/subst (
@@ -945,9 +945,9 @@ certify-plan-lemmas at env expected plan candidates st = case candidates of
                 (body, done) -> (proof-with-citation at expected id name actual body, done)
 search-proof-extended: Span -> list/List CheckedBinding -> UType -> String -> Store -> (CoreTerm, Store)
 search-proof-extended at env expected plan st =
-  let raw = with-families-and-promoted (st.type-families) [] st in
+  let raw = with-promoted [] st in
   case search-proof-extended-raw at env expected plan raw of
-    (witness, checked) -> (witness, with-families-and-promoted (checked.type-families) (st.promoted) checked)
+    (witness, checked) -> (witness, with-promoted (st.promoted) checked)
 search-proof-extended-raw: Span -> list/List CheckedBinding -> UType -> String -> Store -> (CoreTerm, Store)
 search-proof-extended-raw at env expected plan st =
   let is-seq = string-contains ";" plan

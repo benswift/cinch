@@ -36,7 +36,7 @@ import cinch/object (
   LssTarget, LssUnitSummary, RuntimeObject, object-lss-summaries, object-unit
 )
 import cinch/parallel (CompileTuning, tuning-lowering-scope)
-import cinch/partial-eval/domain (pe-spine, pe-types-rep-closed)
+import cinch/partial-eval/domain (pe-method-op, pe-spine, pe-types-rep-closed)
 import cinch/partial-eval/online (pe-ev-is-instance, pe-ev-is-static)
 import cinch/report (Diagnostic)
 import cinch/type/syntax (UFun, UFunEff, UType)
@@ -148,12 +148,17 @@ ev-spine-factories ev = case ev of
   _ -> []
 
 static-dict-head: CoreTerm -> list/List String
-static-dict-head term = case term of
-  CQualifiedUse _ _ (GlobalSymbol name) role actuals evs
-    | pe-types-rep-closed actuals && any pe-ev-is-instance evs && all pe-ev-is-static evs ->
-    let callee = if role == "external" then [name] else [] in
-    callee <> concat-map ev-instance-factories evs
-  _ -> []
+static-dict-head term = case pe-method-op term of
+  Some _ -> []
+  None -> case term of
+    CQualifiedUse _ _ (GlobalSymbol name) role actuals evs
+      | pe-types-rep-closed actuals && any pe-ev-is-instance evs && all pe-ev-is-static evs ->
+      let callee = if role == "external" then [name] else [] in
+      callee <> concat-map ev-instance-factories evs
+    CMethod _ _ _ _ _ actuals evs
+      | pe-types-rep-closed actuals && any pe-ev-is-instance evs && all pe-ev-is-static evs ->
+      concat-map ev-instance-factories evs
+    _ -> []
 
 -- A saturated call with a constant nullary constructor can eliminate
 -- provider control flow. Leave partial applications at their published ABI.
@@ -427,7 +432,7 @@ emit-specialized-client tuning provider view recheck emit checked =
     in case merge-instantiation-roots [] (concat-map (definition-requests provider top-env wrappers) defs) of
       -- Bound the number of requested entries and recheck at most once.
       (roots, True) ->
-        let expanded = attach-specialization-roots (take 32 roots) view in
+        let expanded = attach-specialization-roots (take 64 roots) view in
         case recheck expanded of
           Err _ -> ordinary ()
           Ok candidate -> case emit-with-on-demand-instantiation expanded recheck emit candidate of

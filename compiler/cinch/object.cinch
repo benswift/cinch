@@ -93,6 +93,7 @@ data RuntimeObject = {
   unique-fns: HashMap String Bool,
   lss-summaries: HashMap String LssUnitSummary,
   exported-unit-list: list/List RuntimeUnit,
+  requires-shared-rc: Bool,
 }
 object-lent-fns: RuntimeObject -> HashMap String (list/List Bool)
 object-lent-fns value = value.lent-fns
@@ -770,7 +771,7 @@ finish-inventory (UnitInventory functions borrowed non-escaping unique-units sum
       let methods = collect-lent-methods dicts-doc functions (base.instances) (base.families) ([], hash-map/empty) in
       Ok (RuntimeObject functions (base.exports) (base.instances) (base.dictionaries) (base.families) (base.constructors)
         (finish-mask borrowed (base.lent-fns)) (finish-mask methods (base.lent-methods))
-        (finish-mask non-escaping (base.non-escape-fns)) (finish-unique-table unique-units (base.unique-fns)) lss public-units)
+        (finish-mask non-escaping (base.non-escape-fns)) (finish-unique-table unique-units (base.unique-fns)) lss public-units (base.requires-shared-rc))
 -- The first row for a key wins, as in an ordered metadata lookup.
 index-dictionaries: Json -> HashMap String Json
 index-dictionaries rows = merge-dictionaries rows hash-map/empty
@@ -807,8 +808,13 @@ extend-runtime-object base iface delta =
             (Ok (base.lss-summaries)) (base.exported-unit-list) of
     Err message -> Err message
     Ok inventory ->
-      let updated = RuntimeObject { ..base, exports = exports1, instances = instances1,
-            dictionaries = dicts1, families = families1, constructors = ctors1 } in
+      -- Old module layers predate the flag. They may publish caller-owned
+      -- values to other threads even if their public signatures are pure.
+      let shared = case field "requires_shared_rc" delta of
+            JBool False -> base.requires-shared-rc
+            _ -> True
+          updated = RuntimeObject { ..base, exports = exports1, instances = instances1,
+            dictionaries = dicts1, families = families1, constructors = ctors1, requires-shared-rc = shared } in
       finish-inventory inventory dicts-doc updated
 
 exported-symbols: list/List LoadedInterface -> HashMap String () -> HashMap String ()
@@ -839,8 +845,11 @@ runtime-inventory interfaces doc matched =
       if matches then
         let instances = exported-instances interfaces hash-map/empty
             families = index-families (field "method_families" doc)
+            -- The pinned base predates layer facts. Its concurrent APIs
+            -- are covered by the existing interface and foreign-call checks.
+            shared = case field "requires_shared_rc" doc of JBool True -> True; _ -> False
             base = RuntimeObject hash-map/empty exports instances (index-dictionaries dicts-doc) families (field "constructors" doc)
-              hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty []
+              hash-map/empty hash-map/empty hash-map/empty hash-map/empty hash-map/empty [] shared
         in finish-inventory inventory dicts-doc base
       else Err "runtime object checked interface identity mismatch"
     (Err message, other-files) -> Err message

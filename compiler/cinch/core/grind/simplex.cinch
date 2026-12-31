@@ -902,7 +902,7 @@ projection-fields expected ty = case ty of
 core-sources-profile: TotalCoreSources -> Option TargetProfile
 core-sources-profile sources = sources.profile
 indexed-source-definition: TotalCoreSources -> String -> Option CoreDefinition
-indexed-source-definition (TotalCoreSources resolved native index primitives declarations profile) name = case hash-map/lookup name resolved of
+indexed-source-definition sources name = case hash-map/lookup name (sources.resolved) of
   Some (definition, duplicate) -> Some definition
   None -> None
 opaque-call-signature: UType -> list/List UType -> UType -> Bool

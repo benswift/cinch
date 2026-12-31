@@ -621,6 +621,34 @@ pub(crate) fn ppoll_fds(fds: &mut [PollFd], timeout_ms: Option<u64>) -> (i64, i6
     back::ppoll_fds(fds, timeout_ms)
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "x86"
+    )
+))]
+pub(crate) fn futex_wait(word: &std::sync::atomic::AtomicU32, expected: u32) {
+    back::futex_wait(word, expected)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "x86"
+    )
+))]
+pub(crate) fn futex_wake(word: &std::sync::atomic::AtomicU32, count: u32) {
+    back::futex_wake(word, count)
+}
+
 #[cfg(any(
     target_os = "linux",
     target_os = "freebsd",

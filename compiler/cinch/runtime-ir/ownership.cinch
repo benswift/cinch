@@ -91,7 +91,7 @@ hint-strip-suffix marker sym = case string-split-on marker sym of
   first : _ -> first
   [] -> sym
 hint-base-symbol: String -> String
-hint-base-symbol sym = hint-strip-suffix "$dict" (hint-strip-suffix "$pe" sym)
+hint-base-symbol sym = hint-strip-suffix "$fl_" (hint-strip-suffix "$dict" (hint-strip-suffix "$pe" sym))
 lookup-hints: String -> HashMap String FunctionHints -> FunctionHints
 lookup-hints name hints = case hash-map/lookup name hints of
   Some attributes -> attributes

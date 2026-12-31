@@ -57,7 +57,6 @@ import cinch/borrow (any-borrowed)
 import cinch/document
 import cinch/target (TargetProfile, host-profile, selection-arch)
 import data/array as array
-import data/array-list (ArrayList, arraylist-empty)
 import data/bytes (get)
 import data/hash-map (HashMap)
 import data/list (all, any, drop, elem, filter, find, foldl, lookup, map, reverse, take)
@@ -241,13 +240,15 @@ data UnfoldShape = {
   field0: Bool,
   field1: Nat,
 }
--- Keep emission order in the work list. The index covers both pending
+-- Push demands newest-first. Serial emission pops the head. Wave
+-- emission reverses once to recover discovery order at publication.
+-- The index covers both pending
 -- and emitted workers, so finishing a closure releases its Core body.
 -- The last two fields name things. `scope` is the unit being emitted,
 -- spelled so it can sit inside a quoted LLVM name, and empty between
 -- units; `serial` numbers what belongs to the module and to no unit.
 data WorkerQueue = {
-  field0: ArrayList Demand,
+  field0: list/List Demand,
   field1: HashMap String Unit,
   field2: Bool,
   field3: String,
@@ -256,7 +257,7 @@ data WorkerQueue = {
   call-sites: (Nat, String, list/List String),
 }
 empty-queue: WorkerQueue
-empty-queue = WorkerQueue arraylist-empty hash-map/empty False "" 13 False (0, "", [])
+empty-queue = WorkerQueue [] hash-map/empty False "" 13 False (0, "", [])
 
 data RuntimeContext = {
   info: ProgramInfo,
@@ -436,22 +437,28 @@ shared-global w key text = case w of
       Some written -> w
       None -> Writer next (GlobalOutput output (hash-map/insert key 1 defined) ((key, text) : shared) source-trace) code errors layouts context blk ptrs bounds
 -- This artifact defines `key` itself, so no shared line may declare it.
+-- Mark `defined[key] = 2` (tombstone) in O(1); `render-globals` skips
+-- tombstoned rows while preserving exact output order and duplicate suppression.
 claim-shared: String -> Writer -> Writer
 claim-shared key w = case w of
   Writer next (GlobalOutput output defined shared source-trace) code errors layouts context blk ptrs bounds ->
-    let others = filter (\row -> case row of (name, text) -> name /= key) shared in
-    Writer next (GlobalOutput output (hash-map/insert key 1 defined) others source-trace) code errors layouts context blk ptrs bounds
-add-shared-lines-sb: list/List (String, String) -> Builder %1 -> Builder
-add-shared-lines-sb rows sb = case rows of
+    Writer next (GlobalOutput output (hash-map/insert key 2 defined) shared source-trace) code errors layouts context blk ptrs bounds
+add-shared-lines-sb: HashMap String Nat -> list/List (String, String) -> Builder %1 -> Builder
+add-shared-lines-sb defined rows sb = case rows of
   [] -> sb
-  (key, text) : rest -> add-shared-lines-sb rest (sb-push-line sb text)
+  (key, text) : rest ->
+    let tombstoned = case hash-map/lookup key defined of
+          Some 2 -> True
+          _ -> False
+    in if tombstoned then add-shared-lines-sb defined rest sb
+       else add-shared-lines-sb defined rest (sb-push-line sb text)
 render-globals: GlobalOutput -> String
 render-globals globals = case globals of
   GlobalOutput output defined shared source-trace ->
     case shared of
       [] -> sb-finish output
       other ->
-        let sb0 = add-shared-lines-sb (reverse shared) (sb-with-capacity 4096) in
+        let sb0 = add-shared-lines-sb defined (reverse shared) (sb-with-capacity 4096) in
         sb-finish (sb-push-builder sb0 output)
 nat-to-i64-clamped: Nat -> I64
 nat-to-i64-clamped n = if n <= 4611686018427387903 then to-i64 n else 65536
@@ -586,8 +593,32 @@ val-class-size: Nat -> Nat
 val-class-size code = if 4 <= code then (code - 4) / 65536 else 0
 val-class-align: Nat -> Nat
 val-class-align code = if 4 <= code then (code - 4) % 65536 else 1
-type-value-size-align: RuntimeContext -> UType -> Option (Nat, Nat)
-type-value-size-align context raw-ty =
+is-ground-non-value-prim: String -> Bool
+is-ground-non-value-prim name = case name of
+  "Int" -> True
+  "Nat" -> True
+  "Bool" -> True
+  "String" -> True
+  "Bytes" -> True
+  "Unit" -> True
+  "Char" -> True
+  "U8" -> True
+  "U16" -> True
+  "U32" -> True
+  "U64" -> True
+  "I8" -> True
+  "I16" -> True
+  "I32" -> True
+  "I64" -> True
+  "F32" -> True
+  "F64" -> True
+  "Isize" -> True
+  "Usize" -> True
+  "Symbol" -> True
+  _ -> False
+
+type-value-size-align-slow: RuntimeContext -> UType -> Option (Nat, Nat)
+type-value-size-align-slow context raw-ty =
   let ty = base (reduce-prepared context.info.reduction raw-ty) in
   case fixed-array-parts ty of
     Some pair -> pod-type-layout (program-word-bits (context.info)) (context.info.index-of.datas) ty
@@ -608,6 +639,36 @@ type-value-size-align context raw-ty =
             Some (repr, sz, al, fs) -> Some (sz, al)
             None -> None)
         other -> None
+
+type-value-size-align: RuntimeContext -> UType -> Option (Nat, Nat)
+type-value-size-align context raw-ty = case raw-ty of
+  UCon name KType ->
+    if is-ground-non-value-prim name then None
+    else if bool/not (has-type-family (context.info.reduction) name) then
+      if hash-map/is-empty (context.info.index-of.value-layouts) then None
+      else case hash-map/lookup name (context.info.index-of.value-layouts) of
+        Some (repr, sz, al, fs) -> Some (sz, al)
+        None -> None
+    else type-value-size-align-slow context raw-ty
+  UFun _ _ -> None
+  UFunEff _ _ _ -> None
+  UPi _ _ _ _ _ -> None
+  UForall _ _ -> None
+  UTuple _ -> None
+  UUsageArrow _ _ -> None
+  UProofFun _ _ _ -> None
+  USigma _ _ _ _ -> None
+  UBound id _ KType -> (case context of
+    RuntimeContext _ bounds _ _ _ ->
+      case representation id bounds of
+        Some code | is-val-class code -> Some (val-class-size code, val-class-align code)
+        other -> None)
+  URigid id _ _ KType -> (case context of
+    RuntimeContext _ _ rigids _ _ ->
+      case representation id rigids of
+        Some code | is-val-class code -> Some (val-class-size code, val-class-align code)
+        other -> None)
+  _ -> type-value-size-align-slow context raw-ty
 is-value-type: RuntimeContext -> UType -> Bool
 is-value-type context ty = case type-value-size-align context ty of Some pair -> True; None -> False
 #[diverges]

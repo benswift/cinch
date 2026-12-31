@@ -80,7 +80,6 @@ import cinch/type/syntax (
   KType, Quant, UBound, UCon, UEnd, UForall, URigid, URow, UType, cell, quant-id-list, quants-of
 )
 import data/array as data-array
-import data/array-list (arraylist-push)
 import data/bytes (get, len)
 import data/bytes as bytes
 import data/hash-map as hash-map
@@ -130,7 +129,7 @@ request-demand demand w = case w of
   Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode sites) inlining) blk ptrs ibounds ->
     let key = demand-key demand in case hash-map/lookup key keys of
       Some found -> w
-      None -> let queue = WorkerQueue (arraylist-push pending (runtime-source-demand demand w)) (hash-map/insert key () keys) dictionaries scope serial unit-mode sites in
+      None -> let queue = WorkerQueue (runtime-source-demand demand w : pending) (hash-map/insert key () keys) dictionaries scope serial unit-mode sites in
         Writer next globals code errors layouts (RuntimeContext datas bounds rigids queue inlining) blk ptrs ibounds
 demand-worker: String -> list/List Nat -> Writer -> Writer
 demand-worker name classes w = request-demand (Demand name classes) w
@@ -1769,6 +1768,22 @@ emit-rodata-array w elem-code vals =
         " [", join (header-words <> elem-words) ", ", "], align 8"]
   in static-pointer-operand declared (cat ["getelementptr inbounds (", arr-ty, ", ptr ", storage, ", i64 0, i64 1)"])
 
+maybe-rodata-call-symbol: String -> Bool
+maybe-rodata-call-symbol name =
+  string-starts-with "i.data$2fbytes$2e" name
+    || string-starts-with "m.data$2fbytes." name
+    || string-starts-with "data/bytes." name
+    || string-starts-with "i.data$2farray$2e" name
+    || string-starts-with "m.data$2farray." name
+    || string-starts-with "data/array." name
+    || string-starts-with "cinch.runtime.arrayFromList" name
+    || string-starts-with "i.prim$2frel$2e" name
+    || string-starts-with "m.prim$2frel." name
+    || string-starts-with "prim/rel." name
+    || string-starts-with "i.data$2ftable$2e" name
+    || string-starts-with "m.data$2ftable." name
+    || string-starts-with "data/table." name
+
 try-rodata-call:
   ExprHooks ->
   list/List CoreDefinition ->
@@ -1781,7 +1796,7 @@ try-rodata-call:
   list/List CoreTerm ->
   Option (Writer, String)
 try-rodata-call hooks definitions locals w sp name actuals givens args =
-  if not (can-emit-rodata w) || not (list-null givens) then None else
+  if not (can-emit-rodata w) || not (list-null givens) || not (maybe-rodata-call-symbol name) then None else
   let dname = display-global-name name
       prev-scope = in-rodata-const-scope w in
   if (dname == "data/bytes.from-u8s" || name == "data/bytes.from-u8s" || dname == "data/bytes.FromList_Bytes.from-list" || string-starts-with "data/bytes.FromList_Bytes.from-list" name) then
