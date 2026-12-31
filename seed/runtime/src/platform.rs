@@ -597,11 +597,11 @@ pub unsafe extern "C" fn cinch_fs_open(path: i64, flags: i64, mode: i64) -> i64 
 #[cfg(not(target_family = "wasm"))]
 fn fiber_file_read(f: std::fs::File, max: usize, offset: Option<u64>) -> Result<Vec<u8>, i64> {
     use std::io::Read;
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
-    let fd = i64::from(f.as_raw_fd());
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
+        use std::os::fd::AsRawFd;
+        let fd = i64::from(f.as_raw_fd());
         let mut fast = vec![0u8; max];
         let nowait_off = offset.map_or(-1i64, |o| o as i64);
         let (n, _err) = crate::sys::pread_nowait(fd, &mut fast, nowait_off);
@@ -638,9 +638,9 @@ fn fiber_file_read(f: std::fs::File, max: usize, offset: Option<u64>) -> Result<
 #[cfg(not(target_family = "wasm"))]
 fn fiber_file_write_all(f: std::fs::File, data: Vec<u8>) -> Result<usize, i64> {
     use std::io::Write;
-    use std::os::fd::AsRawFd;
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
+        use std::os::fd::AsRawFd;
         let fd = i64::from(f.as_raw_fd());
         if crate::sched::uring::get().is_some() {
             let mut written = 0usize;

@@ -175,7 +175,6 @@ pub(crate) fn getrandom(buf: &mut [u8]) -> (i64, i64) {
 }
 
 /// Close `fd`: 0, or `-1` and the error number.
-#[cfg(not(target_os = "macos"))]
 pub(crate) fn close(fd: i64) -> (i64, i64) {
     back::close(fd)
 }
@@ -288,7 +287,7 @@ pub(crate) fn poll_wait_interruptible(
 pub(crate) use back::{eventfd_nonblock, EpollEvent, epoll_create1, epoll_ctl, epoll_pwait, pread_nowait, io_uring_setup, io_uring_enter, mmap_shared_fd};
 
 #[cfg(target_os = "macos")]
-pub(crate) use back::{Kevent, Timespec, pipe_nonblock, kqueue_create, kevent_call};
+pub(crate) use back::{Kevent, pipe_nonblock, kqueue_create, kevent_call};
 
 /// Pending connection's SO_ERROR (0 means connected), or -1 and errno.
 pub(crate) fn tcp_error(fd: i64) -> (i64, i64) {

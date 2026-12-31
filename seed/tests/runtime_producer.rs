@@ -109,8 +109,8 @@ fn actual_native_cabi_declaration_getter_and_consumer() {
         assert!(authority.matches_compiler_inputs(&compiler_inputs,
             cinch::interface::RUNTIME_ABI_VERSION, &cinch_bootstrap::sys::host_json()));
         let receipt = authority.receipt().to_json();
-        assert_eq!(receipt.get_str("implementation_sha256"), Some("c9b4e28a8d39c15364d09920164f82f5353c5c78665c31dd06508190c1d06b4e"));
-        assert_eq!(receipt.get_str("build_inputs_sha256"), Some("104eb28a521c50177683f50d59791571a41f88dc7d441e7577cea66ebfaa25ec"));
+        assert_eq!(receipt.get_str("implementation_sha256"), Some("c1cceae48d087352d930ef3de88edd5343fafdd4b6c742b6fc7aad9f2501f246"));
+        assert_eq!(receipt.get_str("build_inputs_sha256"), Some("0da833201ba081c893d06a606c02df5fbf4d86eeaf759b94a5c3723628b0b728"));
         fs::write(output.join("runtime-build-record.json"), receipt.to_canonical()).unwrap();
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut collector = bootstrap::BootstrapContext::from_env();
@@ -229,8 +229,8 @@ fn actual_native_runtime_allocator_caller_and_fail_closed_authority() {
         assert_eq!(authority.origin(), runtime_build::RuntimeArtifactOrigin::FreshBuild);
         authority.verify_unchanged().unwrap();
         let receipt = authority.receipt().to_json();
-        assert_eq!(receipt.get_str("implementation_sha256"), Some("c9b4e28a8d39c15364d09920164f82f5353c5c78665c31dd06508190c1d06b4e"));
-        assert_eq!(receipt.get_str("build_inputs_sha256"), Some("104eb28a521c50177683f50d59791571a41f88dc7d441e7577cea66ebfaa25ec"));
+        assert_eq!(receipt.get_str("implementation_sha256"), Some("c1cceae48d087352d930ef3de88edd5343fafdd4b6c742b6fc7aad9f2501f246"));
+        assert_eq!(receipt.get_str("build_inputs_sha256"), Some("0da833201ba081c893d06a606c02df5fbf4d86eeaf759b94a5c3723628b0b728"));
         assert!(authority.matches_compiler_inputs(&compiler_inputs,
             cinch::interface::RUNTIME_ABI_VERSION, &cinch_bootstrap::sys::host_json()));
         fs::write(output.join("runtime-build-record.json"), receipt.to_canonical()).unwrap();
