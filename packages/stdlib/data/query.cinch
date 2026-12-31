@@ -13,7 +13,7 @@ import category/foldable as foldable
 import category/functor (Functor)
 import category/monad (Monad)
 import data/array as array
-import data/convert (FromK, from-k)
+import data/convert/container (FromK, from-k)
 import data/core (Cons, List, Nil, None, Option, Some)
 import data/list as list
 import data/nat hiding (
