@@ -28,7 +28,6 @@ import text/show (nat-to-string)
 import text/scan (string-split-on, string-starts-with, string-ends-with, string-contains)
 import prim/machine (gt-u32, le-u32, lt-i64, lt-u32, u32-to-u64, wrapping-add-i64, wrapping-add-u32, wrapping-sub-u32)
 import data/string (find-byte-from, find-substring-from, byte-length-i64, byte-length, to-bytes, slice, unpack, Builder, sb-with-capacity, sb-push-str, sb-finish)
-import data/bytes (len, get)
 import text/lex/token (Span)
 import text/lex (span-line as span-line)
 import cinch/ast (DSource)
@@ -37,8 +36,7 @@ import cinch/lowering-scope (lowering-scope-allows-cross-def, lowering-scope-all
 import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size, tuning-lowering-scope, chunk-list, flatten-lists, lpt-bin-count, lpt-pack-bins)
 import cinch/anf/ownership (anf-compute-all-ownership)
 import cinch/anf/slab (
-  DefId, anf-slab-def, anf-summary-uses-concurrency, anf-summary-uses-par,
-  anf-summary-uses-view-proxies
+  DefId, anf-slab-def, anf-summary-uses-par, anf-summary-uses-view-proxies
 )
 import cinch/anf/summary (
   AnfBundle, anf-build-with-methods, anf-check-test-and-bench-boundaries, anf-def-uses-ev-and-val-ops,
@@ -150,110 +148,9 @@ index-definitions-from-anf defs bundle idx table = case defs of
             hash-map/insert (d.name) (WorkerBinding d uses-ev has-val) table)
     in index-definitions-from-anf rest bundle next-idx next-table
 
-is-concurrent-c-symbol: String -> Bool
-is-concurrent-c-symbol sym =
-  sym == "cinch_engine_spawn_pinned"
-    || sym == "pthread_create"
-    || string-starts-with "cinch_mvar_" sym
-    || string-starts-with "cinch_channel_" sym
-    || string-starts-with "cinch_select_" sym
-    || string-starts-with "cinch_rwlock_" sym
-    || string-starts-with "cinch_stm_" sym
-    || string-starts-with "cinch_atomic_" sym
-    || string-starts-with "cinch_task_" sym
-    || string-starts-with "cinch_par_" sym
-    || string-starts-with "cinch_coop_" sym
-    || string-starts-with "cinch_run_blocking" sym
-    || string-starts-with "cinch_array_tabulate" sym
-    || string-starts-with "cinch_array_map" sym
-    || string-starts-with "cinch_array_zip" sym
-    || string-starts-with "cinch_array_filter" sym
-
-is-concurrent-module-name: String -> Bool
-is-concurrent-module-name m =
-  m == "data/array/compute"
-    || m == "data/array/nd"
-    || m == "data/ad"
-    || m == "effect/channel"
-    || m == "effect/concurrent"
-    || m == "effect/stm"
-    || m == "effect/sync"
-    || m == "effect/det"
-    || m == "effect/parallel"
-    || m == "engine/runtime"
-    || string-starts-with "data/concurrent/" m
-    || string-starts-with "data/det/" m
-    || string-starts-with "effect/concurrent/" m
-    || string-starts-with "effect/channel/" m
-    || string-starts-with "effect/stm/" m
-    || string-starts-with "effect/sync/" m
-
-json-import-modules: Json -> list/List String -> list/List String
-json-import-modules rows acc = case rows of
-  JArr row rest -> case json-field-pp "module" row of
-    JStr m -> json-import-modules rest (if m == "prelude" then acc else m : acc)
-    _ -> json-import-modules rest acc
-  _ -> acc
-
-json-foreign-has-concurrent: Json -> Bool
-json-foreign-has-concurrent rows = case rows of
-  JArr row rest -> (case json-field-pp "symbol" row of
-    JStr s | is-concurrent-c-symbol s -> True
-    _ -> json-foreign-has-concurrent rest)
-  _ -> False
-
-collect-iface-concurrency-graph: list/List Decl -> HashMap String (list/List String) -> HashMap String Bool -> (HashMap String (list/List String), HashMap String Bool)
-collect-iface-concurrency-graph ds graph direct = case ds of
-  [] -> (graph, direct)
-  (DInterface _ home _ doc) : rest ->
-    let imports = json-import-modules (json-field-pp "imports" doc) []
-        fconc = json-foreign-has-concurrent (json-field-pp "foreign" (json-field-pp "exports" doc))
-        direct1 = if is-concurrent-module-name home || fconc then hash-map/insert home True direct else direct
-    in collect-iface-concurrency-graph rest (hash-map/insert home imports graph) direct1
-  _ : rest -> collect-iface-concurrency-graph rest graph direct
-
-last-dot-offset-pp: Bytes -> Nat -> Option Nat -> Option Nat
-last-dot-offset-pp bs idx found =
-  if idx >= len bs then found
-  else last-dot-offset-pp bs (idx + 1) (if get bs idx == 46 then Some idx else found)
-
-external-home-module: String -> Option String
-external-home-module raw = case export-global raw of
-  Err _ -> None
-  Ok plain -> case last-dot-offset-pp (to-bytes plain) 0 None of
-    Some dot | dot > 0 -> Some (slice plain 0 dot)
-    _ -> None
-
-#[diverges]
-iface-worklist-reaches-concurrent: HashMap String (list/List String) -> HashMap String Bool -> list/List String -> HashMap String Bool -> Bool
-iface-worklist-reaches-concurrent graph direct queue seen = case queue of
-  [] -> False
-  m : rest ->
-    if is-concurrent-module-name m || (case hash-map/lookup m direct of Some True -> True; _ -> False) then True
-    else case hash-map/lookup m seen of
-      Some _ -> iface-worklist-reaches-concurrent graph direct rest seen
-      None ->
-        let deps = (case hash-map/lookup m graph of Some xs -> xs; None -> [])
-        in iface-worklist-reaches-concurrent graph direct (deps <> rest) (hash-map/insert m True seen)
-
-reachable-iface-uses-concurrency: list/List Decl -> CallableBindings -> Bool
-reachable-iface-uses-concurrency decls callable = case callable of
-  CallableBindings _ externals _ _ _ ->
-    let seeds = foldl (\acc pair -> case pair of
-          (nm, _) -> case external-home-module nm of
-            Some home -> home : acc
-            None -> acc) [] (hash-map/to-list externals)
-    in case seeds of
-      [] -> False
-      _ ->
-        let (graph, direct) = collect-iface-concurrency-graph decls hash-map/empty hash-map/empty
-        in iface-worklist-reaches-concurrent graph direct seeds hash-map/empty
-
-bindings-have-concurrent-foreign: list/List CheckedBinding -> Bool
-bindings-have-concurrent-foreign bindings =
-  any (\b -> case checked-foreign-plan b of
-    Some abi -> is-concurrent-c-symbol ((abi.boundary).symbol)
-    None -> False) bindings
+-- Hardcoded concurrency symbol/module whitelists were removed under Reversible
+-- Biased Perceus: generic RC helpers unconditionally emit `load atomic monotonic`
+-- and the cold `%mt:` branch, so `OwnershipPlan.concurrent` is always `True`.
 
 -- Root discovery asks word-class about opaque foreign pointers. It
 -- doesn't emit calls, inspect workers or propagate ISA requirements.
@@ -274,11 +171,7 @@ index-bindings-meta bindings decls datas mods instances classes =
       (foreigns-raw, has-isa) = index-foreign-with-isa bindings (ForeignBindings hash-map/empty hash-map/empty [] hash-map/empty) False
       mult-usage = collect-decl-mult-usage decls hash-map/empty
       seed-flags = seed-mult-ownership-flags datas (build-data-map-pp datas hash-map/empty) mult-usage hash-map/empty
-      init-concurrent =
-        list-non-empty (checked-c-exports bindings)
-          || bindings-have-concurrent-foreign bindings
-          || reachable-iface-uses-concurrency decls callable
-      init-own = OwnershipPlan { ..empty-ownership-plan, concurrent = init-concurrent, returns-unique = seed-flags }
+      init-own = OwnershipPlan { ..empty-ownership-plan, concurrent = True, returns-unique = seed-flags }
       origins = foldl (\acc m -> source-origins-of (module-decls m) acc) [] mods
       hints = index-function-hints (instance-inline-decls-parts decls instances classes) (collect-function-hints mods None)
   in (callable, foreigns-raw, has-isa, init-own, origins, hints)
@@ -1535,10 +1428,6 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
     imported-borrows = if allow-cross-def then program-imported-borrows planned-tails else empty-imported-borrows
     imported-unique = if allow-cross-mod then (case info.object of Some provider -> object-unique-fns provider; None -> hash-map/empty) else hash-map/empty
     anf-sum = anf-bundle.abun-summary
-    -- A separately compiled callee can mark arguments shared. The caller
-    -- must still count those references after the callee joins its workers.
-    imported-concurrent = case info.object of Some obj -> obj.requires-shared-rc; None -> False
-    new-concurrent = imported-concurrent || (program-ownership info).concurrent || anf-summary-uses-concurrency anf-sum || anf-summary-uses-par anf-sum
     has-vp-anf = anf-summary-uses-view-proxies anf-sum
     has-par-anf = anf-summary-uses-par anf-sum
     anf-own = anf-compute-all-ownership anf-bundle allow-cross-def new-tails imported-borrows frame-unsafe imported-unique (program-returns-unique info)
@@ -1550,7 +1439,7 @@ settled-workers-with-plan-cached-anf prebuilt-anf tuning plan definitions roots 
       frame-borrows = anf-own.aown-frame-borrows,
       consumed = anf-own.aown-consumed,
       arenas = new-arenas,
-      concurrent = new-concurrent,
+      concurrent = True,
       returns-unique = new-ret-uniq,
       local-lowering = bool/not allow-cross-def,
       allow-cross-module = allow-cross-mod,

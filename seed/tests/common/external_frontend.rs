@@ -191,6 +191,13 @@ pub fn profile_options_request(mode: Mode, stage: StageMode, profile: &TargetPro
             request.flags.push(format!("--prim-verify={}", pv.as_str()));
         }
     }
+    if let Some(ls) = opts.lowering_scope {
+        match ls {
+            cinch::interface::LoweringScope::Local => request.flags.push("--latency".into()),
+            cinch::interface::LoweringScope::Module => request.flags.push("--throughput".into()),
+            cinch::interface::LoweringScope::Whole => request.flags.push("--release".into()),
+        }
+    }
     request.unit_roots = options.unit_roots;
     request.program_args = options.program_args;
     Ok(request)
@@ -265,6 +272,13 @@ pub fn options_request(mode: Mode, opts: &DriverOptions) -> Result<Request, Stri
     if opts.deny_todo { target_flags.push("--deny-todo".into()); }
     if let Some(pv) = opts.prim_verify {
         target_flags.push(format!("--prim-verify={}", pv.as_str()));
+    }
+    if let Some(ls) = opts.lowering_scope {
+        match ls {
+            cinch::interface::LoweringScope::Local => target_flags.push("--latency".into()),
+            cinch::interface::LoweringScope::Module => target_flags.push("--throughput".into()),
+            cinch::interface::LoweringScope::Whole => target_flags.push("--release".into()),
+        }
     }
     Ok(Request { flags: target_flags, unit_roots, program_args, link, ..Request::default() })
 }

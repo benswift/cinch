@@ -970,7 +970,11 @@ qualify refs locals ty = case ty of
   TApp s head args -> case (qualify refs locals head, qualify refs locals args) of
     ((f, ef), (xs, ex)) -> (TApp s f xs, ef <> ex)
   TTuple s args -> case qualify refs locals args of (xs, errors) -> (TTuple s xs, errors)
-  TList s args -> case qualify refs locals args of (xs, errors) -> (TList s xs, errors)
+  TList s args -> case qualify refs locals args of
+    (xs, []) -> (TList s xs, [])
+    (xs, errors) -> case qualify-effects refs locals args of
+      (effs, []) -> (TRow s effs [], [])
+      other -> (TList s xs, errors)
   TStrLit s text -> (ty, [])
   TSigma s name dom body -> case (qualify refs locals dom, qualify refs (name : locals) body) of
     ((d, ed), (b, eb)) -> (TSigma s name d b, ed <> eb)
@@ -1014,7 +1018,7 @@ qualify-effect refs locals label = case label of
     else if contains-identity name refs then (TName s (interface-global name), [])
     else fail s "resolved effect label needs a kernel contract"
   TApp s (TName h name) args ->
-    if elem name ["IO", "Async", "Cancel", "Eval", "Mut"] then
+    if elem name ["IO", "Async", "Cancel", "Eval", "Foreign", "Mut"] then
       (case args of
         TArg a (TName r region) (TArgsEnd end) | elem region locals -> (label, [])
         other -> fail s "resolved effect label has an unknown identity or region")

@@ -1,6 +1,7 @@
 import algebra/semigroup
 import cinch/bit-vector-proof
 import cinch/body-contract
+import cinch/builtin (runtime-intrinsic-opaque-write)
 import cinch/bytes-content
 import cinch/core/syntax (
   CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
@@ -554,21 +555,7 @@ opaque-symbol-writes: Span -> String -> String -> list/List (Span, Option UType)
 opaque-symbol-writes sp name role =
   if name == bytes-len-global || name == bytes-get-global then []
   else if role == "foreign" || name == "b.eval"
-    || (role == "intrinsic" && (name == "cinch.runtime.bytesSet"
-      || name == "cinch.runtime.bytesSetU8" || name == "cinch.runtime.bytesSetU8At"
-      || name == "cinch.runtime.bytesStoreLe32" || name == "cinch.runtime.bytesStoreLe32At"
-      || name == "cinch.runtime.bytesStoreLe64" || name == "cinch.runtime.bytesStoreLe64At"
-      || name == "cinch.runtime.bytesStoreU128" || name == "cinch.runtime.bytesStoreU128At"
-      || name == "cinch.runtime.bytesCopy" || name == "cinch.runtime.bytesNew"
-      || name == "cinch.runtime.slotsWrite" || name == "cinch.runtime.slotsTake"
-      || name == "cinch.runtime.slotsMove" || name == "cinch.runtime.slotsClear"
-      || name == "cinch.runtime.slotsNew" || name == "cinch.runtime.slotsEnsureUnique"
-      || name == "cinch.runtime.managedNew" || name == "cinch.runtime.localManagedNew"
-      || name == "cinch.runtime.ownedNew" || name == "cinch.runtime.managedBorrow"
-      || name == "cinch.runtime.localManagedBorrow" || name == "cinch.runtime.ownedBorrow"
-      || name == "cinch.runtime.ownedWithMut" || name == "cinch.runtime.ownedIntoRaw"
-      || name == "cinch.runtime.slotsCopy" || name == "cinch.runtime.arrayEnsureUnique"
-      || name == "cinch.runtime.arrayTakeSlot" || name == "cinch.runtime.arrayPutSlot"))
+    || (role == "intrinsic" && runtime-intrinsic-opaque-write name)
     || name == bytes-set-global
     || name == bytes-copy-range-global
     || name == bytes-new-global then [(sp, None)] else []

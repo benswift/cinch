@@ -20,7 +20,7 @@ import cinch/type/pretty (empty-store)
 import cinch/type/subst (free-metas, kind-equal, store-errors, type-kind, unify, valid-type)
 import cinch/type/syntax (
   KFun, KRegion, KType, Kind, Quant, UApp, UArg, UBound, UCon, UEnd, UFun, UPi, URow, UTuple, UType,
-  borrow-constructor-kind
+  UUsageArrow, UsageZero, borrow-constructor-kind
 )
 import data/hash-map (HashMap, empty)
 -- | Checked defining field facts for task properties, separate from runtime constructor authority.
@@ -490,6 +490,11 @@ usage-constructor-agrees (UsageConstructor owner params expected) scheme = case 
 -- | Read ordinary actual constructor fields and verify the final owner with lexical binders preserved.
 actual-constructor-fields: String -> list/List Quant -> UType -> Option (list/List UType)
 actual-constructor-fields owner params ty = case ty of
+  UUsageArrow UsageZero arrow -> case arrow of
+    UFun _ rest -> actual-constructor-fields owner params rest
+    UPi _ _ _ (URow UEnd) rest -> actual-constructor-fields owner params rest
+    other -> None
+  UUsageArrow _ arrow -> actual-constructor-fields owner params arrow
   UFun field rest -> (case actual-constructor-fields owner params rest of Some fields -> Some (field : fields); None -> None)
   UPi id name field (URow UEnd) rest -> (case actual-constructor-fields owner params rest of Some fields -> Some (field : fields); None -> None)
   other -> if checked-result owner params (canonical-result-head ty) then Some [] else None

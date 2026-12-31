@@ -46,7 +46,8 @@ import cinch/kinds (kind-declarations)
 import cinch/load (InterfaceSet, interface-set-body, interface-set-has-body)
 import cinch/logical (specification-names, split-specifications)
 import cinch/native-mutation (
-  native-core-demands, native-definition-roots, native-mutation-definition-roots
+  native-core-demands, native-definition-roots, native-machine-core-demands,
+  native-mutation-definition-roots
 )
 import cinch/nominal (interface-global, resolved-nominals, resolved-text)
 import cinch/parallel (
@@ -537,24 +538,43 @@ source-attached-value-roots bindings = case bindings of
   [] -> []
   binding : rest -> if binding-role binding == "value" then binding-name binding : source-attached-value-roots rest
     else source-attached-value-roots rest
+machine-has-temporal-decl: list/List Decl -> Bool
+machine-has-temporal-decl declarations = case declarations of
+  [] -> False
+  DMachine _ _ _ : _ -> True
+  DRefines _ _ _ : _ -> True
+  _ : rest -> machine-has-temporal-decl rest
+machine-definition-roots-loop: list/List Decl -> list/List String
+machine-definition-roots-loop declarations = case declarations of
+  [] -> []
+  DMachine sp name syntax : rest -> declaration-references [DMachine sp name syntax] <> machine-definition-roots-loop rest
+  DRefines sp concrete syntax : rest -> declaration-references [DRefines sp concrete syntax] <> machine-definition-roots-loop rest
+  DContract sp kind name subject clauses : rest -> declaration-references [DContract sp kind name subject clauses] <> machine-definition-roots-loop rest
+  _ : rest -> machine-definition-roots-loop rest
+machine-definition-roots: list/List Decl -> list/List String
+machine-definition-roots declarations =
+  if machine-has-temporal-decl declarations then machine-definition-roots-loop declarations else []
 #[diverges]
 source-complete-native: Bool -> Nat -> CompileTuning -> ElaborationImports -> SourceModuleRun -> (SourceModuleRun, list/List CoreDefinition, list/List CoreDefinition)
 source-complete-native retain remaining tuning imports current =
   let run = current.module-bodies in
   let declarations = current.module-declarations in
   let (ordinary, definitions) = source-module-core current in
-  let explicit-roots = if retain && store-error-count (run.run-store) == 0 then native-definition-roots declarations else [] in
-  let mutation-roots = case explicit-roots of [] -> []; first : rest -> native-mutation-definition-roots declarations in
+  let native-roots = if retain && store-error-count (run.run-store) == 0 then native-definition-roots declarations else [] in
+  let machine-roots = if retain && store-error-count (run.run-store) == 0 then machine-definition-roots declarations else [] in
+  let mutation-roots = case native-roots of [] -> []; first : rest -> native-mutation-definition-roots declarations in
   let has-mutation = (case mutation-roots of [] -> False; first : rest -> True) in
-  let roots = (case explicit-roots of
+  let roots = (case native-roots of
         [] -> []
         other -> if has-mutation then
-            explicit-roots
+            native-roots
               <> source-attached-value-roots (env-body-bindings (run.run-bindings))
               <> map (\definition -> case definition of CoreDefinition _ name _ _ _ _ _ -> name) definitions
-          else explicit-roots) in
-  if (case roots of [] -> True; first : rest -> False) || store-error-count (run.run-store) /= 0 then (current, ordinary, definitions) else
-    let demands = native-core-demands roots definitions (reverse (run.run-instances)) in
+          else native-roots) in
+  let demands =
+        (case roots of [] -> []; _ -> native-core-demands roots definitions (reverse (run.run-instances)))
+        <> (case machine-roots of [] -> []; _ -> native-machine-core-demands machine-roots definitions declarations) in
+  if (case demands of [] -> True; first : rest -> False) || store-error-count (run.run-store) /= 0 then (current, ordinary, definitions) else
     case materialize-native-extension has-mutation demands declarations of
       (materialized, added, retired, changed, errors, pool) ->
         let diagnosed = add-diagnostics errors (run.run-store) in

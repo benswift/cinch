@@ -31,7 +31,7 @@ export native-expansion, native-expansion-partition, native-proof-expansion-part
   native-root-requested, native-declaration-names, decl-mutator-roots,
   prepared-native-root-requested
 export native-mutation-targets, native-definition-roots, native-mutation-definition-roots
-export native-core-demands
+export native-core-demands, native-machine-core-demands
 export native-materialized-type-contracts
 export native-referenced-roots
 export NativePool, native-materialized-value-contracts
@@ -455,14 +455,14 @@ native-demand-headers-in name declarations pending = case pending of
   other : rest -> native-demand-headers-in name declarations rest
 
 -- Reuse a complete admitted signature, never an embedded implementation.
-admitted-signature-class: Decl -> list/List Decl -> Bool
-admitted-signature-class declaration declarations = case declaration of
+admitted-signature-class: Bool -> Decl -> list/List Decl -> Bool
+admitted-signature-class allow-laws declaration declarations = case declaration of
   DClass sp name params members -> case native-declaration-document (\symbol -> Some symbol) declaration of
-    Some source -> defining-signature-class (canonical name) (decls-of members) source declarations
+    Some source -> defining-signature-class allow-laws (canonical name) (decls-of members) source declarations
     None -> False
   other -> False
-defining-signature-class: String -> list/List Decl -> Json -> list/List Decl -> Bool
-defining-signature-class identity members source declarations = case declarations of
+defining-signature-class: Bool -> String -> list/List Decl -> Json -> list/List Decl -> Bool
+defining-signature-class allow-laws identity members source declarations = case declarations of
   [] -> False
   DInterface sp home hash doc : rest ->
     let exports = field "exports" doc in
@@ -474,11 +474,11 @@ defining-signature-class identity members source declarations = case declaration
             && json-eq (field "params" nominal) (field "params" declared-class)
             && json-eq (field "parameters" nominal) (field "parameters" declared-class)
             && signature-declaration-methods identity members (field "methods" declared-class) 0
-            && (case field "laws" declared-class of JArrEnd -> True; other -> False)
+            && (allow-laws || (case field "laws" declared-class of JArrEnd -> True; other -> False))
             && native-declaration-member source (field "declarations" (field "native_module" exports))
           other -> False in
-    admitted || defining-signature-class identity members source rest
-  other : rest -> defining-signature-class identity members source rest
+    admitted || defining-signature-class allow-laws identity members source rest
+  other : rest -> defining-signature-class allow-laws identity members source rest
 signature-declaration-methods: String -> list/List Decl -> Json -> Nat -> Bool
 signature-declaration-methods identity members rows slot = case (members, rows) of
   ([], JArrEnd) -> True
@@ -500,12 +500,12 @@ externally-defined-type name declarations = case declarations of
   [] -> False
   DExternal sp symbol "type" ty metadata : rest -> name == symbol || externally-defined-type name rest
   other : rest -> externally-defined-type name rest
-source-needed: list/List Decl -> Decl -> Bool
-source-needed declarations declaration = case declaration of
+source-needed: Bool -> list/List Decl -> Decl -> Bool
+source-needed allow-laws declarations declaration = case declaration of
   DData sp name params constructors -> bool/not (externally-complete-data name constructors declarations)
   DRecord sp name params fields -> bool/not (externally-defined-type name declarations)
   DCodata sp name params fields -> bool/not (externally-defined-type name declarations)
-  DClass sp name params members -> bool/not (externally-defined-type name declarations || admitted-signature-class declaration declarations)
+  DClass sp name params members -> bool/not (externally-defined-type name declarations || admitted-signature-class allow-laws declaration declarations)
   other -> True
 externally-complete-data: String -> list/List (String, TypeExpr) -> list/List Decl -> Bool
 externally-complete-data name constructors declarations = case declarations of
@@ -540,10 +540,10 @@ source-defining-symbol identity declarations = case declarations of
   declaration : rest -> case source-defining-name identity (native-declaration-names declaration) of Some name -> name; None -> source-defining-symbol identity rest
 source-defining-name: String -> list/List String -> Option String
 source-defining-name identity names = case names of [] -> None; name : rest -> if canonical name == identity then Some name else source-defining-name identity rest
-contracted-type-names: list/List Decl -> list/List Decl -> list/List String
-contracted-type-names declarations selected = case selected of
+contracted-type-names: Bool -> list/List Decl -> list/List Decl -> list/List String
+contracted-type-names allow-laws declarations selected = case selected of
   [] -> []
-  declaration : rest -> (if source-needed declarations declaration then [] else native-declaration-names declaration) <> contracted-type-names declarations rest
+  declaration : rest -> (if source-needed allow-laws declarations declaration then [] else native-declaration-names declaration) <> contracted-type-names allow-laws declarations rest
 contract-declarations: NativePool -> list/List Decl -> Result (list/List Diagnostic) (list/List Decl)
 contract-declarations pool declarations = case declarations of
   [] -> Ok []
@@ -712,9 +712,9 @@ demand-native allow-cells references original retained pool source portable pend
         demand-native allow-cells references original retained pool source portable (reached <> next) visited added (reached <> dependencies)
       None -> case hash-map/lookup name portable of
         Some declarations ->
-          let fresh = filter (source-needed original) declarations
+          let fresh = filter (source-needed allow-cells original) declarations
               names = concat-map native-declaration-names declarations
-              reached = concat-map references fresh <> contracted-type-names original declarations
+              reached = concat-map references fresh <> contracted-type-names allow-cells original declarations
           in demand-native allow-cells references original retained pool (declaration-index fresh source) portable (reached <> next) (bool-index names visited) (added <> fresh) (reached <> dependencies)
         None -> case demanded-foreign-header allow-cells name original None of
           Err reason -> Err [Diagnostic "bootstrap.mutate" (Span 0 0 1 1) reason]
@@ -734,7 +734,6 @@ demand-native allow-cells references original retained pool source portable pend
               else if present name (pool.unsupported) && bool/not (foreign-identity name original) && bool/not (admitted-refinement-header name original) && bool/not (admitted-signature-header name original) then
               Err [Diagnostic "bootstrap.mutate" (Span 0 0 1 1) ("native checked execution requires unsupported portable body: " <> canonical name <> " (selected headers: " <> native-demand-headers name original <> ")")]
               else demand-native allow-cells references original retained pool source portable next visited added dependencies
-
 native-mutation-targets: list/List Decl -> list/List String
 native-mutation-targets declarations = case declarations of
   [] -> []
@@ -801,3 +800,47 @@ evidence-demands evidence = case evidence of
   CEInstance sp ty name actuals arguments -> name : evidence-demands arguments
   CEArgument sp first rest -> evidence-demands first <> evidence-demands rest
   other -> []
+
+-- Follow checked value callees for temporal-mc without demanding
+-- type/signature/method names or stdlib class dictionaries that
+-- temporal-mc already evaluates via built-in method dispatch.
+external-value-names: list/List Decl -> HashMap String Bool -> HashMap String Bool
+external-value-names declarations acc = case declarations of
+  [] -> acc
+  declaration : rest -> case declaration of
+    DExternal _ name "value" _ _ -> external-value-names rest (hash-map/insert name True acc)
+    DExternal _ name "native-deferred" _ metadata ->
+      if (case field "category" metadata of JStr "value" -> True; other -> False) then
+        external-value-names rest (hash-map/insert name True acc)
+      else external-value-names rest acc
+    other -> external-value-names rest acc
+native-machine-core-demands: list/List String -> list/List CoreDefinition -> list/List Decl -> list/List String
+native-machine-core-demands roots definitions declarations =
+  machine-demand-loop roots definitions (external-value-names declarations empty) empty []
+#[diverges]
+machine-demand-loop: list/List String -> list/List CoreDefinition -> HashMap String Bool -> HashMap String Bool -> list/List String -> list/List String
+machine-demand-loop pending definitions external-values seen demanded = case pending of
+  [] -> demanded
+  name : rest -> if present name seen then machine-demand-loop rest definitions external-values seen demanded else
+    let visited = hash-map/insert name True seen in
+    case checked-definition name definitions of
+      Some definition -> machine-demand-loop (machine-clause-demands (definition.clauses) <> rest) definitions external-values visited demanded
+      None ->
+        if present name external-values then
+          machine-demand-loop rest definitions external-values visited (name : demanded)
+        else machine-demand-loop rest definitions external-values visited demanded
+machine-clause-demands: list/List CoreClause -> list/List String
+machine-clause-demands clauses = case clauses of
+  [] -> []
+  CoreClause sp patterns body : rest -> machine-term-demands body <> machine-clause-demands rest
+#[diverges]
+machine-terms-demands: list/List CoreTerm -> list/List String
+machine-terms-demands terms = case terms of
+  [] -> []
+  first : rest -> machine-term-demands first <> machine-terms-demands rest
+#[diverges]
+machine-term-demands: CoreTerm -> list/List String
+machine-term-demands term = (case term of
+  CUse sp ty (GlobalSymbol name) role actuals -> if role == "intrinsic" || role == "constructor" then [] else [name]
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> if role == "intrinsic" || role == "constructor" then [] else [name]
+  other -> []) <> machine-terms-demands (core-term-children term)

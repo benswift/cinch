@@ -1071,7 +1071,11 @@ parse-type-atom-base-f toks src fuel =
             PBad -> PBad)
           _ -> PBad)
         "(" -> parse-paren-type-f (sp-of t) rest src (fuel - 1)
-        "[" -> parse-list-type-f (sp-of t) rest src (fuel - 1)
+        "[" -> if has-row-tail-in-brackets rest 1 then
+          (case effect-row-items-f rest src [] [] (fuel - 1) of
+            POk row (close : tail) | is-punct-t (lt-token close) "]" -> POk row tail
+            other -> PBad)
+          else parse-list-type-f (sp-of t) rest src (fuel - 1)
         "\\" -> parse-index-lambda-f (sp-of t) rest src [] (fuel - 1)
         "{" -> if not (lt-virtual t) then parse-brace-refinement-f (sp-of t) rest src (fuel - 1) else PBad
         _ -> PBad

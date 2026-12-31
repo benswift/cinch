@@ -2047,7 +2047,17 @@ pub unsafe extern "C" fn cinch_io_read(len: i64) -> i64 {
 /// A sleep of 0 is a yield.
 #[unsafe(no_mangle)]
 pub extern "C" fn cinch_io_sleep(millis: i64) -> i64 {
-    let wait = std::time::Duration::from_millis(millis.max(0) as u64);
+    let clamped_ms = millis.max(0);
+    #[cfg(not(target_family = "wasm"))]
+    if let Some(_res) = crate::waker::try_call_driver_hook(
+        crate::waker::DRIVER_SLOT_SLEEP_NS,
+        clamped_ms.saturating_mul(1_000_000),
+        0,
+        0,
+    ) {
+        return 0;
+    }
+    let wait = std::time::Duration::from_millis(clamped_ms as u64);
     if wait.is_zero() {
         crate::sched::yield_now();
         return 0;
