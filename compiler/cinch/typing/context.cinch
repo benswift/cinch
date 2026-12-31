@@ -58,7 +58,8 @@ import cinch/type/syntax (
   UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexMath, UIndexStructural,
   UPi, UProofFun, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, URowJoin, USigma,
   UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageMany, UsageOne, UsageZero, arrow-usage-text,
-  cell, has-forall, integer-carrier, quants-of, value-kind, wide-carrier
+  borrow-constructor-kind, cell, has-forall, in-type, in-type-parts, integer-carrier, quants-of,
+  strip-in-type, value-kind, wide-carrier
 )
 import cinch/typing/mult (
   MultiplicityIndex, prepare-multiplicities, annotate-usage-restriction-certificate, contains-closure, declared-nominal-mult, structural-type-is-restricted,
@@ -660,8 +661,17 @@ pattern-type pattern = case pattern of
   other -> UError
 char-value: String -> Bool
 char-value text = case unpack text of [first] -> True; other -> False
+wrap-in-fields: UType -> UType -> UType
+wrap-in-fields region fields = case fields of
+  UArg first rest -> UArg (in-type region first) (wrap-in-fields region rest)
+  other -> other
 tuple-fields: UType -> Option UType
-tuple-fields ty = case ty of UTuple fields -> Some fields; UCon name KType -> if name == "Unit" then Some UEnd else None; other -> None
+tuple-fields ty = case ty of
+  UApp (UApp (UCon name (KFun KRegion (KFun KType KType))) region) inner | name == "In" ->
+    case tuple-fields inner of Some fields -> Some (wrap-in-fields region fields); None -> None
+  UTuple fields -> Some fields
+  UCon name KType -> if name == "Unit" then Some UEnd else None
+  other -> None
 open-pattern-types: list/List Nat -> TypeScope -> Option TypeScope
 open-pattern-types ids scope = case ids of
   [] -> Some scope
@@ -692,10 +702,10 @@ pattern-scope context scope expected pattern = if not (wf context scope expected
           None -> None)
       other -> None)
     other -> case tuple-fields other of Some types -> tuple-patterns context scope types fields; None -> None
-  CPInt sp ty text -> if integer-carrier ty || wide-carrier ty then Some scope else None
-  CPString sp ty text -> if string-type ty then Some scope else None
-  CPChar sp ty text -> if type-is "Char" ty && char-value text then Some scope else None
-  CPSymbol sp ty text -> if type-is "Symbol" ty then Some scope else None
+  CPInt sp ty text -> let c = strip-in-type ty in if integer-carrier c || wide-carrier c then Some scope else None
+  CPString sp ty text -> if string-type (strip-in-type ty) then Some scope else None
+  CPChar sp ty text -> if type-is "Char" (strip-in-type ty) && char-value text then Some scope else None
+  CPSymbol sp ty text -> if type-is "Symbol" (strip-in-type ty) then Some scope else None
   other -> None
 arrow-pattern-scope: TypingContext -> TypeScope -> UType -> UType -> CorePattern -> Option TypeScope
 arrow-pattern-scope context scope function domain pattern = case pattern of
@@ -907,6 +917,7 @@ copyable-type-in-cached data-map usage copy-cache seen fuel ty = if fuel == 0 th
     else copyable-data-in data-map usage copy-cache seen remaining ty
   UApp (UApp (UCon name kind) region) carrier -> if name == "Ref" then
     (case borrowed-carrier base of Some payload -> True; None -> False)
+    else if name == "In" && kind-equal kind borrow-constructor-kind then copyable-type-in-cached data-map usage copy-cache seen remaining carrier
     else if name == "FixedArray" then copyable-type-in-cached data-map usage copy-cache seen remaining carrier
     else copyable-data-in data-map usage copy-cache seen remaining ty
   UCon name KType -> is-copyable-prim-name name
@@ -1051,7 +1062,9 @@ task-shareable-walk context seen fuel ty = if fuel == 0 then None else let base 
         Some seen1 -> task-shareable-walk context seen1 (fuel - 1) region)
     else (case borrow-type-parts base of
       Some (False, lifetime, carrier) -> task-shareable-walk context seen (fuel - 1) carrier
-      other -> task-data-walk context True seen fuel ty)
+      other -> case in-type-parts (task-base ty) of
+        Some (lifetime, carrier) -> task-shareable-walk context seen (fuel - 1) carrier
+        None -> task-data-walk context True seen fuel ty)
   URigid id name level KRegion -> Some seen
   UBound id name KRegion -> Some seen
   other -> task-data-walk context True seen fuel ty
@@ -1211,7 +1224,9 @@ share-summary-walk datas usage seen fuel ty = if fuel == 0 then None else case t
         Some seen1 -> share-summary-walk datas usage seen1 (fuel - 1) region)
     else (case borrow-type-parts (task-base ty) of
       Some (False, lifetime, carrier) -> share-summary-walk datas usage seen (fuel - 1) carrier
-      other -> share-summary-data-walk datas usage seen fuel ty)
+      other -> case in-type-parts (task-base ty) of
+        Some (lifetime, carrier) -> share-summary-walk datas usage seen (fuel - 1) carrier
+        None -> share-summary-data-walk datas usage seen fuel ty)
   URigid id name level KRegion -> Some seen
   UBound id name KRegion -> Some seen
   other -> share-summary-data-walk datas usage seen fuel ty
@@ -1806,7 +1821,7 @@ task-forwarder-names definitions = filter-map (\definition -> if task-source-for
 #[diverges]
 task-transfer-safe: TypingContext -> list/List UType -> Nat -> UType -> Bool
 task-transfer-safe context seen fuel ty = if fuel == 0 then False else
-  let base = task-base ty
+  let base = strip-in-type (task-base ty)
       remaining = fuel - 1
   in case borrow-type-parts base of
     Some (mutable, region, carrier) -> not mutable && task-shareable context [] remaining carrier

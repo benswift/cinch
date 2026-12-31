@@ -525,7 +525,7 @@ main =
   in a + b + c
 ```
 
-Aborting guards also narrow refinement facts: after `if n <= 0 then throw 99 else ()`, subsequent code knows `0 < n` (see [control-flow facts](06-refinements.md#control-flow-facts)). For `O(1)` prompt escape or byte-budget bounds in pure sub-computations, see [region-delimited arenas (`effect/arena`)](25-allocators.md#region-delimited-arenas-and-budgets-effectarena). The planned paired `try ... catch` syntax, `Throwable` evidence, and structured trace format are described under [paired try catch, traces, and streaming serde](#paired-try-catch-traces-and-streaming-serde).
+Aborting guards also narrow refinement facts: after `if n <= 0 then throw 99 else ()`, subsequent code knows `0 < n` (see [control-flow facts](06-refinements.md#control-flow-facts)). For `O(1)` out-of-memory recovery and byte-budget bounds in pure sub-computations, see [`mem/heap` (`try-with-heap`, `heap/fixed`, `heap/limit`)](25-allocators.md#single-heap-scopes-budgets-telemetry-and-loops). The planned paired `try ... catch` syntax, `Throwable` evidence, and structured trace format are described under [paired try catch, traces, and streaming serde](#paired-try-catch-traces-and-streaming-serde).
 
 ## Handler boundaries
 

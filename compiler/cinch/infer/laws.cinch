@@ -1027,6 +1027,7 @@ bisim-builds-constructor expr = case expr of
   ERecord _ name _ -> name == "Bisim"
   EAnn _ body _ -> bisim-builds-constructor body
   EForget _ _ body -> bisim-builds-constructor body
+  EAttr _ _ body -> bisim-builds-constructor body
   ELetScope _ body -> bisim-builds-constructor body
   ELet _ _ body -> bisim-builds-constructor body
   ELocalGroup _ _ body -> bisim-builds-constructor body
@@ -1046,6 +1047,7 @@ strip-obs-lambdas expr = case expr of
   ELam _ _ body -> strip-obs-lambdas body
   EAnn _ body _ -> strip-obs-lambdas body
   EForget _ _ body -> strip-obs-lambdas body
+  EAttr _ _ body -> strip-obs-lambdas body
   other -> expr
 
 #[diverges]
@@ -1102,6 +1104,7 @@ walk-bisim-guard later-obs scc guarded expr = case expr of
     walk-bisim-guard-fields later-obs scc fields
   EAnn _ body _ -> walk-bisim-guard later-obs scc guarded body
   EForget _ _ body -> walk-bisim-guard later-obs scc guarded body
+  EAttr _ _ body -> walk-bisim-guard later-obs scc guarded body
   ELetScope _ body -> walk-bisim-guard later-obs scc guarded body
   EIf _ cond yes no -> first-guard-error
     (walk-bisim-guard later-obs scc False cond)
@@ -1183,6 +1186,7 @@ all-rec-calls-decrease fn param-idx param-name smaller expr = case expr of
     && all-rec-calls-decrease fn param-idx param-name smaller n
   EAnn _ body _ -> all-rec-calls-decrease fn param-idx param-name smaller body
   EForget _ _ body -> all-rec-calls-decrease fn param-idx param-name smaller body
+  EAttr _ _ body -> all-rec-calls-decrease fn param-idx param-name smaller body
   ELetScope _ body -> all-rec-calls-decrease fn param-idx param-name smaller body
   ELet _ _ body -> all-rec-calls-decrease fn param-idx param-name smaller body
   EProject _ base _ -> all-rec-calls-decrease fn param-idx param-name smaller base

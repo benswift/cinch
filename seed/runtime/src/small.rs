@@ -175,7 +175,8 @@ fn empty() -> *mut Page {
 /// The page of a block this allocator owns.
 #[inline(always)]
 fn page_of(p: *const u8) -> *mut Page {
-    (p as usize & !(PAGE - 1)) as *mut Page
+    let off = crate::sys::untag_addr(p as usize) & (PAGE - 1);
+    p.wrapping_sub(off) as *mut Page
 }
 
 /// The remote-free list on a cache line of its own, so pushes from other
@@ -271,7 +272,8 @@ pub(crate) fn owns(p: *const u8) -> bool {
     // A block reaches another thread only through a synchronisation that
     // also publishes the range, so relaxed loads see it; before the range
     // exists both are 0 and nothing is owned.
-    (p as usize).wrapping_sub(HOT.range_base.load(Relaxed)) < HOT.range_len.load(Relaxed)
+    crate::sys::untag_addr(p as usize).wrapping_sub(HOT.range_base.load(Relaxed))
+        < HOT.range_len.load(Relaxed)
 }
 
 /// The size of the class of `p`, a live block of this allocator.
@@ -978,6 +980,7 @@ pub(crate) fn sync_fast_sole_heap() {
         && st != SOLE_UNCLAIMED
         && st != SOLE_CLAIMING
         && st != SOLE_RETIRED
+        && !crate::allocator::has_active_scoped_heaps()
         && crate::heap::inline_alloc_allowed()
     {
         CINCH_FAST_SOLE_HEAP_V2.store(HOT.sole_heap.load(Relaxed), Release);
@@ -1221,7 +1224,7 @@ impl Shared {
             self.limit = base + size;
             self.next = base;
             self.committed = base;
-            HOT.range_base.store(base, Release);
+            HOT.range_base.store(crate::sys::untag_addr(base), Release);
             HOT.range_len.store(size, Release);
             return;
         }

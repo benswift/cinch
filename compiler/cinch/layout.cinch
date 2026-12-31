@@ -18,7 +18,7 @@ import cinch/type/syntax (
   KRegion, KType, Quant, Store, UApp, UBound, UCompare, UCon, UForall, UFun, UFunEff, UIndex,
   UIndexForget, UIndexMath, UIndexPromote, UMeta, UPi, UProofFun, UPropAnd, UPropNonZero,
   UPropNonZeroPending, UPropNot, UQual, URefine, URequire, URigid, USigma, UTuple, UType,
-  UUsageArrow, add-error
+  UUsageArrow, add-error, strip-in-type
 )
 import cinch/usage (UsageShape, usage-single-field)
 import data/char (code)
@@ -736,7 +736,8 @@ scalar-niche-domain word-bits name =
 
 #[diverges]
 extract-niche-domain: Nat -> list/List Request -> list/List String -> list/List CoreData -> list/List UsageShape -> list/List String -> UType -> Result String NicheDomain
-extract-niche-domain word-bits layouts autos datas shapes seen ty =
+extract-niche-domain word-bits layouts autos datas shapes seen raw-ty =
+  let ty = strip-in-type raw-ty in
   case borrow-type-parts ty of
     Some (is-mut, reg, inner) -> if is-mut then Ok (NicheNonNullObj []) else extract-niche-domain word-bits layouts autos datas shapes seen inner
     None -> case refinement-view ty of

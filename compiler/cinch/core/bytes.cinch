@@ -821,7 +821,7 @@ total-core-call bindings index scope term = case total-core-head term of
     Some (arguments, references) -> if byte-length-function (core-type term) ty name role then
       (case arguments of [argument] -> Some (total-core-primitive "BytesLen" [argument], references); other -> None)
       else case total-core-indexed-definition name index of
-        Some definition -> if role /= "value" || not (contract-equal ty (scheme-body (definition.scheme))) then None else
+        Some definition -> if (role /= "value" && not (role == "external" && string-starts-with "i." name)) || not (contract-equal ty (scheme-body (definition.scheme))) then None else
           (case export-global name of
             Ok native -> Some (JObj "node" (JStr "call") (JObj "target" (JStr native) (JObj "arguments" (total-core-json-list arguments) JObjEnd)), name : references)
             Err error -> None)

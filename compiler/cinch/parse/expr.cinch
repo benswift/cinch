@@ -10,7 +10,8 @@ import cinch/parse/pattern (
   expect-punct-t, expect-word-t, finish-app, fold-by-terms, forget-atom-types, forget-token-groups
 )
 import cinch/parse/pattern (
-  group-opens, handler-returns, infix-expression, is-any-tree-close, is-builtin-tactic-name
+  group-opens, handler-returns, infix-expression, inline-attribute, is-any-tree-close,
+  is-builtin-tactic-name
 )
 import cinch/parse/pattern (
   is-param-builtin-tactic-name, join-strings-with, let-patterns, local-spine, lower-by-steps
@@ -62,7 +63,8 @@ import data/string hiding (
 )
 import data/string as string
 import text/lex (
-  LToken, TChar, TCon, TEOF, TFloat, TInt, TLArrowOpt, TOp, TOpticDot, TPrimFrag, TPunct, TStr,
+  LToken, TAttr, TChar, TCon, TEOF, TFloat, TInt, TLArrowOpt, TOp, TOpticDot, TPrimFrag, TPunct,
+  TStr,
   TTickName, TTickType, TVar, TWord, Token, lt-token, lt-virtual, span-col, span-end, span-start
 )
 import text/lex as lex
@@ -972,6 +974,13 @@ parse-atom-base fuel toks src fix =
   if fuel == 0 then PBad
   else case toks of
     t : rest -> case lt-token t of
+      TAttr text ->
+        let after = case rest of
+              semi : more | lt-virtual semi && is-punct-t (lt-token semi) ";" -> more
+              _ -> rest
+        in case parse-expr-f (fuel - 1) after src fix of
+          POk inner more -> POk (EAttr (span-join (sp-of t) (expr-span inner)) text inner) more
+          PBad -> PBad
       TOpticDot -> parse-optic-literal (fuel - 1) (sp-of t) rest src fix
       TInt s -> POk (ELitInt (sp-of t) s) rest
       TFloat s -> POk (ELitFloat (sp-of t) s) rest
@@ -1855,6 +1864,22 @@ alt-step fuel toks src fix acc =
 #[decreases(fuel)]
 parse-alt: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps (Pat, Expr)
 parse-alt fuel toks src fix =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TAttr text ->
+        let after = case rest of
+              semi : more | lt-virtual semi && is-punct-t (lt-token semi) ";" -> more
+              _ -> rest
+        in case parse-alt (fuel - 1) after src fix of
+          POk (p, body) tail -> POk (p, EAttr (span-join (sp-of t) (expr-span body)) text body) tail
+          PBad -> PBad
+      _ -> parse-alt-body (fuel - 1) toks src fix
+    [] -> PBad
+
+#[decreases(fuel)]
+parse-alt-body: Nat -> List LToken -> Bytes -> List (String, Fix) -> Ps (Pat, Expr)
+parse-alt-body fuel toks src fix =
   if fuel == 0 then PBad
   else case parse-pat toks src of
     POk p rest -> case rest of

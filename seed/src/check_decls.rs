@@ -37,6 +37,107 @@ fn managed_prim_scheme_ty(op: crate::managed::ManagedOp) -> Ty {
     }
 }
 
+fn heap_prim_scheme_ty(op: crate::core::HeapOp) -> Ty {
+    use crate::core::HeapOp;
+    use crate::types::{EffLabel, EffRow, Mult, PtrRole, RowTail, Scalar};
+    let usize_ty = Ty::Prim(Scalar::Usize);
+    let raw_u8 = Ty::Ptr { role: PtrRole::Raw, pointee: Box::new(Ty::Prim(Scalar::U8)) };
+    let maybe_null_raw_u8 = Ty::Ptr { role: PtrRole::MaybeNull, pointee: Box::new(raw_u8.clone()) };
+    let heap_ty = Ty::Adt("mem/heap.Heap".into(), Vec::new());
+    let slab_ty = Ty::Adt("mem/heap.Slab".into(), Vec::new());
+    let inst_ty = Ty::Adt("mem/heap.Instance".into(), Vec::new());
+    let opt = |t: Ty| Ty::Adt("data/core.Option".into(), vec![t]);
+    let row_e = || EffRow { labels: Vec::new(), tail: RowTail::Rigid("e".into()) };
+    let a = || Ty::Param("a".into());
+    let s = || Ty::Param("s".into());
+    let r = || Ty::Param("r".into());
+    let h = || Ty::Param("h".into());
+    match op {
+        HeapOp::CacheLineBytes | HeapOp::GlobalHandle => Ty::fun(Ty::Unit, usize_ty),
+        HeapOp::SlabFromStatic | HeapOp::SlabFromRange | HeapOp::SlabFromRangeUncached => {
+            Ty::funs(&[raw_u8, usize_ty], slab_ty)
+        }
+        HeapOp::SlabCapacity => Ty::fun(slab_ty, usize_ty),
+        HeapOp::SlabLoadUsize => Ty::funs(&[slab_ty, usize_ty.clone()], usize_ty),
+        HeapOp::SlabStoreUsize => Ty::funs(&[slab_ty, usize_ty.clone(), usize_ty], Ty::Unit),
+        HeapOp::SpecDefault | HeapOp::SpecSystem => Ty::fun(Ty::Unit, heap_ty),
+        HeapOp::SpecBumpOver | HeapOp::SpecSynchronized | HeapOp::SpecZeroOnFree => {
+            Ty::fun(heap_ty.clone(), heap_ty)
+        }
+        HeapOp::SpecFixed | HeapOp::SpecPool => Ty::fun(usize_ty, heap_ty),
+        HeapOp::SpecFixedOn | HeapOp::SpecPoolOn => Ty::fun(slab_ty, heap_ty),
+        HeapOp::SpecLimit => Ty::funs(&[usize_ty, heap_ty.clone()], heap_ty),
+        HeapOp::SpecFromSlab | HeapOp::SpecFromSlabOn => {
+            let first = if matches!(op, HeapOp::SpecFromSlab) { usize_ty.clone() } else { slab_ty.clone() };
+            let alloc_cb = Ty::funs(
+                &[s(), slab_ty.clone(), usize_ty.clone(), usize_ty.clone()],
+                Ty::Tuple(vec![s(), opt(usize_ty.clone())]),
+            );
+            let free_cb = Ty::funs(
+                &[s(), slab_ty.clone(), usize_ty.clone(), usize_ty.clone(), usize_ty.clone()],
+                s(),
+            );
+            let resize_cb = opt(Ty::funs(
+                &[s(), slab_ty, usize_ty.clone(), usize_ty.clone(), usize_ty.clone(), usize_ty],
+                Ty::Tuple(vec![s(), Ty::Bool]),
+            ));
+            Ty::funs(&[first, s(), alloc_cb, free_cb, resize_cb], heap_ty)
+        }
+        HeapOp::SpecFromRaw => {
+            let alloc_cb = Ty::funs(&[usize_ty.clone(), usize_ty.clone()], maybe_null_raw_u8.clone());
+            let free_cb = Ty::funs(&[raw_u8.clone(), usize_ty.clone(), usize_ty.clone()], Ty::Unit);
+            let resize_cb = opt(Ty::funs(
+                &[raw_u8.clone(), usize_ty.clone(), usize_ty.clone(), usize_ty.clone()],
+                Ty::Bool,
+            ));
+            let realloc_cb = opt(Ty::funs(
+                &[raw_u8, usize_ty.clone(), usize_ty.clone(), usize_ty],
+                maybe_null_raw_u8,
+            ));
+            Ty::funs(&[alloc_cb, free_cb, resize_cb, realloc_cb], heap_ty)
+        }
+        HeapOp::With => {
+            let thunk = Ty::fun_eff(Ty::Unit, row_e(), a());
+            Ty::fun(heap_ty, Ty::fun_mult(thunk, Mult::One, row_e(), a()))
+        }
+        HeapOp::TryWith => {
+            let thunk = Ty::fun_eff(Ty::Unit, EffRow::pure(), a());
+            Ty::funs(&[heap_ty, thunk, Ty::fun(a(), r()), Ty::fun(Ty::Unit, r())], r())
+        }
+        HeapOp::Measure => {
+            let thunk = Ty::fun_eff(Ty::Unit, row_e(), a());
+            let cb = Ty::funs(
+                &[a(), usize_ty.clone(), usize_ty.clone(), usize_ty.clone(), usize_ty],
+                r(),
+            );
+            Ty::fun(
+                heap_ty,
+                Ty::fun_mult(thunk, Mult::One, EffRow::pure(), Ty::fun_eff(cb, row_e(), r())),
+            )
+        }
+        HeapOp::Open => {
+            let wrap = Ty::fun(usize_ty, h());
+            let body = Ty::fun_eff(h(), row_e(), a());
+            Ty::fun(heap_ty, Ty::fun(wrap, Ty::fun_mult(body, Mult::One, row_e(), a())))
+        }
+        HeapOp::Create => Ty::fun_eff(heap_ty, EffRow::closed(vec![EffLabel::plain("IO")]), inst_ty),
+        HeapOp::Use => {
+            let wrap = Ty::fun(usize_ty, h());
+            let body = Ty::fun_eff(h(), row_e(), a());
+            Ty::fun(inst_ty, Ty::fun(wrap, Ty::fun_mult(body, Mult::One, row_e(), a())))
+        }
+        HeapOp::In => {
+            let thunk = Ty::fun_eff(Ty::Unit, row_e(), a());
+            Ty::fun(usize_ty, Ty::fun_mult(thunk, Mult::One, row_e(), Ty::in_region("r", a())))
+        }
+        HeapOp::Loop => {
+            let step_sa = Ty::Adt("mem/heap.Step".into(), vec![s(), a()]);
+            let step_cb = Ty::fun_eff(s(), row_e(), step_sa);
+            Ty::fun(heap_ty, Ty::fun(s(), Ty::fun_eff(step_cb, row_e(), a())))
+        }
+    }
+}
+
 fn prim_scheme(op: PrimOp) -> Scheme {
     let (args, res) = op.sig();
     let ty = if let PrimOp::MVar { op, .. } = op {
@@ -96,7 +197,12 @@ fn prim_scheme(op: PrimOp) -> Scheme {
             scheme.row_params = op.row_params();
             scheme.ty = managed_prim_scheme_ty(op);
         }
-        PrimOp::Alloc { op, .. } => scheme.params = op.params(),
+        PrimOp::Heap { op, .. } => {
+            scheme.params = op.params();
+            scheme.region_params = op.region_params();
+            scheme.row_params = op.row_params();
+            scheme.ty = heap_prim_scheme_ty(op);
+        }
         PrimOp::Platform(crate::core::PlatformOp::QueryExhausted) => {
             scheme.params = vec!["a".into()];
         }
@@ -520,7 +626,7 @@ fn builtin_type_name(name: &str) -> bool {
             | "ReifiedField" | "ReifiedCtor" | "ReifiedType"
             | "IoCap" | "FileReadCap" | "FileWriteCap" | "ProcCap"
             | "Scope" | "Task"
-            | "Thunk" | "Lazy" | "Later" | "Ref" | "Mut" | "Runtime"
+            | "Thunk" | "Lazy" | "Later" | "Ref" | "Mut" | "In" | "Global" | "Runtime"
             | "RawPtr" | "Borrowed" | "Retained" | "Owned" | "Out" | "MaybeNull"
             | "CChar" | "CUchar" | "CShort" | "CUshort" | "CInt" | "CUint"
             | "CLong" | "CULong" | "CLongLong" | "CULongLong" | "CSize" | "SizeT"
@@ -1547,6 +1653,20 @@ impl Checker {
                 refine: None,
             });
         }
+        self.types.entry("In".to_string()).or_default().push(TypeKind {
+            strict_positive_payload: None,
+            data_family: false,
+            module: "<builtin>".into(),
+            name: "In".into(),
+            identity: "In".into(),
+            arity: 2,
+            param_kinds: vec![ParamKind::Region, ParamKind::Type],
+            ctors: Vec::new(),
+            fields: None,
+            field_erased: Vec::new(),
+            opaque: false,
+            refine: None,
+        });
         let unit = Ty::Unit;
         let bool_ty = Ty::Bool;
         let nat = Ty::Nat;
@@ -5135,15 +5255,8 @@ impl Checker {
         if let Some(hp) = set.hotpatch {
             self.record_hotpatch_entry(&module, "fn", &name.text, hp);
         }
-        if let Some((role, hook_span)) = set.global_alloc {
-            self.record_global_alloc_hook(
-                role,
-                &fn_key,
-                &module,
-                &name.text,
-                false,
-                hook_span,
-            )?;
+        if let Some(gh_span) = set.global_heap {
+            self.record_global_heap(&fn_key, &module, &name.text, gh_span)?;
         }
         let logical = match modifier.as_ref().map(|m| m.text.as_str()) {
             None => None,
@@ -5775,7 +5888,7 @@ impl Checker {
                 name,
                 "Nat" | "Int" | "Bool" | "Unit" | "Bytes" | "Symbol"
                     | "Array" | "FixedArray" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "AtomicCell" | "RwLockCell" | "ChannelCell" | "SelectCell"
-                    | "Thunk" | "Lazy" | "Later" | "Ref" | "Mut" | "Runtime"
+                    | "Thunk" | "Lazy" | "Later" | "Ref" | "Mut" | "In" | "Global" | "Runtime"
                     | "Type" | "Prop"
             )
     }
@@ -7999,7 +8112,34 @@ impl Checker {
         }
         flat.extend(row_decls);
         let mut insert_lint_attr =
-            |attr_name: &str, raw: &str, attr_span: ast::Span, target: Option<String>| -> Result<()> {
+            |a: &ast::Attribute, target: Option<String>| -> Result<()> {
+                match a.resolved_heap {
+                    Some(ast::ResolvedHeapAttr::HeapPromoteAllow) => {
+                        self.meta_state
+                            .allow_lints
+                            .insert(("heap-promote".to_string(), target));
+                        return Ok(());
+                    }
+                    Some(ast::ResolvedHeapAttr::HeapPromoteWarn) => {
+                        self.warn_lints.insert(("heap-promote".to_string(), target));
+                        return Ok(());
+                    }
+                    Some(ast::ResolvedHeapAttr::HeapPromoteDeny) => {
+                        self.meta_state
+                            .deny_lints
+                            .insert(("heap-promote".to_string(), target));
+                        return Ok(());
+                    }
+                    Some(_) => return Ok(()),
+                    None => {}
+                }
+                let an = a.name();
+                if an != "allow" && an != "deny" && an != "warn" {
+                    return Ok(());
+                }
+                let attr_name = an.as_str();
+                let raw = a.args.as_deref().unwrap_or("");
+                let attr_span = a.span;
                 let parts = crate::meta_driver::split_attr_args(raw);
                 let mut codes: Vec<String> = Vec::new();
                 let mut reason: Option<String> = None;
@@ -8021,6 +8161,25 @@ impl Checker {
                     }
                 }
                 for code in codes {
+                    if attr_name == "allow" && code == "alloc" {
+                        return Err(Error::at(
+                            attr_span,
+                            "`#[allow(alloc)]` was removed: import `allow-alloc` from `mem/heap` and use `#[allow-alloc]` instead",
+                        ));
+                    }
+                    if code == "heap-promote" {
+                        let level = match attr_name {
+                            "allow" => "Allow",
+                            "warn" => "Warn",
+                            _ => "Deny",
+                        };
+                        return Err(Error::at(
+                            attr_span,
+                            format!(
+                                "`#[{attr_name}(heap-promote)]` was removed: import `heap-promote` and `{level}` from `mem/heap` and use `#[heap-promote {level}]` instead"
+                            ),
+                        ));
+                    }
                     if attr_name == "allow" {
                         // Match the native frontend's default inline suppression policy.
                         if code.starts_with("arch/") || code.starts_with("slop/") {
@@ -8034,15 +8193,14 @@ impl Checker {
                         self.meta_state.allow_lints.insert((code, target.clone()));
                     } else if attr_name == "deny" {
                         self.meta_state.deny_lints.insert((code, target.clone()));
+                    } else if attr_name == "warn" {
+                        self.warn_lints.insert((code, target.clone()));
                     }
                 }
                 Ok(())
             };
         for a in &all_mod_attrs {
-            let an = a.name();
-            if an == "allow" || an == "deny" {
-                insert_lint_attr(&an, a.args.as_deref().unwrap_or(""), a.span, Some(module.clone()))?;
-            }
+            insert_lint_attr(a, Some(module.clone()))?;
         }
         for (decl_attrs, d) in &flat {
             let dname_opt: Option<&str> = match d {
@@ -8069,10 +8227,7 @@ impl Checker {
                 .map(|dn| crate::meta_tables::qualified_meta_symbol(&module, dn))
                 .or_else(|| Some(module.clone()));
             for a in decl_attrs {
-                let an = a.name();
-                if an == "allow" || an == "deny" {
-                    insert_lint_attr(&an, a.args.as_deref().unwrap_or(""), a.span, target.clone())?;
-                }
+                insert_lint_attr(a, target.clone())?;
             }
         }
 
@@ -8612,15 +8767,8 @@ impl Checker {
                     if let Some(hp) = set.hotpatch {
                         self.record_hotpatch_entry(&module, "fn", &eq.name.text, hp);
                     }
-                    if let Some((role, hook_span)) = set.global_alloc {
-                        self.record_global_alloc_hook(
-                            role,
-                            &fn_key,
-                            &module,
-                            &eq.name.text,
-                            false,
-                            hook_span,
-                        )?;
+                    if let Some(gh_span) = set.global_heap {
+                        self.record_global_heap(&fn_key, &module, &eq.name.text, gh_span)?;
                     }
                     if set.simp {
                         if modifier.as_ref().map(|m| m.text.as_str()) != Some("proof") {
@@ -8779,10 +8927,10 @@ impl Checker {
                                 "`#[byval]` and `#[sret]` spell an aggregate boundary; a compiler intrinsic marshals no aggregate",
                             ));
                         }
-                        if let Some((_, hook_span)) = set.global_alloc {
+                        if let Some(gh_span) = set.global_heap {
                             return Err(Error::at(
-                                hook_span,
-                                "`#[global-allocator]` attaches to a function definition or external C `foreign import`, not a compiler intrinsic",
+                                gh_span,
+                                "`#[global-heap]` attaches to a top-level `Heap` binding, not a compiler intrinsic",
                             ));
                         }
                         if !f.is_import {
@@ -8833,13 +8981,13 @@ impl Checker {
                                 .map_err(|m| Error::at(f.span, crate::diagnostic!("intrinsic {} is declared {}, but {}", f.symbol, s.ty, m)))?;
                         }
                         let rendered = render_scheme(&s);
-                        let kind = if matches!(op, PrimOp::Ad { .. } | PrimOp::Array { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. }) {
+                        let kind = if matches!(op, PrimOp::Ad { .. } | PrimOp::Array { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Heap { .. }) {
                             let (args, result) = op.sig();
                             let repr_params = args.iter().map(|t| crate::repr::repr_of(t, &expected.params, self, &mut |_| {})).collect();
                             // A cell read answers the value's own class,
                             // which the unit's copies resolve per vector;
                             // every array operation answers a block.
-                            let repr_result = matches!(op, PrimOp::Ad { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. })
+                            let repr_result = matches!(op, PrimOp::Ad { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Heap { .. })
                                 .then(|| crate::repr::repr_of(&result, &expected.params, self, &mut |_| {}));
                             let mut hints = crate::core::FnHints::default();
                             if matches!(op, PrimOp::Managed { op: crate::managed::ManagedOp::KeepAlive, .. }) {
@@ -8991,20 +9139,16 @@ impl Checker {
                                 },
                                 f.span,
                             )?;
-                            if let Some((role, hook_span)) = set.global_alloc {
-                                self.record_global_alloc_hook(
-                                    role,
-                                    &unit,
-                                    &module,
-                                    &f.name.text,
-                                    true,
-                                    hook_span,
-                                )?;
+                            if let Some(gh_span) = set.global_heap {
+                                return Err(Error::at(
+                                    gh_span,
+                                    "`#[global-heap]` attaches to a top-level `Heap` binding, not a `foreign` declaration",
+                                ));
                             }
-                        } else if let Some((_, hook_span)) = set.global_alloc {
+                        } else if let Some(gh_span) = set.global_heap {
                             return Err(Error::at(
-                                hook_span,
-                                "`#[global-allocator]` attaches to a `foreign import` or function definition, not a `foreign export`",
+                                gh_span,
+                                "`#[global-heap]` attaches to a top-level `Heap` binding, not a `foreign export`",
                             ));
                         }
                         // The export's target check and the binding
@@ -9107,10 +9251,10 @@ impl Checker {
                     // not apply (the ABI comes from the declared type
                     // and the family contract).
                     let set = self.validate_attr_site(decl_attrs, AttrSite::FnDecl)?;
-                    if let Some((_, hook_span)) = set.global_alloc {
+                    if let Some(gh_span) = set.global_heap {
                         return Err(Error::at(
-                            hook_span,
-                            "`#[global-allocator]` cannot attach to a `prim` declaration",
+                            gh_span,
+                            "`#[global-heap]` cannot attach to a `prim` declaration",
                         ));
                     }
                     // The intrinsic namespaces stay reserved (D73): a
@@ -11297,6 +11441,65 @@ impl Checker {
         let mut out = AttrSet::default();
         let mut seen: Vec<String> = Vec::new();
         for a in attrs {
+            if let Some(heap_attr) = a.resolved_heap {
+                match heap_attr {
+                    ast::ResolvedHeapAttr::NoAlloc => {
+                        if site != AttrSite::FnDecl {
+                            return Err(Error::at(a.span, site.placement_error("safety")));
+                        }
+                        if out.safety.no_alloc.replace(a.span).is_some() {
+                            return Err(Error::at(
+                                a.span,
+                                "one declaration carries one `#[no-alloc]` attribute",
+                            ));
+                        }
+                    }
+                    ast::ResolvedHeapAttr::InPlace => {
+                        if site != AttrSite::FnDecl {
+                            return Err(Error::at(a.span, site.placement_error("safety")));
+                        }
+                        if out.safety.in_place.replace(a.span).is_some() {
+                            return Err(Error::at(
+                                a.span,
+                                "one declaration carries one `#[in-place]` attribute",
+                            ));
+                        }
+                    }
+                    ast::ResolvedHeapAttr::AllowAlloc => match site {
+                        AttrSite::FnDecl => {
+                            out.safety.allow_alloc = Some(a.span);
+                        }
+                        AttrSite::Clause
+                        | AttrSite::Alt
+                        | AttrSite::Guard
+                        | AttrSite::IfCond
+                        | AttrSite::IfBranch => {}
+                        _ => {
+                            return Err(Error::at(a.span, site.placement_error("allow-alloc")));
+                        }
+                    },
+                    ast::ResolvedHeapAttr::GlobalHeap => {
+                        if site != AttrSite::FnDecl {
+                            return Err(Error::at(a.span, site.placement_error("global-heap")));
+                        }
+                        if out.global_heap.replace(a.span).is_some() {
+                            return Err(Error::at(
+                                a.span,
+                                "one declaration carries one `#[global-heap]` attribute",
+                            ));
+                        }
+                    }
+                    ast::ResolvedHeapAttr::HeapPromoteAllow
+                    | ast::ResolvedHeapAttr::HeapPromoteWarn
+                    | ast::ResolvedHeapAttr::HeapPromoteDeny
+                    | ast::ResolvedHeapAttr::HeapPromoteInvalid => {
+                        if site != AttrSite::FnDecl {
+                            return Err(Error::at(a.span, site.placement_error("heap-promote")));
+                        }
+                    }
+                }
+                continue;
+            }
             let name = a.name();
             // Two attributes with the same name on one construct are an
             // error unless a macro declares the multi-attribute form
@@ -11497,13 +11700,35 @@ impl Checker {
                 // annotations specification section 10). Every
                 // assertion attaches to a function definition and is
                 // verified there.
-                "recursion" | "stack" | "no-alloc" | "alloc" | "max-complexity"
+                "recursion" | "stack" | "max-complexity"
                 | "max-lines" | "assert-min" | "checked-params" | "no-macros" | "no-raw-ptr"
                 | "deny-warnings" => {
                     if site != AttrSite::FnDecl {
                         return Err(Error::at(a.span, site.placement_error("safety")));
                     }
                     out.safety.fill_from(a)?;
+                }
+                "alloc" => {
+                    return Err(Error::at(
+                        a.span,
+                        "`#[alloc(...)]` has been retired: import `no-alloc`, `in-place`, or `allow-alloc` from `mem/heap` and use `#[no-alloc]` / `#![no-alloc]`, `#[in-place]`, or `#[allow-alloc]`",
+                    ));
+                }
+                "no-alloc" | "in-place" | "allow-alloc" | "global-heap" | "heap-promote" => {
+                    if let Some(def) = self.meta_state.attr_defs.get(&name) {
+                        crate::meta_driver::validate_user_attr_attachment(
+                            def,
+                            crate::meta_driver::site_to_meta_target(site.label()),
+                            a,
+                        )?;
+                    } else if !macro_owned {
+                        return Err(Error::at(
+                            a.span,
+                            format!(
+                                "`#[{name}]` is not in scope: import `{name}` from `mem/heap` (e.g. `import mem/heap ({name})`)"
+                            ),
+                        ));
+                    }
                 }
                 // The by-value aggregate ABI spelling at a foreign
                 // boundary (design/llvm-contract-attributes.md item 6).
@@ -11559,17 +11784,10 @@ impl Checker {
                     out.foreign_abi.trust_contract = Some(reason);
                 }
                 "global-allocator" => {
-                    if !matches!(site, AttrSite::FnDecl | AttrSite::ForeignDecl) {
-                        return Err(Error::at(a.span, site.placement_error("global-allocator")));
-                    }
-                    if out.global_alloc.is_some() {
-                        return Err(Error::at(
-                            a.span,
-                            "one declaration carries one `#[global-allocator]` attribute (attribute annotations specification section 1.3)",
-                        ));
-                    }
-                    let role = parse_global_alloc_hook_args(a)?;
-                    out.global_alloc = Some((role, a.span));
+                    return Err(Error::at(
+                        a.span,
+                        "`#[global-allocator(...)]` has been retired: install a process-wide heap with bare `#[global-heap]` on a top-level `Heap` binding",
+                    ));
                 }
                 "static_mut" | "static-mut" | "thread_local" | "thread-local" => {
                     if site != AttrSite::StaticDecl {
@@ -11780,9 +11998,37 @@ impl Checker {
                         )?;
                     }
                 }
+                "allow" | "warn" | "deny" => {
+                    for part in crate::meta_driver::split_attr_args(args) {
+                        let trimmed = part.trim();
+                        if trimmed.starts_with("reason") {
+                            continue;
+                        }
+                        let code = arg_text(trimmed).trim().trim_matches('"');
+                        if name == "allow" && code == "alloc" {
+                            return Err(Error::at(
+                                a.span,
+                                "`#[allow(alloc)]` was removed: import `allow-alloc` from `mem/heap` and use `#[allow-alloc]` instead",
+                            ));
+                        }
+                        if code == "heap-promote" {
+                            let level = match name.as_str() {
+                                "allow" => "Allow",
+                                "warn" => "Warn",
+                                _ => "Deny",
+                            };
+                            return Err(Error::at(
+                                a.span,
+                                format!(
+                                    "`#[{name}(heap-promote)]` was removed: import `heap-promote` and `{level}` from `mem/heap` and use `#[heap-promote {level}]` instead"
+                                ),
+                            ));
+                        }
+                    }
+                }
                 "key" | "check" | "foreign-key" | "private" | "lsp-badge"
                 | "widen-after" | "check-conflicts" | "unchecked-lattice"
-                | "allow" | "deny" | "materialize" | "meta-limit"
+                | "materialize" | "meta-limit"
                 | "safe" | "noalloc" | "zero-assumptions" => {}
                 _ => {
                     if let Some(def) = self.meta_state.attr_defs.get(&name) {
@@ -21137,6 +21383,8 @@ impl Checker {
         // annotations specification section 10).
         self.cur_runtime_decides.clear();
         self.cur_constructor_allocations.clear();
+        self.cur_heap_promotes.clear();
+        self.active_heap_handles.clear();
         self.cur_def_deny = self
             .safety_attrs
             .get(id.as_str())
@@ -29270,7 +29518,7 @@ impl Checker {
             None => self.checked_total_bodies(&HashMap::new())?,
         };
         let (plans, foreigns) = self.build_abi_maps();
-        let global_allocator = self.resolve_global_allocator()?;
+        let global_heap = self.resolve_global_heap()?;
         let mut type_returns_unique = std::collections::BTreeSet::new();
         for ((m, n), sc) in &self.top_schemes {
             let mut cur = &sc.ty;
@@ -29324,7 +29572,7 @@ impl Checker {
         program.prims = self.prims;
         program.laws = self.law_rows;
         program.value_layouts = self.value_layouts;
-        program.global_allocator = global_allocator;
+        program.global_heap = global_heap;
         program.repr_assumptions = self.repr_assumptions;
         program.repr_sites = self.repr_sites;
         for ((m, n), plan) in self.poly_niche_plans {
@@ -31111,10 +31359,10 @@ impl AttrSite {
             "unroll" => {
                 "`#[unroll(N)]` is a hint on a function declaration (attribute annotations specification section 5)".to_string()
             }
-            "safety" => "`#[recursion]`, `#[stack]`, `#[no-alloc]`, `#[alloc]`, `#[max-complexity]`, `#[max-lines]`, `#[assert-min]`, `#[checked-params]`, `#[no-macros]`, `#[no-raw-ptr]` and `#[deny-warnings]` attach to a function definition (a signature or a top-level equation; attribute annotations specification section 10)".to_string(),
+            "safety" => "`#[recursion]`, `#[stack]`, `#[no-alloc]`, `#[in-place]`, `#[max-complexity]`, `#[max-lines]`, `#[assert-min]`, `#[checked-params]`, `#[no-macros]`, `#[no-raw-ptr]` and `#[deny-warnings]` attach to a function definition (a signature or a top-level equation; attribute annotations specification section 10)".to_string(),
             "byval" | "sret" => "`#[byval]` and `#[sret]` attach to a `foreign` import or export declaration (the by-value aggregate ABI spelling of design/llvm-contract-attributes.md)".to_string(),
             "trust-contract" => "`#[trust-contract]` attaches only to a `foreign import` declaration".to_string(),
-            "global-allocator" => "`#[global-allocator]` attaches to a module header (`\"default\"`, `\"system\"`, `\"pool\"`, `\"pool(N)\"`) or to a function / `foreign import` hook (`\"alloc\"`, `\"free\"`, `\"realloc\"`)".to_string(),
+            "global-heap" => "`#[global-heap]` attaches to a top-level `Heap` binding".to_string(),
             "static_mut" | "static-mut" | "thread_local" | "thread-local" | "align" => {
                 format!("`#[{family}]` attaches to a `static` declaration")
             }
@@ -31132,33 +31380,20 @@ impl AttrSite {
     }
 }
 
-/// Role of a declaration-level `#[global-allocator("...")]` hook.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GlobalAllocHook {
-    Alloc,
-    Free,
-    Realloc,
+/// Whether an attribute list carries canonical `mem/heap/allow-alloc`.
+pub(crate) fn attrs_allow_alloc(attrs: &[crate::ast::Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.resolved_heap == Some(crate::ast::ResolvedHeapAttr::AllowAlloc))
 }
 
-impl GlobalAllocHook {
-    fn as_str(self) -> &'static str {
-        match self {
-            GlobalAllocHook::Alloc => "alloc",
-            GlobalAllocHook::Free => "free",
-            GlobalAllocHook::Realloc => "realloc",
-        }
-    }
-}
-
-/// One recorded declaration-level `#[global-allocator(...)]` hook.
+/// One recorded top-level `#[global-heap]` declaration.
 #[derive(Clone, Debug)]
-pub(crate) struct GlobalAllocHookDecl {
-    pub role: GlobalAllocHook,
+pub(crate) struct GlobalHeapDecl {
     pub unit: String,
     pub module: String,
     pub name: String,
     pub display: String,
-    pub is_foreign: bool,
     pub span: ast::Span,
 }
 
@@ -31310,8 +31545,8 @@ pub(crate) struct AttrSet {
     pub decreases: Option<(Vec<ast::Term>, ast::Span)>,
     /// The by-value aggregate ABI spelling at a foreign declaration.
     pub foreign_abi: ForeignAbi,
-    /// Declaration-level `#[global-allocator("alloc"|"free"|"realloc")]` hook.
-    pub global_alloc: Option<(GlobalAllocHook, ast::Span)>,
+    /// Top-level `#[global-heap]` binding attribute.
+    pub global_heap: Option<ast::Span>,
     /// Storage class and optional alignment for a `static` declaration.
     pub static_decl: StaticAttr,
     /// `#[direct]` on an `effect` declaration: guarantees all handlers of this
@@ -32066,20 +32301,6 @@ pub(crate) enum StackSpec {
     Bounded(BoundArg),
 }
 
-/// `#[alloc "once"|"in-place"|"bounded(n)"]` (section 10).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AllocSpec {
-    /// At most one allocation site runs per call (the initialization pattern).
-    Once,
-    /// In-place reuse: every heap constructor allocation reuses a uniquely-owned
-    /// destructured input cell of matching arity (net zero fresh heap allocation).
-    InPlace,
-    /// Worst-case allocation sites along any single non-recursive path <= `n`.
-    Bounded(u64),
-    /// Path-sensitive allocation contract on non-error returns (`no-alloc-on-ok` / `bounded-on-ok(n)`).
-    BoundedOnOk(u64),
-}
-
 /// The safety assertions one attachment position carries (section 10),
 /// each with the span naming the assertion in violations.
 #[derive(Clone, Debug, Default)]
@@ -32087,7 +32308,10 @@ pub(crate) struct SafetySet {
     pub recursion: Option<(RecursionSpec, ast::Span)>,
     pub stack: Option<(StackSpec, ast::Span)>,
     pub no_alloc: Option<ast::Span>,
-    pub alloc: Option<(AllocSpec, ast::Span)>,
+    /// Bare `#[in-place]` (Perceus functional-in-place reuse).
+    pub in_place: Option<ast::Span>,
+    /// Scoped `#[allow(alloc)]` on a declaration in a `#![no-alloc]` module.
+    pub allow_alloc: Option<ast::Span>,
     pub max_complexity: Option<(u64, ast::Span)>,
     pub max_lines: Option<(u64, ast::Span)>,
     pub assert_min: Option<(u64, ast::Span)>,
@@ -32101,12 +32325,8 @@ pub(crate) struct SafetySet {
 }
 
 impl SafetySet {
-    pub(crate) fn is_alloc_once(&self) -> bool {
-        matches!(self.alloc, Some((AllocSpec::Once, _)))
-    }
-
     pub(crate) fn is_alloc_in_place(&self) -> bool {
-        matches!(self.alloc, Some((AllocSpec::InPlace, _)))
+        self.in_place.is_some()
     }
 
     /// Validate one safety assertion's arguments and record it (attribute
@@ -32120,13 +32340,6 @@ impl SafetySet {
             }
             "stack" => {
                 self.stack = Some((parse_stack_args(a)?, span));
-            }
-            "no-alloc" => {
-                no_arg(a)?;
-                self.no_alloc = Some(span);
-            }
-            "alloc" => {
-                self.alloc = Some((parse_alloc_args(a)?, span));
             }
             "max-complexity" => {
                 self.max_complexity = Some((uint_arg(a)?, span));
@@ -32171,7 +32384,8 @@ impl SafetySet {
         self.recursion.is_none()
             && self.stack.is_none()
             && self.no_alloc.is_none()
-            && self.alloc.is_none()
+            && self.in_place.is_none()
+            && self.allow_alloc.is_none()
             && self.max_complexity.is_none()
             && self.max_lines.is_none()
             && self.assert_min.is_none()
@@ -32223,7 +32437,10 @@ impl SafetySet {
         take1!(recursion, "#[recursion]");
         take1!(stack, "#[stack]");
         take0!(no_alloc, "#[no-alloc]");
-        take1!(alloc, "#[alloc]");
+        take0!(in_place, "#[in-place]");
+        if self.allow_alloc.is_none() {
+            self.allow_alloc = other.allow_alloc;
+        }
         take1!(max_complexity, "#[max-complexity]");
         take1!(max_lines, "#[max-lines]");
         take1!(assert_min, "#[assert-min]");
@@ -32257,14 +32474,8 @@ impl SafetySet {
         if self.no_alloc.is_some() {
             out.push("no-alloc".to_string());
         }
-        if let Some((a, _)) = self.alloc {
-            out.push(match a {
-                AllocSpec::Once => "alloc=once".to_string(),
-                AllocSpec::InPlace => "alloc=in-place".to_string(),
-                AllocSpec::Bounded(n) => format!("alloc=bounded({n})"),
-                AllocSpec::BoundedOnOk(0) => "alloc=no-alloc-on-ok".to_string(),
-                AllocSpec::BoundedOnOk(n) => format!("alloc=bounded-on-ok({n})"),
-            });
+        if self.in_place.is_some() {
+            out.push("in-place".to_string());
         }
         if let Some((n, _)) = self.max_complexity {
             out.push(format!("complexity<={n}"));
@@ -32294,110 +32505,21 @@ impl SafetySet {
     }
 }
 
-/// Module-level `#[global-allocator(...)]` preset.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ModuleGlobalAlloc {
-    Default,
-    System,
-    PoolAuto,
-    PoolBytes(u64),
-}
-
 /// Module-scope safety state (section 10): `#[profile "jpl"]`,
-/// `#[deny-warnings]`, and `#[global-allocator(...)]` on the module header.
+/// `#[deny-warnings]`, and `#![no-alloc]` on the module header.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ModuleSafety {
     pub profile_jpl: bool,
     pub deny_warnings: bool,
-    pub global_alloc: Option<(ModuleGlobalAlloc, ast::Span)>,
+    /// `#![no-alloc]` on the module header: every function in the module
+    /// defaults to `#[no-alloc]` unless exempted with `#[allow(alloc)]`.
+    pub no_alloc: bool,
     /// `#[no-instrument]` on the module header (relational AOP proposal
     /// section 5 rule 2): every unit of the module is excluded.
     pub no_instrument: bool,
     /// `#![test-only]` on the module header: a `MockReplace` row written
     /// here is confined to a test build (section 3 Tier 3).
     pub test_only: bool,
-}
-
-/// Parse a pool byte size such as `"65536"`, `"64K"`, `"4M"`, `"1G"`.
-fn parse_pool_bytes(inner: &str, span: ast::Span) -> Result<u64> {
-    let s = inner.trim();
-    if s.is_empty() {
-        return Err(Error::at(
-            span,
-            "`pool(N)` requires a positive byte size (e.g. `pool(65536)`, `pool(64K)`, `pool(1M)`)",
-        ));
-    }
-    let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let (num_str, suffix) = s.split_at(split);
-    if num_str.is_empty() {
-        return Err(Error::at(
-            span,
-            format!(
-                "`{s}` is not a valid pool size: expected a positive integer optionally followed by `B`, `K`, `M`, or `G`"
-            ),
-        ));
-    }
-    let base: u64 = num_str.parse().map_err(|_| {
-        Error::at(span, format!("pool size `{s}` overflows 64 bits"))
-    })?;
-    let mult: u64 = match suffix.trim().to_ascii_uppercase().as_str() {
-        "" | "B" => 1,
-        "K" | "KB" | "KIB" => 1024,
-        "M" | "MB" | "MIB" => 1024 * 1024,
-        "G" | "GB" | "GIB" => 1024 * 1024 * 1024,
-        other => {
-            return Err(Error::at(
-                span,
-                format!("unknown pool size suffix `{other}`: expected `B`, `K`, `M`, or `G`"),
-            ));
-        }
-    };
-    let bytes = base.checked_mul(mult).ok_or_else(|| {
-        Error::at(span, format!("pool size `{s}` overflows 64 bits"))
-    })?;
-    if bytes == 0 {
-        return Err(Error::at(
-            span,
-            "`pool(0)` is invalid: pool capacity must be at least 1 byte",
-        ));
-    }
-    Ok(bytes)
-}
-
-/// Parse a module-level `#[global-allocator("default"|"system"|"pool"|"pool(N)")]`.
-fn parse_global_alloc_module_args(a: &crate::ast::Attribute) -> Result<ModuleGlobalAlloc> {
-    let s = quoted_arg(a)?;
-    match s.as_str() {
-        "default" => Ok(ModuleGlobalAlloc::Default),
-        "system" => Ok(ModuleGlobalAlloc::System),
-        "pool" => Ok(ModuleGlobalAlloc::PoolAuto),
-        _ if s.starts_with("pool(") && s.ends_with(')') => {
-            let inner = &s[5..s.len() - 1];
-            Ok(ModuleGlobalAlloc::PoolBytes(parse_pool_bytes(inner, a.span)?))
-        }
-        _ => Err(Error::at(
-            a.span,
-            format!(
-                "`{s}` is not a module global allocator policy: expected `\"default\"`, `\"system\"`, `\"pool\"`, or `\"pool(N)\"`"
-            ),
-        )),
-    }
-}
-
-/// Parse a declaration-level `#[global-allocator("alloc"|"free"|"realloc")]`.
-fn parse_global_alloc_hook_args(a: &crate::ast::Attribute) -> Result<GlobalAllocHook> {
-    let s = quoted_arg(a)?;
-    match s.as_str() {
-        "alloc" => Ok(GlobalAllocHook::Alloc),
-        "free" => Ok(GlobalAllocHook::Free),
-        "realloc" => Ok(GlobalAllocHook::Realloc),
-        _ => Err(Error::at(
-            a.span,
-            format!(
-                "`{s}` is not a global allocator hook: on a function or `foreign import`, `#[global-allocator]` takes `\"alloc\"`, `\"free\"`, or `\"realloc\"` (module presets like `\"system\"` or `\"pool\"` attach to the module header)"
-            ),
-        )),
-    }
 }
 
 /// The unquoted argument of a string-argument attribute (`"tail"`), or
@@ -32464,68 +32586,6 @@ fn parse_recursion_args(a: &crate::ast::Attribute) -> Result<RecursionSpec> {
             ),
         )),
     }
-}
-
-/// Parse `#[alloc "once"|"in-place"|"bounded(n)"]`.
-fn parse_alloc_args(a: &crate::ast::Attribute) -> Result<AllocSpec> {
-    let s = quoted_arg(a)?;
-    if s == "once" {
-        return Ok(AllocSpec::Once);
-    }
-    if s == "in-place" {
-        return Ok(AllocSpec::InPlace);
-    }
-    if s == "no-alloc-on-ok" {
-        return Ok(AllocSpec::BoundedOnOk(0));
-    }
-    if let Some(inner) = s
-        .strip_prefix("bounded-on-ok(")
-        .and_then(|r| r.strip_suffix(')'))
-        .map(str::trim)
-    {
-        if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
-            let n = inner.parse::<u64>().map_err(|_| {
-                Error::at(
-                    a.span,
-                    "an allocation bound is a non-negative integer representable in 64 bits",
-                )
-            })?;
-            return Ok(AllocSpec::BoundedOnOk(n));
-        }
-        return Err(Error::at(
-            a.span,
-            format!(
-                "`{s}` is not an allocation bound: `#[alloc \"bounded-on-ok(n)\"]` takes a non-negative integer literal `n` (attribute annotations specification section 10)"
-            ),
-        ));
-    }
-    if let Some(inner) = s
-        .strip_prefix("bounded(")
-        .and_then(|r| r.strip_suffix(')'))
-        .map(str::trim)
-    {
-        if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
-            let n = inner.parse::<u64>().map_err(|_| {
-                Error::at(
-                    a.span,
-                    "an allocation bound is a non-negative integer representable in 64 bits",
-                )
-            })?;
-            return Ok(AllocSpec::Bounded(n));
-        }
-        return Err(Error::at(
-            a.span,
-            format!(
-                "`{s}` is not an allocation bound: `#[alloc \"bounded(n)\"]` takes a non-negative integer literal `n` (attribute annotations specification section 10)"
-            ),
-        ));
-    }
-    Err(Error::at(
-        a.span,
-        format!(
-            "`{s}` is not an allocation assertion: `#[alloc]` takes `\"once\"`, `\"in-place\"`, or `\"bounded(n)\"` (attribute annotations specification section 10)"
-        ),
-    ))
 }
 
 /// Parse `#[stack "constant"|"bounded(n)"]`.
@@ -32643,6 +32703,12 @@ fn validate_module_attrs(
     let mut out = ModuleSafety::default();
     let mut hotpatch: Option<HotpatchAttr> = None;
     for a in attrs {
+        if let Some(heap_attr) = a.resolved_heap {
+            if heap_attr == ast::ResolvedHeapAttr::NoAlloc {
+                out.no_alloc = true;
+            }
+            continue;
+        }
         match a.name().as_str() {
             "meta" => {}
             "hotpatch" => {
@@ -32688,16 +32754,12 @@ fn validate_module_attrs(
                 out.deny_warnings = true;
             }
             "global-allocator" => {
-                let policy = parse_global_alloc_module_args(a)?;
-                if out.global_alloc.is_some() {
-                    return Err(Error::at(
-                        a.span,
-                        "one module carries one `#[global-allocator]` attribute (attribute annotations specification section 1.3)",
-                    ));
-                }
-                out.global_alloc = Some((policy, a.span));
+                return Err(Error::at(
+                    a.span,
+                    "`#[global-allocator(...)]` has been retired: install a process-wide heap with `#[global-heap]` (imported from `mem/heap`) on a top-level `Heap` binding",
+                ));
             }
-            "allow" | "deny" => {}
+            "allow" | "deny" | "warn" => {}
             // Any other name is a `meta attr ... on Module`, checked once
             // every module's `meta attr` declarations are collected
             // (`Checker::validate_module_meta_attrs`).
@@ -32718,9 +32780,9 @@ const BUILTIN_MODULE_ATTRS: &[&str] = &[
     "test-only",
     "test_only",
     "deny-warnings",
-    "global-allocator",
     "allow",
     "deny",
+    "warn",
 ];
 
 // ------------------------------ the body facts walker ------------------------------
@@ -32737,6 +32799,10 @@ pub(crate) struct CallRec {
     /// the call runs in the closure's own unit.
     #[allow(dead_code)]
     pub closure: bool,
+    /// Inside a scoped `#[allow(alloc)]` branch or non-escaping `heap/fixed` scratch.
+    pub allow_alloc: bool,
+    /// Canonical fully-qualified callee unit (`module.name`) resolved via scope.
+    pub resolved_unit: Option<String>,
 }
 
 /// The shape of one argument at a self-recursive call site.
@@ -32983,6 +33049,8 @@ struct FactWalk<'a> {
     /// The current occurrence is a validating check (a `decide`
     /// operand).
     validating: bool,
+    /// Depth inside scoped `#[allow(alloc)]` branches or non-escaping `heap/fixed` scratch.
+    allow_alloc_depth: usize,
     eq: usize,
     foreign: &'a ForeignMarks,
     constructor_allocations: &'a [(ast::SyntaxNode, bool)],
@@ -32991,6 +33059,7 @@ struct FactWalk<'a> {
     /// guards below are read only from the base library's definitions, so a
     /// module's own `nat-sub` or `not` is an ordinary function.
     vocab: Vocab<'a>,
+    resolve_var: Option<&'a dyn Fn(&ast::VarPath) -> Option<(String, String)>>,
     facts: &'a mut BodyFacts,
 }
 
@@ -33179,11 +33248,20 @@ impl<'a> FactWalk<'a> {
                 }
             }
         }
+        let resolved_unit = if self.in_scope(name) {
+            None
+        } else {
+            self.resolve_var
+                .and_then(|rv| rv(p))
+                .map(|(m, n)| format!("{m}.{n}"))
+        };
         self.facts.calls.push(CallRec {
             callee: name.to_string(),
             span,
             tail: self.tail,
             closure: self.closure,
+            allow_alloc: self.allow_alloc_depth > 0,
+            resolved_unit,
         });
     }
 
@@ -33450,6 +33528,23 @@ impl<'a> FactWalk<'a> {
                             return;
                         }
                     }
+                    // Non-escaping `mem/heap.with-heap (mem/heap.fixed N) body` / `fixed-on`
+                    // runs entirely inside a bounded stack/static buffer with zero caller-heap allocation.
+                    if args.len() == 2
+                        && (!p.quals.is_empty() || !self.in_scope(&p.name.text))
+                        && self.resolve_var.and_then(|rv| rv(p)).is_some_and(|(m, n)| {
+                            m == "mem/heap" && matches!(n.as_str(), "with-heap" | "try-with-heap")
+                        })
+                        && is_fixed_heap_spec_expr(&args[0], self.resolve_var, &|n| self.in_scope(n))
+                    {
+                        let saved_allocs = self.facts.alloc_sites.len();
+                        self.allow_alloc_depth += 1;
+                        self.walk_child(&args[0]);
+                        self.walk_child(&args[1]);
+                        self.allow_alloc_depth -= 1;
+                        self.facts.alloc_sites.truncate(saved_allocs);
+                        return;
+                    }
                 }
                 // The application head is the call; its arguments run
                 // before it in non-tail position. A `decide` operand is
@@ -33472,7 +33567,7 @@ impl<'a> FactWalk<'a> {
                     ast::Term::Con(p) => {
                         self.note_span(p.span());
                         let cname = *p.parts().last().unwrap_or(&"");
-                        if !self.foreign.value_records.contains(cname) {
+                        if !self.foreign.value_records.contains(cname) && self.allow_alloc_depth == 0 {
                             self.facts.alloc_sites.push(AllocRec {
                                 what: format!("the constructor `{cname}`"),
                                 span: p.span(),
@@ -33485,11 +33580,13 @@ impl<'a> FactWalk<'a> {
             }
             ast::Term::Lam(pats, body, s) => {
                 self.note_span(*s);
-                self.facts.alloc_sites.push(AllocRec {
-                    what: "a closure (a lambda)".to_string(),
-                    span: *s,
-                    closure: self.closure,
-                });
+                if self.allow_alloc_depth == 0 {
+                    self.facts.alloc_sites.push(AllocRec {
+                        what: "a closure (a lambda)".to_string(),
+                        span: *s,
+                        closure: self.closure,
+                    });
+                }
                 let saved = self.closure;
                 let depth = self.frames.len();
                 self.closure = true;
@@ -33504,7 +33601,7 @@ impl<'a> FactWalk<'a> {
             }
             ast::Term::Let(decls, body, _) | ast::Term::Letrec(decls, body, _) => {
                 let recursive = matches!(t, ast::Term::Letrec(..));
-                if recursive {
+                if recursive && self.allow_alloc_depth == 0 {
                     self.facts.alloc_sites.push(AllocRec {
                         what: "a `letrec` fixpoint box".to_string(),
                         span: t.span(),
@@ -33518,17 +33615,35 @@ impl<'a> FactWalk<'a> {
                 self.tail = saved;
                 self.frames.truncate(depth);
             }
-            ast::Term::If { cond, then, els, .. } => {
+            ast::Term::If { cond, then, els, then_attrs, else_attrs, .. } => {
                 self.facts.branches += 1;
                 self.walk_child(cond);
                 let (pt, pf) = self.extract_ast_pos_guards(cond);
                 let saved = self.tail;
                 let pos_len = self.pos_vars.len();
                 self.pos_vars.extend(pt);
+                let then_exempt = attrs_allow_alloc(then_attrs);
+                let saved_then_allocs = self.facts.alloc_sites.len();
+                if then_exempt {
+                    self.allow_alloc_depth += 1;
+                }
                 self.walk_term(then);
+                if then_exempt {
+                    self.allow_alloc_depth -= 1;
+                    self.facts.alloc_sites.truncate(saved_then_allocs);
+                }
                 self.pos_vars.truncate(pos_len);
                 self.pos_vars.extend(pf);
+                let else_exempt = attrs_allow_alloc(else_attrs);
+                let saved_else_allocs = self.facts.alloc_sites.len();
+                if else_exempt {
+                    self.allow_alloc_depth += 1;
+                }
                 self.walk_term(els);
+                if else_exempt {
+                    self.allow_alloc_depth -= 1;
+                    self.facts.alloc_sites.truncate(saved_else_allocs);
+                }
                 self.pos_vars.truncate(pos_len);
                 self.tail = saved;
             }
@@ -33566,10 +33681,28 @@ impl<'a> FactWalk<'a> {
                             let depth = self.frames.len();
                             self.bind_pat(&a.pat, scrut_parent.as_deref());
                             if let Some(g) = &a.guard {
+                                let g_exempt = attrs_allow_alloc(&a.guard_attrs);
+                                let saved_g_allocs = self.facts.alloc_sites.len();
+                                if g_exempt {
+                                    self.allow_alloc_depth += 1;
+                                }
                                 self.walk_child(g);
+                                if g_exempt {
+                                    self.allow_alloc_depth -= 1;
+                                    self.facts.alloc_sites.truncate(saved_g_allocs);
+                                }
                             }
                             let saved = self.tail;
+                            let arm_exempt = attrs_allow_alloc(&a.attrs);
+                            let saved_arm_allocs = self.facts.alloc_sites.len();
+                            if arm_exempt {
+                                self.allow_alloc_depth += 1;
+                            }
                             self.walk_term(&a.body);
+                            if arm_exempt {
+                                self.allow_alloc_depth -= 1;
+                                self.facts.alloc_sites.truncate(saved_arm_allocs);
+                            }
                             self.tail = saved;
                             self.frames.truncate(depth);
                             if pat_is_zero_int(&a.pat) {
@@ -33623,11 +33756,21 @@ impl<'a> FactWalk<'a> {
                     self.walk_child(t);
                 }
                 for op in ops {
+                    let op_path = ast::VarPath { quals: Vec::new(), name: op.clone() };
+                    let resolved_unit = if self.in_scope(&op.text) {
+                        None
+                    } else {
+                        self.resolve_var
+                            .and_then(|rv| rv(&op_path))
+                            .map(|(m, n)| format!("{m}.{n}"))
+                    };
                     self.facts.calls.push(CallRec {
                         callee: op.text.clone(),
                         span: op.span,
                         tail: self.tail,
                         closure: self.closure,
+                        allow_alloc: self.allow_alloc_depth > 0,
+                        resolved_unit,
                     });
                 }
             }
@@ -34017,6 +34160,7 @@ enum BaseAlloc {
 }
 
 type BaseAllocs<'a> = &'a dyn Fn(&ast::VarPath) -> Option<BaseAlloc>;
+type ResolveVar<'a> = &'a dyn Fn(&ast::VarPath) -> Option<(String, String)>;
 
 /// Collect one definition's body facts from its equations (attribute
 /// annotations specification section 10).
@@ -34029,8 +34173,19 @@ fn collect_body_facts(
     constructor_allocations: &[(ast::SyntaxNode, bool)],
     vocab: Vocab<'_>,
     base_allocs: BaseAllocs<'_>,
+    resolve_var: ResolveVar<'_>,
 ) -> BodyFacts {
-    collect_body_facts_inner(self_mod, self_name, eqs, param_mults, foreign, constructor_allocations, vocab, Some(base_allocs))
+    collect_body_facts_inner(
+        self_mod,
+        self_name,
+        eqs,
+        param_mults,
+        foreign,
+        constructor_allocations,
+        vocab,
+        Some(base_allocs),
+        Some(resolve_var),
+    )
 }
 
 /// Collect only termination/self-call facts from equations without scanning
@@ -34042,7 +34197,7 @@ fn collect_termination_facts(
     vocab: Vocab<'_>,
 ) -> BodyFacts {
     let empty = ForeignMarks::default();
-    collect_body_facts_inner(self_mod, self_name, eqs, &[], &empty, &[], vocab, None)
+    collect_body_facts_inner(self_mod, self_name, eqs, &[], &empty, &[], vocab, None, None)
 }
 
 fn collect_body_facts_inner(
@@ -34054,6 +34209,7 @@ fn collect_body_facts_inner(
     constructor_allocations: &[(ast::SyntaxNode, bool)],
     vocab: Vocab<'_>,
     base_allocs: Option<BaseAllocs<'_>>,
+    resolve_var: Option<ResolveVar<'_>>,
 ) -> BodyFacts {
     let mut facts = BodyFacts::default();
     for (i, e) in eqs.iter().enumerate() {
@@ -34073,12 +34229,16 @@ fn collect_body_facts_inner(
             hoisted: 0,
             tail: true,
             validating: false,
+            allow_alloc_depth: if attrs_allow_alloc(&e.attrs) { 1 } else { 0 },
             eq: i,
             foreign,
             constructor_allocations,
             vocab,
+            resolve_var,
             facts: &mut facts,
         };
+        let clause_exempt = attrs_allow_alloc(&e.attrs);
+        let saved_clause_allocs = w.facts.alloc_sites.len();
         for (pos, p) in e.pats.iter().enumerate() {
             // The argument at `pos` is the root of its subcomponent tree.
             let root = format!("#{pos}");
@@ -34095,6 +34255,9 @@ fn collect_body_facts_inner(
         let depth = w.frames.len();
         w.walk_decls(&e.locals, true);
         for term in e.terms() { w.walk_term(term); }
+        if clause_exempt {
+            w.facts.alloc_sites.truncate(saved_clause_allocs);
+        }
         w.frames.truncate(depth);
     }
     if facts.max_line >= facts.min_line && facts.min_line > 0 {
@@ -34107,6 +34270,77 @@ fn collect_body_facts_inner(
         facts.direct_reused_params = direct_reused;
     }
     facts
+}
+
+/// Whether `term` constructs a canonical `mem/heap.fixed` or `mem/heap.fixed-on` spec.
+fn is_fixed_heap_spec_expr(
+    term: &ast::Term,
+    resolve_var: Option<ResolveVar<'_>>,
+    is_local: &dyn Fn(&str) -> bool,
+) -> bool {
+    let Some(rv) = resolve_var else {
+        return false;
+    };
+    match term {
+        ast::Term::Ann(inner, _, _) => is_fixed_heap_spec_expr(inner, resolve_var, is_local),
+        ast::Term::App(f, args, _) => {
+            if let ast::Term::Var(p) = &**f {
+                if p.quals.is_empty() && is_local(&p.name.text) {
+                    return false;
+                }
+                match rv(p).as_ref().map(|(m, n)| (m.as_str(), n.as_str())) {
+                    Some(("mem/heap", "fixed" | "fixed-on")) => args.len() == 1,
+                    Some(("mem/heap", "zero-on-free" | "synchronized")) => {
+                        args.len() == 1 && is_fixed_heap_spec_expr(&args[0], resolve_var, is_local)
+                    }
+                    Some(("mem/heap", "limit")) => {
+                        args.len() == 2 && is_fixed_heap_spec_expr(&args[1], resolve_var, is_local)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `term` constructs a canonical `mem/heap.bump` or `mem/heap.bump-over` spec.
+fn is_bump_heap_spec_expr(
+    term: &ast::Term,
+    resolve_var: ResolveVar<'_>,
+    is_local: &dyn Fn(&str) -> bool,
+) -> bool {
+    match term {
+        ast::Term::Ann(inner, _, _) => is_bump_heap_spec_expr(inner, resolve_var, is_local),
+        ast::Term::Var(p) => {
+            if p.quals.is_empty() && is_local(&p.name.text) {
+                return false;
+            }
+            resolve_var(p).is_some_and(|(m, n)| m == "mem/heap" && n == "bump")
+        }
+        ast::Term::App(f, args, _) => {
+            if let ast::Term::Var(p) = &**f {
+                if p.quals.is_empty() && is_local(&p.name.text) {
+                    return false;
+                }
+                match resolve_var(p).as_ref().map(|(m, n)| (m.as_str(), n.as_str())) {
+                    Some(("mem/heap", "bump-over")) => args.len() == 1,
+                    Some(("mem/heap", "zero-on-free" | "synchronized")) => {
+                        args.len() == 1 && is_bump_heap_spec_expr(&args[0], resolve_var, is_local)
+                    }
+                    Some(("mem/heap", "limit")) => {
+                        args.len() == 2 && is_bump_heap_spec_expr(&args[1], resolve_var, is_local)
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Operators and compiler words that perform no heap allocation. Library
@@ -37804,204 +38038,453 @@ impl Checker {
         entry.merge(set, display)
     }
 
-    /// Record a declaration-level `#[global-allocator("alloc"|"free"|"realloc")]` hook.
-    fn record_global_alloc_hook(
+    /// Record a top-level `#[global-heap]` binding (at most one per program).
+    fn record_global_heap(
         &mut self,
-        role: GlobalAllocHook,
         unit: &str,
         module: &str,
         name: &str,
-        is_foreign: bool,
         span: ast::Span,
     ) -> Result<()> {
-        if self.global_alloc_hooks.iter().any(|h| h.unit == unit) {
+        if let Some(prev) = &self.global_heap_decl {
+            if prev.unit == unit {
+                return Ok(());
+            }
             return Err(Error::at(
                 span,
                 format!(
-                    "{module}.{name} carries two `#[global-allocator]` attributes: one declaration carries one (attribute annotations specification section 1.3)"
+                    "duplicate `#[global-heap]` binding: {module}.{name} conflicts with {} (at most one `#[global-heap]` binding is permitted per program)",
+                    prev.display
                 ),
             ));
         }
-        self.global_alloc_hooks.push(GlobalAllocHookDecl {
-            role,
+        self.global_heap_decl = Some(GlobalHeapDecl {
             unit: unit.to_string(),
             module: module.to_string(),
             name: name.to_string(),
             display: format!("{module}.{name}"),
-            is_foreign,
             span,
         });
         Ok(())
     }
 
-    /// Validate module-level `#[global-allocator]` policies and declaration-level
-    /// custom allocator hooks, resolving the program's [`crate::core::GlobalAllocatorPlan`].
-    fn resolve_global_allocator(&self) -> Result<crate::core::GlobalAllocatorPlan> {
-        use crate::core::GlobalAllocatorPlan;
-        let mut module_policy: Option<(ModuleGlobalAlloc, String, ast::Span)> = None;
-        let mut sorted_mods: Vec<&String> = self.module_safety.keys().collect();
-        sorted_mods.sort();
-        for m in sorted_mods {
-            if let Some((pol, span)) = self.module_safety[m].global_alloc {
-                if let Some((prev, ref prev_mod, _)) = module_policy {
-                    if prev != pol {
-                        return Err(Error::at(
-                            span,
-                            format!(
-                                "conflicting `#[global-allocator]` policies across modules `{prev_mod}` and `{m}`"
-                            ),
-                        ));
-                    }
-                } else {
-                    module_policy = Some((pol, m.clone(), span));
-                }
-            }
-        }
-
-        let mut alloc_hook: Option<&GlobalAllocHookDecl> = None;
-        let mut free_hook: Option<&GlobalAllocHookDecl> = None;
-        let mut realloc_hook: Option<&GlobalAllocHookDecl> = None;
-        for h in &self.global_alloc_hooks {
-            // Cinch-defined hooks must carry `#[no-alloc]` (or live in a `jpl` module)
-            // so the allocator cannot recurse into itself.
-            if !h.is_foreign {
-                let has_no_alloc = self
-                    .safety_attrs
-                    .get(&h.unit)
-                    .is_some_and(|s| s.no_alloc.is_some())
-                    || self.jpl_for(&h.module);
-                if !has_no_alloc {
-                    return Err(Error::at(
-                        h.span,
-                        format!(
-                            "`#[global-allocator(\"{}\")]` on {} requires `#[no-alloc]` on Cinch-defined allocator hooks to prevent recursive re-entrancy",
-                            h.role.as_str(),
-                            h.display
-                        ),
-                    ));
-                }
-            }
-            // Check signature shape: monomorphic, unconstrained, exact U64/Unit ABI.
-            let val = self
-                .values
-                .get(&h.name)
-                .and_then(|vs| vs.iter().find(|v| v.module == h.module))
-                .ok_or_else(|| {
-                    Error::at(
-                        h.span,
-                        format!("global allocator hook {} has no resolved type", h.display),
-                    )
-                })?;
-            if !val.scheme.params.is_empty() || !val.scheme.ctx.is_empty() {
-                return Err(Error::at(
-                    h.span,
-                    format!(
-                        "`#[global-allocator(\"{}\")]` hook {} must be monomorphic and unconstrained",
-                        h.role.as_str(),
-                        h.display
-                    ),
-                ));
-            }
-            let zty = self.uni.zonk(&val.scheme.ty);
-            let mut doms = Vec::new();
-            let mut cur = &zty;
-            loop {
-                match cur {
-                    Ty::Fun(a, m, _, b) => {
-                        if *m != Mult::Zero {
-                            doms.push(a.as_ref().clone());
-                        }
-                        cur = b;
-                    }
-                    Ty::Pi { dom, mult, cod, .. } => {
-                        if *mult != Mult::Zero {
-                            doms.push(dom.as_ref().clone());
-                        }
-                        cur = cod;
-                    }
-                    _ => break,
-                }
-            }
-            let u64_ty = Ty::Prim(Scalar::U64);
-            let expected = match h.role {
-                GlobalAllocHook::Alloc => (vec![u64_ty.clone(), u64_ty.clone()], u64_ty.clone(), "U64 -> U64 -> U64"),
-                GlobalAllocHook::Free => (vec![u64_ty.clone(), u64_ty.clone(), u64_ty.clone()], Ty::Unit, "U64 -> U64 -> U64 -> Unit"),
-                GlobalAllocHook::Realloc => (vec![u64_ty.clone(), u64_ty.clone(), u64_ty.clone(), u64_ty.clone()], u64_ty.clone(), "U64 -> U64 -> U64 -> U64 -> U64"),
-            };
-            if doms != expected.0 || *cur != expected.1 {
-                return Err(Error::at(
-                    h.span,
-                    format!(
-                        "`#[global-allocator(\"{}\")]` hook {} must have signature `{}` (with any effect row)",
-                        h.role.as_str(),
-                        h.display,
-                        expected.2
-                    ),
-                ));
-            }
-            let slot = match h.role {
-                GlobalAllocHook::Alloc => &mut alloc_hook,
-                GlobalAllocHook::Free => &mut free_hook,
-                GlobalAllocHook::Realloc => &mut realloc_hook,
-            };
-            if let Some(prev) = slot {
-                return Err(Error::at(
-                    h.span,
-                    format!(
-                        "duplicate `#[global-allocator(\"{}\")]` hook: {} conflicts with {}",
-                        h.role.as_str(),
-                        h.display,
-                        prev.display
-                    ),
-                ));
-            }
-            *slot = Some(h);
-        }
-
-        let has_hooks = alloc_hook.is_some() || free_hook.is_some() || realloc_hook.is_some();
-        if has_hooks {
-            if let Some((pol, ref m, span)) = module_policy {
-                if pol != ModuleGlobalAlloc::Default {
-                    return Err(Error::at(
-                        span,
-                        format!(
-                            "module `{m}` sets a `#[global-allocator]` preset, which conflicts with custom `#[global-allocator(\"alloc\"|\"free\"|\"realloc\")]` hooks"
-                        ),
-                    ));
-                }
-            }
-            let alloc = alloc_hook.ok_or_else(|| {
-                let msg = "custom global allocator is missing a `#[global-allocator(\"alloc\")]` hook (both `alloc` and `free` are required)";
-                match free_hook.or(realloc_hook) {
-                    Some(h) => Error::at(h.span, msg),
-                    None => Error::plain(msg),
-                }
-            })?;
-            let free = free_hook.ok_or_else(|| {
+    /// Validate the optional program-wide `#[global-heap]` binding and resolve it to
+    /// [`crate::core::GlobalHeapBinding`].
+    fn resolve_global_heap(&self) -> Result<Option<crate::core::GlobalHeapBinding>> {
+        let Some(decl) = &self.global_heap_decl else {
+            return Ok(None);
+        };
+        let val = self
+            .values
+            .get(&decl.name)
+            .and_then(|vs| vs.iter().find(|v| v.module == decl.module))
+            .ok_or_else(|| {
                 Error::at(
-                    alloc.span,
-                    "custom global allocator is missing a `#[global-allocator(\"free\")]` hook (both `alloc` and `free` are required)",
+                    decl.span,
+                    format!("`#[global-heap]` binding {} has no resolved type", decl.display),
                 )
             })?;
-            return Ok(GlobalAllocatorPlan::Custom {
-                alloc_fn: alloc.unit.clone(),
-                free_fn: free.unit.clone(),
-                realloc_fn: realloc_hook.map(|h| h.unit.clone()),
-            });
+        if !val.scheme.params.is_empty()
+            || !val.scheme.ctx.is_empty()
+            || !val.scheme.row_params.is_empty()
+            || !val.scheme.region_params.is_empty()
+        {
+            return Err(Error::at(
+                decl.span,
+                format!(
+                    "`#[global-heap]` binding {} must be a monomorphic, unconstrained `Heap` value",
+                    decl.display
+                ),
+            ));
         }
+        let zty = self.uni.zonk(&val.scheme.ty);
+        let is_heap = matches!(
+            &zty,
+            Ty::Adt(n, args) if args.is_empty() && n.as_str() == "mem/heap.Heap"
+        );
+        if !is_heap {
+            return Err(Error::at(
+                decl.span,
+                crate::diagnostic!(
+                    "`#[global-heap]` binding {} must have type `Heap` (0-argument value), found {}",
+                    decl.display,
+                    zty
+                ),
+            ));
+        }
+        Ok(Some(crate::core::GlobalHeapBinding {
+            unit: decl.unit.clone(),
+        }))
+    }
 
-        match module_policy.map(|(p, _, _)| p) {
-            None | Some(ModuleGlobalAlloc::Default) => Ok(GlobalAllocatorPlan::Default),
-            Some(ModuleGlobalAlloc::System) => Ok(GlobalAllocatorPlan::System),
-            Some(ModuleGlobalAlloc::PoolAuto) => Ok(GlobalAllocatorPlan::StartupPool {
-                bytes: 0,
-                provenance: "auto".to_string(),
-            }),
-            Some(ModuleGlobalAlloc::PoolBytes(bytes)) => Ok(GlobalAllocatorPlan::StartupPool {
-                bytes: bytes.max(4096).next_multiple_of(4096),
-                provenance: format!("pool({bytes})"),
-            }),
+    /// Check whether a lint code is active (denied/warned) and not allowed for `(module, target)`.
+    /// More specific targets (declaration > module > global) take precedence.
+    fn lint_level_for(&self, code: &str, module: &str, target: &str) -> Option<bool> {
+        let meta_sym = crate::meta_tables::qualified_meta_symbol(
+            module,
+            target.rsplit('.').next().unwrap_or(target),
+        );
+        let check_scope = |keys: &[Option<String>]| -> Option<Option<bool>> {
+            let has = |set: &HashSet<(String, Option<String>)>| {
+                keys.iter().any(|k| set.contains(&(code.to_string(), k.clone())))
+            };
+            if has(&self.meta_state.allow_lints) {
+                return Some(None);
+            }
+            if has(&self.meta_state.deny_lints) {
+                return Some(Some(true));
+            }
+            if has(&self.warn_lints) {
+                return Some(Some(false));
+            }
+            None
+        };
+        if let Some(level) = check_scope(&[Some(target.to_string()), Some(meta_sym)]) {
+            return level;
         }
+        if let Some(level) = check_scope(&[Some(module.to_string())]) {
+            return level;
+        }
+        check_scope(&[None]).flatten()
+    }
+
+    /// Check `eqs` for canonical `mem/heap.{with-heap,try-with-heap,measure,open}`
+    /// wrapping `mem/heap.{bump,bump-over}` around a `#[diverges]` call, and emit
+    /// `W-BUMP-DIVERGES` unless allowed.
+    fn check_bump_diverges_in_eqs(
+        &mut self,
+        module: &str,
+        key: &str,
+        eqs: &[&ast::Equation],
+    ) -> Result<()> {
+        let meta_sym = crate::meta_tables::qualified_meta_symbol(module, key.rsplit('.').next().unwrap_or(key));
+        let allowed = ["W-BUMP-DIVERGES", "bump-diverges"].iter().any(|c| {
+            self.meta_state.allow_lints.contains(&(c.to_string(), None))
+                || self.meta_state.allow_lints.contains(&(c.to_string(), Some(module.to_string())))
+                || self.meta_state.allow_lints.contains(&(c.to_string(), Some(key.to_string())))
+                || self.meta_state.allow_lints.contains(&(c.to_string(), Some(meta_sym.clone())))
+        });
+        if allowed {
+            return Ok(());
+        }
+        let mut hits: Vec<(ast::Span, String)> = Vec::new();
+        let resolve = |p: &ast::VarPath| -> Option<(String, String)> {
+            self.resolve_var(p, p.span()).ok().map(|v| (v.module, v.name))
+        };
+        fn collect_pat_bound(pat: &ast::Pat, bound: &mut Vec<String>) {
+            let mut names = Vec::new();
+            collect_pat_names_strict(pat, false, &mut names);
+            for (n, _) in names {
+                bound.push(n);
+            }
+        }
+        fn body_calls_diverges(
+            t: &ast::Term,
+            bound: &mut Vec<String>,
+            resolve: ResolveVar<'_>,
+            diverges: &HashSet<String>,
+        ) -> Option<String> {
+            match t {
+                ast::Term::Var(p) => {
+                    if p.quals.is_empty() && bound.iter().any(|b| b == &p.name.text) {
+                        return None;
+                    }
+                    let (m, n) = resolve(p)?;
+                    let full = format!("{m}.{n}");
+                    if diverges.contains(&full) { Some(full) } else { None }
+                }
+                ast::Term::App(f, args, _) => {
+                    // A nested `mem/heap.loop` resets its own scratch heap each iteration.
+                    if let ast::Term::Var(p) = &**f {
+                        if (!p.quals.is_empty() || !bound.iter().any(|b| b == &p.name.text))
+                            && resolve(p).is_some_and(|(m, n)| m == "mem/heap" && n == "loop")
+                        {
+                            return None;
+                        }
+                    }
+                    body_calls_diverges(f, bound, resolve, diverges)
+                        .or_else(|| args.iter().find_map(|a| body_calls_diverges(a, bound, resolve, diverges)))
+                }
+                ast::Term::Lam(pats, b, _) => {
+                    let saved = bound.len();
+                    for p in pats {
+                        collect_pat_bound(p, bound);
+                    }
+                    let res = body_calls_diverges(b, bound, resolve, diverges);
+                    bound.truncate(saved);
+                    res
+                }
+                ast::Term::Ann(b, _, _) | ast::Term::Neg(b, _)
+                | ast::Term::Proj(b, _, _) | ast::Term::Forget { value: b, .. } => {
+                    body_calls_diverges(b, bound, resolve, diverges)
+                }
+                ast::Term::Let(ds, b, _) | ast::Term::Letrec(ds, b, _) => {
+                    let saved = bound.len();
+                    let mut hit = None;
+                    for d in ds {
+                        match d {
+                            ast::LocalDecl::Eq { name, pats, body, .. } => {
+                                bound.push(name.text.clone());
+                                let p_saved = bound.len();
+                                for p in pats {
+                                    collect_pat_bound(p, bound);
+                                }
+                                hit = hit.or_else(|| body_calls_diverges(body, bound, resolve, diverges));
+                                bound.truncate(p_saved);
+                            }
+                            ast::LocalDecl::Bind { pat, body, .. } => {
+                                hit = hit.or_else(|| body_calls_diverges(body, bound, resolve, diverges));
+                                collect_pat_bound(pat, bound);
+                            }
+                            ast::LocalDecl::Lazy { pat, body, .. } => {
+                                hit = hit.or_else(|| body_calls_diverges(body, bound, resolve, diverges));
+                                collect_pat_bound(pat, bound);
+                            }
+                            ast::LocalDecl::Sig { .. } => {}
+                        }
+                    }
+                    let res = hit.or_else(|| body_calls_diverges(b, bound, resolve, diverges));
+                    bound.truncate(saved);
+                    res
+                }
+                ast::Term::If { cond, then, els, .. } => {
+                    body_calls_diverges(cond, bound, resolve, diverges)
+                        .or_else(|| body_calls_diverges(then, bound, resolve, diverges))
+                        .or_else(|| body_calls_diverges(els, bound, resolve, diverges))
+                }
+                ast::Term::Case(s, alts, _) => {
+                    body_calls_diverges(s, bound, resolve, diverges).or_else(|| {
+                        alts.iter().find_map(|a| match a {
+                            ast::Alt::Arm(arm) => {
+                                let saved = bound.len();
+                                collect_pat_bound(&arm.pat, bound);
+                                let r = arm
+                                    .guard
+                                    .as_ref()
+                                    .and_then(|g| body_calls_diverges(g, bound, resolve, diverges))
+                                    .or_else(|| body_calls_diverges(&arm.body, bound, resolve, diverges));
+                                bound.truncate(saved);
+                                r
+                            }
+                            ast::Alt::Splice(tm, _) => body_calls_diverges(tm, bound, resolve, diverges),
+                        })
+                    })
+                }
+                ast::Term::Do { stmts, .. } => {
+                    let saved = bound.len();
+                    let mut hit = None;
+                    for s in stmts {
+                        match s {
+                            ast::DoStmt::Bind { pat, term, .. } => {
+                                hit = hit.or_else(|| body_calls_diverges(term, bound, resolve, diverges));
+                                collect_pat_bound(pat, bound);
+                            }
+                            ast::DoStmt::Expr { term, .. } => {
+                                hit = hit.or_else(|| body_calls_diverges(term, bound, resolve, diverges));
+                            }
+                            ast::DoStmt::Using { pat, term, close, .. } => {
+                                hit = hit.or_else(|| body_calls_diverges(term, bound, resolve, diverges));
+                                collect_pat_bound(pat, bound);
+                                if let Some(c) = close {
+                                    hit = hit.or_else(|| body_calls_diverges(c, bound, resolve, diverges));
+                                }
+                            }
+                            ast::DoStmt::Let { decls, .. } => {
+                                for d in decls {
+                                    match d {
+                                        ast::LocalDecl::Eq { name, pats, body, .. } => {
+                                            bound.push(name.text.clone());
+                                            let p_saved = bound.len();
+                                            for p in pats {
+                                                collect_pat_bound(p, bound);
+                                            }
+                                            hit = hit.or_else(|| body_calls_diverges(body, bound, resolve, diverges));
+                                            bound.truncate(p_saved);
+                                        }
+                                        ast::LocalDecl::Bind { pat, body, .. } => {
+                                            hit = hit.or_else(|| body_calls_diverges(body, bound, resolve, diverges));
+                                            collect_pat_bound(pat, bound);
+                                        }
+                                        ast::LocalDecl::Lazy { pat, body, .. } => {
+                                            hit = hit.or_else(|| body_calls_diverges(body, bound, resolve, diverges));
+                                            collect_pat_bound(pat, bound);
+                                        }
+                                        ast::LocalDecl::Sig { .. } => {}
+                                    }
+                                }
+                            }
+                            ast::DoStmt::Splice { body, .. } => {
+                                hit = hit.or_else(|| body_calls_diverges(body, bound, resolve, diverges));
+                            }
+                        }
+                        if hit.is_some() {
+                            break;
+                        }
+                    }
+                    bound.truncate(saved);
+                    hit
+                }
+                _ => None,
+            }
+        }
+        fn scan_term(
+            t: &ast::Term,
+            bound: &mut Vec<String>,
+            resolve: ResolveVar<'_>,
+            diverges: &HashSet<String>,
+            hits: &mut Vec<(ast::Span, String)>,
+        ) {
+            match t {
+                ast::Term::App(f, args, span) => {
+                    if let ast::Term::Var(p) = &**f {
+                        let is_heap_scope = (!p.quals.is_empty() || !bound.iter().any(|b| b == &p.name.text))
+                            && resolve(p).is_some_and(|(m, n)| {
+                                m == "mem/heap"
+                                    && matches!(n.as_str(), "with-heap" | "try-with-heap" | "measure" | "open")
+                            });
+                        if is_heap_scope
+                            && args.len() >= 2
+                            && is_bump_heap_spec_expr(&args[0], resolve, &|n| bound.iter().any(|b| b == n))
+                        {
+                            if let Some(callee) = body_calls_diverges(&args[1], bound, resolve, diverges) {
+                                hits.push((*span, callee));
+                            }
+                        }
+                    }
+                    scan_term(f, bound, resolve, diverges, hits);
+                    for a in args {
+                        scan_term(a, bound, resolve, diverges, hits);
+                    }
+                }
+                ast::Term::Lam(pats, b, _) => {
+                    let saved = bound.len();
+                    for p in pats {
+                        collect_pat_bound(p, bound);
+                    }
+                    scan_term(b, bound, resolve, diverges, hits);
+                    bound.truncate(saved);
+                }
+                ast::Term::Ann(b, _, _) | ast::Term::Neg(b, _)
+                | ast::Term::Proj(b, _, _) | ast::Term::Forget { value: b, .. } => {
+                    scan_term(b, bound, resolve, diverges, hits);
+                }
+                ast::Term::Let(ds, b, _) | ast::Term::Letrec(ds, b, _) => {
+                    let saved = bound.len();
+                    for d in ds {
+                        match d {
+                            ast::LocalDecl::Eq { name, pats, body, .. } => {
+                                bound.push(name.text.clone());
+                                let p_saved = bound.len();
+                                for p in pats {
+                                    collect_pat_bound(p, bound);
+                                }
+                                scan_term(body, bound, resolve, diverges, hits);
+                                bound.truncate(p_saved);
+                            }
+                            ast::LocalDecl::Bind { pat, body, .. } => {
+                                scan_term(body, bound, resolve, diverges, hits);
+                                collect_pat_bound(pat, bound);
+                            }
+                            ast::LocalDecl::Lazy { pat, body, .. } => {
+                                scan_term(body, bound, resolve, diverges, hits);
+                                collect_pat_bound(pat, bound);
+                            }
+                            ast::LocalDecl::Sig { .. } => {}
+                        }
+                    }
+                    scan_term(b, bound, resolve, diverges, hits);
+                    bound.truncate(saved);
+                }
+                ast::Term::If { cond, then, els, .. } => {
+                    scan_term(cond, bound, resolve, diverges, hits);
+                    scan_term(then, bound, resolve, diverges, hits);
+                    scan_term(els, bound, resolve, diverges, hits);
+                }
+                ast::Term::Case(s, alts, _) => {
+                    scan_term(s, bound, resolve, diverges, hits);
+                    for a in alts {
+                        if let ast::Alt::Arm(arm) = a {
+                            let saved = bound.len();
+                            collect_pat_bound(&arm.pat, bound);
+                            if let Some(g) = &arm.guard {
+                                scan_term(g, bound, resolve, diverges, hits);
+                            }
+                            scan_term(&arm.body, bound, resolve, diverges, hits);
+                            bound.truncate(saved);
+                        }
+                    }
+                }
+                ast::Term::Do { stmts, .. } => {
+                    let saved = bound.len();
+                    for s in stmts {
+                        match s {
+                            ast::DoStmt::Bind { pat, term, .. } => {
+                                scan_term(term, bound, resolve, diverges, hits);
+                                collect_pat_bound(pat, bound);
+                            }
+                            ast::DoStmt::Expr { term, .. } => {
+                                scan_term(term, bound, resolve, diverges, hits);
+                            }
+                            ast::DoStmt::Using { pat, term, close, .. } => {
+                                scan_term(term, bound, resolve, diverges, hits);
+                                collect_pat_bound(pat, bound);
+                                if let Some(c) = close {
+                                    scan_term(c, bound, resolve, diverges, hits);
+                                }
+                            }
+                            ast::DoStmt::Let { decls, .. } => {
+                                for d in decls {
+                                    match d {
+                                        ast::LocalDecl::Eq { name, pats, body, .. } => {
+                                            bound.push(name.text.clone());
+                                            let p_saved = bound.len();
+                                            for p in pats {
+                                                collect_pat_bound(p, bound);
+                                            }
+                                            scan_term(body, bound, resolve, diverges, hits);
+                                            bound.truncate(p_saved);
+                                        }
+                                        ast::LocalDecl::Bind { pat, body, .. } => {
+                                            scan_term(body, bound, resolve, diverges, hits);
+                                            collect_pat_bound(pat, bound);
+                                        }
+                                        ast::LocalDecl::Lazy { pat, body, .. } => {
+                                            scan_term(body, bound, resolve, diverges, hits);
+                                            collect_pat_bound(pat, bound);
+                                        }
+                                        ast::LocalDecl::Sig { .. } => {}
+                                    }
+                                }
+                            }
+                            ast::DoStmt::Splice { body, .. } => scan_term(body, bound, resolve, diverges, hits),
+                        }
+                    }
+                    bound.truncate(saved);
+                }
+                _ => {}
+            }
+        }
+        for e in eqs {
+            let mut bound = Vec::new();
+            for p in &e.pats {
+                collect_pat_bound(p, &mut bound);
+            }
+            for t in e.terms() {
+                scan_term(t, &mut bound, &resolve, &self.diverges_defs, &mut hits);
+            }
+        }
+        let denied = self.lint_level_for("W-BUMP-DIVERGES", module, key) == Some(true)
+            || self.lint_level_for("bump-diverges", module, key) == Some(true);
+        for (span, callee) in hits {
+            let msg = format!(
+                "W-BUMP-DIVERGES: `with-heap heap/bump` directly wraps `#[diverges]` call `{callee}`, which may grow the bump arena without bound; use `heap/loop` or `heap/pool` instead"
+            );
+            if denied {
+                return Err(Error::at(span, msg));
+            }
+            self.report("W-BUMP-DIVERGES", msg, span, false)?;
+        }
+        Ok(())
     }
 
     /// Is the `jpl` profile in force for `module` (the `jpl` target
@@ -38034,17 +38517,62 @@ impl Checker {
         logical: bool,
         def_span: ast::Span,
     ) -> Result<()> {
-        let attrs = self.safety_attrs.get(key).cloned().unwrap_or_default();
-        let jpl = !logical && self.jpl_for(module);
+        // Check `#[heap-promote Warn]` / `#[heap-promote Deny]` for any
+        // runtime heap promotions emitted while elaborating this definition.
+        let heap_promotes = std::mem::take(&mut self.cur_heap_promotes);
+        if !logical && !heap_promotes.is_empty() {
+            if let Some(is_deny) = self.lint_level_for("heap-promote", module, key) {
+                for (pspan, pty) in heap_promotes {
+                    let msg = format!(
+                        "heap-promote: value of type `{pty}` triggers a runtime heap promotion copy into the destination heap"
+                    );
+                    if is_deny {
+                        return Err(Error::at(
+                            pspan,
+                            format!("E-HEAP-PROMOTE: {msg} (denied by `#[heap-promote Deny]`)"),
+                        ));
+                    }
+                    self.report("heap-promote", msg, pspan, false)?;
+                }
+            }
+        }
+        // Check `W-BUMP-DIVERGES` whenever a non-logical definition wraps a
+        // `#[diverges]` call directly inside `with-heap heap/bump`.
+        if !logical && !self.diverges_defs.is_empty() {
+            self.check_bump_diverges_in_eqs(module, key, eqs)?;
+        }
+        let is_rel_synthetic = name.starts_with("__cinch_attr_chk_")
+            || name.starts_with("__cinch_ins_chk_")
+            || name.starts_with("__cinch_tbl_init_chk_")
+            || name.starts_with("__cinch_ext_attr_");
+        let mut attrs = self.safety_attrs.get(key).cloned().unwrap_or_default();
+        let jpl = !logical && !is_rel_synthetic && self.jpl_for(module);
+        let mod_no_alloc = !logical
+            && !is_rel_synthetic
+            && self
+                .module_safety
+                .get(module)
+                .is_some_and(|m| m.no_alloc);
+        if mod_no_alloc && attrs.allow_alloc.is_none() && attrs.no_alloc.is_none() {
+            attrs.no_alloc = Some(def_span);
+        }
         if attrs.is_empty() && !jpl {
             return Ok(());
         }
         let display = format!("{module}.{name}");
         let exported = self.surface_value(module, name);
         let marks = self.foreign_marks();
-        let mut facts = collect_body_facts(module, name, eqs, param_mults, &marks, &self.cur_constructor_allocations,
+        let mut facts = collect_body_facts(
+            module,
+            name,
+            eqs,
+            param_mults,
+            &marks,
+            &self.cur_constructor_allocations,
             &|quals, head, site| self.termination_vocab(module, quals, head, Some(site)),
-            &|path| self.base_alloc_effect(module, path));
+            &|path| self.base_alloc_effect(module, path),
+            &|path| self.resolve_var(path, path.span()).ok().map(|v| (v.module, v.name)),
+        );
         facts.runtime_decides = std::mem::take(&mut self.cur_runtime_decides);
 
         // Opaque types of the signature (the `#[no-raw-ptr]` rule).
@@ -38261,29 +38789,9 @@ impl Checker {
             }
         }
 
-        // -- `#[alloc "once"]` (JPL rule 3): the initialization pattern;
-        // the `jpl` profile admits allocation only here (or under `#[alloc "in-place"]` / `#[alloc "bounded(0)"]`).
-        let alloc_cap = if attrs.is_alloc_once() {
-            Some((1u64, format!(
-                "`#[alloc \"once\"]` on {display} asserts the initialization pattern (JPL rule 3)"
-            )))
-        } else if jpl
-            && !attrs.is_alloc_in_place()
-            && !matches!(attrs.alloc, Some((AllocSpec::Bounded(0), _)))
-        {
-            Some((0u64, format!(
-                "the `jpl` profile admits no allocation outside initialization (decision D114)"
-            )))
-        } else {
-            None
-        };
-        if let Some((cap, who)) = alloc_cap {
-            let cap_txt = if cap == 0 {
-                "no allocation site may run per call".to_string()
-            } else {
-                format!("at most {cap} allocation site(s) run per call")
-            };
-            let mut seen = 0u64;
+        // -- `jpl` profile (decision D114): no dynamic allocation outside `#[in-place]` / `#[allow(alloc)]`.
+        if jpl && attrs.no_alloc.is_none() && !attrs.is_alloc_in_place() && attrs.allow_alloc.is_none() {
+            let who = "the `jpl` profile admits no allocation outside initialization (decision D114)";
             for site in &facts.alloc_sites {
                 if site.closure {
                     return Err(Error::at(
@@ -38294,17 +38802,13 @@ impl Checker {
                         ),
                     ));
                 }
-                seen += 1;
-                if seen > cap {
-                    return Err(Error::at(
-                        site.span,
-                        format!(
-                            "{who}: {} is constructed here{}: {cap_txt}",
-                            site.what,
-                            if seen > 1 { " as well" } else { "" }
-                        ),
-                    ));
-                }
+                return Err(Error::at(
+                    site.span,
+                    format!(
+                        "{who}: {} is constructed here: no allocation site may run per call",
+                        site.what
+                    ),
+                ));
             }
         }
 
@@ -38725,16 +39229,17 @@ fn callee_alloc_bound(facts: &[String]) -> Option<u64> {
 }
 
 fn callee_is_in_place(facts: &[String]) -> bool {
-    facts.iter().any(|f| f == "alloc=in-place")
+    facts.iter().any(|f| f == "in-place" || f == "alloc=in-place")
 }
 
-/// Parse the companion `alloc=in-place-params(0,2)` fact listing which parameter
-/// indices an `#[alloc("in-place")]` function reuses (directly or transitively).
+/// Parse the companion `in-place-params(0,2)` fact listing which parameter
+/// indices an `#[in-place]` function reuses (directly or transitively).
 /// Returns `None` if no parameter fact is present (conservative: all args).
 fn callee_in_place_reused_params(facts: &[String]) -> Option<Vec<usize>> {
     for f in facts {
         if let Some(rest) = f
-            .strip_prefix("alloc=in-place-params(")
+            .strip_prefix("in-place-params(")
+            .or_else(|| f.strip_prefix("alloc=in-place-params("))
             .and_then(|s| s.strip_suffix(')'))
         {
             if rest.is_empty() {
@@ -38827,7 +39332,7 @@ fn resolve_callee_fact_key(
 
 fn format_in_place_params_fact(params: &std::collections::BTreeSet<usize>) -> String {
     let inner: Vec<String> = params.iter().map(|i| i.to_string()).collect();
-    format!("alloc=in-place-params({})", inner.join(","))
+    format!("in-place-params({})", inner.join(","))
 }
 
 fn check_in_place_arg_for_bounded(
@@ -39293,8 +39798,137 @@ pub(crate) fn verify_safety_groups(
     }
     for (k, params) in &reused_map {
         let entry = known_facts.entry(k.clone()).or_default();
-        if !entry.iter().any(|f| f.starts_with("alloc=in-place-params(")) {
+        if !entry.iter().any(|f| f.starts_with("in-place-params(") || f.starts_with("alloc=in-place-params(")) {
             entry.push(format_in_place_params_fact(params));
+        }
+    }
+    // Greatest-fixed-point over `program.fns` identifying unannotated zero-alloc
+    // helpers so `#[no-alloc]` callers can invoke them without boilerplate.
+    let zero_alloc_units: HashSet<String> = {
+        use crate::core::Core;
+        fn core_direct_alloc_or_calls(e: &Core, calls: &mut Vec<String>) -> bool {
+            match e {
+                Core::Lam { .. } | Core::LazyAlloc | Core::BoxAlloc => true,
+                Core::App(f, args) => {
+                    if matches!(f.as_ref(), Core::Ctor(..)) && !args.is_empty() {
+                        return true;
+                    }
+                    if matches!(
+                        f.as_ref(),
+                        Core::Prim(
+                            PrimOp::HeapCtorIn { .. }
+                                | PrimOp::HeapPromoteIn { .. }
+                                | PrimOp::Bytes(
+                                    crate::core::BytesOp::New
+                                        | crate::core::BytesOp::Grow
+                                        | crate::core::BytesOp::NewAligned
+                                        | crate::core::BytesOp::TryNew
+                                        | crate::core::BytesOp::TryNewAligned
+                                )
+                                | PrimOp::Slots {
+                                    op: crate::slots::SlotOp::New
+                                        | crate::slots::SlotOp::Grow
+                                        | crate::slots::SlotOp::TryGrow
+                                        | crate::slots::SlotOp::NewLike,
+                                    ..
+                                }
+                        )
+                    ) {
+                        return true;
+                    }
+                    if let Core::Global(gid, _) = f.as_ref() {
+                        calls.push(gid.to_string());
+                    }
+                    core_direct_alloc_or_calls(f, calls)
+                        || args.iter().any(|a| core_direct_alloc_or_calls(a, calls))
+                }
+                Core::Global(gid, _) => {
+                    calls.push(gid.to_string());
+                    false
+                }
+                Core::Let(_, _, v, b) => {
+                    core_direct_alloc_or_calls(v, calls) || core_direct_alloc_or_calls(b, calls)
+                }
+                Core::If(c, t, f) => {
+                    core_direct_alloc_or_calls(c, calls)
+                        || core_direct_alloc_or_calls(&t.body, calls)
+                        || core_direct_alloc_or_calls(&f.body, calls)
+                }
+                Core::Case { scrut, alts } => {
+                    core_direct_alloc_or_calls(scrut, calls)
+                        || alts.iter().any(|a| core_direct_alloc_or_calls(&a.body, calls))
+                }
+                Core::Join { body, rest, .. } => {
+                    core_direct_alloc_or_calls(body, calls)
+                        || core_direct_alloc_or_calls(rest, calls)
+                }
+                Core::Jump { args, .. } => {
+                    args.iter().any(|a| core_direct_alloc_or_calls(a, calls))
+                }
+                Core::InstDict(_, args, _) | Core::Reuse { args, .. } => {
+                    args.iter().any(|a| core_direct_alloc_or_calls(a, calls))
+                }
+                Core::DictProj(d, ..)
+                | Core::Proj(d, ..)
+                | Core::Demand(d, _)
+                | Core::BoxGet(d, _)
+                | Core::BoxClear(d, _)
+                | Core::LazyInit(_, d)
+                | Core::BoxInit(_, d, _)
+                | Core::RefSet(_, d, _) => core_direct_alloc_or_calls(d, calls),
+                _ => false,
+            }
+        }
+        let mut fn_calls: HashMap<String, Vec<String>> = HashMap::new();
+        let mut zset: HashSet<String> = HashSet::new();
+        for f in &program.fns {
+            if f.ctor.is_some() {
+                continue;
+            }
+            if f.prim.is_some() {
+                continue;
+            }
+            let mut calls = Vec::new();
+            let direct_alloc = core_direct_alloc_or_calls(&f.body, &mut calls);
+            if !direct_alloc {
+                zset.insert(f.id.to_string());
+                fn_calls.insert(f.id.to_string(), calls);
+            }
+        }
+        // Seed known `no-alloc` assertions from interfaces.
+        for (k, facts) in &known_facts {
+            if facts.iter().any(|f| f == "no-alloc") {
+                zset.insert(k.clone());
+            }
+        }
+        loop {
+            let mut removed = Vec::new();
+            for (unit, calls) in &fn_calls {
+                if !zset.contains(unit) {
+                    continue;
+                }
+                for callee in calls {
+                    // Only reject when `callee` is a known non-zero-alloc defined function in `program.fns`.
+                    let defined_in_prog = program.fns.iter().any(|f| f.id.as_str() == callee && f.ctor.is_none() && f.prim.is_none());
+                    if defined_in_prog && !zset.contains(callee) {
+                        removed.push(unit.clone());
+                        break;
+                    }
+                }
+            }
+            if removed.is_empty() {
+                break;
+            }
+            for u in removed {
+                zset.remove(&u);
+            }
+        }
+        zset
+    };
+    for u in &zero_alloc_units {
+        let entry = known_facts.entry(u.clone()).or_default();
+        if !entry.iter().any(|f| f == "no-alloc") {
+            entry.push("no-alloc".to_string());
         }
     }
     let mut report = SafetyReport::default();
@@ -39616,54 +40250,43 @@ pub(crate) fn verify_safety_groups(
             }
         }
 
-        // -- `#[alloc "bounded(n)"]` (JPL rule 3): worst-case allocation site
-        // count along any single non-recursive path <= n, forbidding unbounded
-        // recursion and allocating closures, and accounting for callee bounds.
-        if let Some((AllocSpec::Bounded(cap), aspan)) = rec.attrs.alloc {
-            let depth_bound = if recursive {
-                match (&rec.call_graph, &rec.structural) {
-                    (Some((_, Established::Num(d))), _) if !multi => Some(*d),
-                    (_, Some((_, Established::Num(d)))) if !multi => Some(*d),
-                    _ => {
+        // -- `#[no-alloc]`: reject unexempted calls to defined functions that allocate.
+        if rec.attrs.no_alloc.is_some() {
+            for call in &rec.facts.calls {
+                if call.allow_alloc {
+                    continue;
+                }
+                let Some(resolved) = call.resolved_unit.as_deref() else {
+                    continue;
+                };
+                if resolved == "mem/heap.place" {
+                    continue;
+                }
+                let target_fn = program.fns.iter().find(|f| {
+                    f.ctor.is_none() && f.prim.is_none() && f.id.as_str() == resolved
+                });
+                if let Some(tf) = target_fn {
+                    let tid = tf.id.as_str();
+                    if tid != rec.key
+                        && !zero_alloc_units.contains(tid)
+                        && !known_facts.get(tid).is_some_and(|fs| fs.iter().any(|f| f == "no-alloc"))
+                    {
                         return Err(Error::at(
-                            member_span(None).unwrap_or(aspan),
+                            call.span,
                             format!(
-                                "`#[alloc \"bounded({cap})\"]` on {} asserts bounded allocation (JPL rule 3): unbounded recursion is forbidden",
-                                rec.display
+                                "`#[no-alloc]` on {} asserts the no-allocation rule: callee `{}` may allocate on the heap",
+                                rec.display, tid
                             ),
                         ));
                     }
                 }
-            } else {
-                None
-            };
-            let (per_step, witness) = match &rec.facts.alloc_expr {
-                Some(expr) => eval_alloc_bound(expr, cap, &rec.module, &rec.display, &known_facts)?,
-                None => (0, None),
-            };
-            let measured = match depth_bound {
-                Some(d) if per_step > 0 => per_step.saturating_mul(d.saturating_add(1)),
-                _ => per_step,
-            };
-            if measured > cap {
-                return Err(Error::at(
-                    witness.unwrap_or(aspan),
-                    format!(
-                        "`#[alloc \"bounded({cap})\"]` on {} asserts bounded allocation (JPL rule 3): worst-case path allocates {measured} site(s), above the bound of {cap}",
-                        rec.display
-                    ),
-                ));
             }
-            rows.push((
-                format!("alloc=bounded({cap})"),
-                format!("verified (worst-case {measured} allocation site(s) <= {cap})"),
-            ));
         }
 
-        // -- `#[alloc "in-place"]`: every non-elided heap constructor
+        // -- `#[in-place]`: every non-elided heap constructor
         // allocation is matched 1:1 with a uniquely-owned destructured input
         // constructor on the same branch, with no net fresh heap allocations
-        // and no non-`#[no-alloc]`/`#[alloc("in-place")]` callees.
+        // and no non-`#[no-alloc]`/`#[in-place]` callees.
         if rec.attrs.is_alloc_in_place() {
             if let Some(node) = &rec.facts.fip_node {
                 let mut credits = Vec::new();
@@ -39678,7 +40301,7 @@ pub(crate) fn verify_safety_groups(
                 )?;
             }
             rows.push((
-                "alloc=in-place".to_string(),
+                "in-place".to_string(),
                 "verified (all heap constructor allocations matched 1:1 with in-place reuse credits)".to_string(),
             ));
         }
@@ -39692,13 +40315,8 @@ pub(crate) fn verify_safety_groups(
                     "verified ({} allocation site(s) in the body)",
                     rec.facts.alloc_sites.len()
                 )
-            } else if f == "alloc=once" {
-                format!(
-                    "verified ({} allocation site(s) run per call)",
-                    rec.facts.alloc_sites.len()
-                )
-            } else if f.starts_with("alloc=bounded(") || f == "alloc=in-place" {
-                // Reported above with measured count / reuse verification.
+            } else if f == "in-place" {
+                // Reported above with reuse verification.
                 continue;
             } else if let Some(n) = f.strip_prefix("complexity<=") {
                 format!(
@@ -39753,13 +40371,12 @@ pub(crate) fn verify_safety_groups(
                     ),
                 ));
             }
-            if !rec.attrs.is_alloc_once()
-                && rec.attrs.no_alloc.is_none()
+            if rec.attrs.no_alloc.is_none()
                 && !rec.attrs.is_alloc_in_place()
-                && !matches!(rec.attrs.alloc, Some((AllocSpec::Bounded(0), _)))
+                && rec.attrs.allow_alloc.is_none()
             {
                 rows.push((
-                    "jpl alloc=none".to_string(),
+                    "jpl no-alloc".to_string(),
                     format!(
                         "verified ({} allocation site(s))",
                         rec.facts.alloc_sites.len()
@@ -39806,96 +40423,19 @@ pub(crate) fn verify_safety_groups(
     Ok(report)
 }
 
-/// Finalize the program's [`crate::core::GlobalAllocatorPlan`] after safety
-/// groups have verified `main`'s allocation bound, sizing auto-bounded startup
-/// pools and recording the resolved allocator policy in the safety report.
+/// Finalize the program's optional [`crate::core::GlobalHeapBinding`] and record
+/// it in the safety report.
 pub(crate) fn finalize_global_allocator(
     program: &mut Program,
-    records: &[SafetyRecord],
+    _records: &[SafetyRecord],
     report: &mut SafetyReport,
 ) -> Result<()> {
-    use crate::core::GlobalAllocatorPlan;
-    match &mut program.global_allocator {
-        GlobalAllocatorPlan::Default => {}
-        GlobalAllocatorPlan::System => {
-            report.assertions.push(SafetyAssertion {
-                definition: "<program>".to_string(),
-                attribute: "global-allocator=system".to_string(),
-                result: "verified (delegates directly to OS allocator)".to_string(),
-            });
-        }
-        GlobalAllocatorPlan::Custom { alloc_fn, free_fn, realloc_fn } => {
-            let desc = match realloc_fn {
-                Some(r) => format!("alloc={alloc_fn}, free={free_fn}, realloc={r}"),
-                None => format!("alloc={alloc_fn}, free={free_fn}"),
-            };
-            report.assertions.push(SafetyAssertion {
-                definition: "<program>".to_string(),
-                attribute: "global-allocator=custom".to_string(),
-                result: format!("verified ({desc})"),
-            });
-        }
-        GlobalAllocatorPlan::StartupPool { bytes, provenance } => {
-            if provenance == "auto" {
-                // Library build without `main`: nothing to size at startup.
-                let Some(main_exit) = program.main.as_ref() else {
-                    program.global_allocator = GlobalAllocatorPlan::Default;
-                    return Ok(());
-                };
-                let main_key = main_exit
-                    .as_str()
-                    .strip_suffix(".exit")
-                    .unwrap_or(main_exit.as_str());
-                let rec = records.iter().find(|r| r.key == main_key);
-                let bound_info = rec.and_then(|r| {
-                    if r.attrs.no_alloc.is_some() {
-                        Some((0u64, "no-alloc".to_string()))
-                    } else if r.attrs.is_alloc_in_place() {
-                        Some((0u64, "alloc=in-place".to_string()))
-                    } else if r.attrs.is_alloc_once() {
-                        Some((1u64, "alloc=once".to_string()))
-                    } else if let Some((AllocSpec::Bounded(n), _)) = r.attrs.alloc {
-                        Some((n, format!("alloc=bounded({n})")))
-                    } else if r.jpl {
-                        Some((0u64, "profile=jpl".to_string()))
-                    } else {
-                        None
-                    }
-                });
-                let Some((bound, prov)) = bound_info else {
-                    let msg = format!(
-                        "`#[global-allocator(\"pool\")]` requires `{main_key}` to carry a verified allocation bound (`#[no-alloc]`, `#[alloc(\"in-place\")]`, `#[alloc(\"once\")]`, or `#[alloc(\"bounded(n)\")]`), or specify an explicit capacity with `#[global-allocator(\"pool(N)\")]`"
-                    );
-                    return Err(match rec {
-                        Some(r) => Error::at(r.def_span, msg),
-                        None => Error::plain(msg),
-                    });
-                };
-                // Reserve generous headroom for fixed-size blocks + metadata (256 bytes/alloc + 16 KiB base, min 64 KiB, page-aligned).
-                let computed = 65536u64
-                    .max(bound.saturating_mul(256).saturating_add(16384))
-                    .next_multiple_of(4096);
-                *bytes = computed;
-                *provenance = prov.clone();
-                report.assertions.push(SafetyAssertion {
-                    definition: main_key.to_string(),
-                    attribute: format!("global-allocator=pool({computed})"),
-                    result: format!(
-                        "verified (startup pool pre-claimed from `{prov}` bound={bound}, {computed} bytes, zero OS allocation during main)"
-                    ),
-                });
-            } else {
-                let cap = *bytes;
-                let prov = provenance.clone();
-                report.assertions.push(SafetyAssertion {
-                    definition: "<program>".to_string(),
-                    attribute: format!("global-allocator=pool({cap})"),
-                    result: format!(
-                        "verified (startup pool pre-claimed from `{prov}`, {cap} bytes, zero OS allocation during main)"
-                    ),
-                });
-            }
-        }
+    if let Some(binding) = &program.global_heap {
+        report.assertions.push(SafetyAssertion {
+            definition: binding.unit.clone(),
+            attribute: "global-heap".to_string(),
+            result: format!("verified (startup process-wide heap `{}`)", binding.unit),
+        });
     }
     Ok(())
 }
@@ -44878,7 +45418,7 @@ pub(crate) fn check_program_with_interface_hashes(
         module_preludes,
     )?;
     for d in &diags {
-        if matches!(d.code, "proof-todo" | "redundant-pattern" | "convert-cycle" | "convert-diamond") || (d.informational && d.code == "meta-wrap") {
+        if matches!(d.code, "proof-todo" | "redundant-pattern" | "convert-cycle" | "convert-diamond" | "W-BUMP-DIVERGES" | "heap-promote") || (d.informational && d.code == "meta-wrap") {
             eprintln!("warning: {}", d.message);
         }
     }
@@ -44915,7 +45455,7 @@ pub(crate) fn check_program_with_interface_hashes_owned(
     finalize_global_allocator(&mut program, &safety_records, &mut report.safety)?;
     contract_facts(&safety_records, &mut program);
     for d in &diags {
-        if matches!(d.code, "proof-todo" | "redundant-pattern" | "convert-cycle" | "convert-diamond") || (d.informational && d.code == "meta-wrap") {
+        if matches!(d.code, "proof-todo" | "redundant-pattern" | "convert-cycle" | "convert-diamond" | "W-BUMP-DIVERGES" | "heap-promote") || (d.informational && d.code == "meta-wrap") {
             eprintln!("warning: {}", d.message);
         }
     }
@@ -44939,7 +45479,7 @@ pub(crate) fn check_program_with_interface_hashes_source(
             scx, wit, profile, None, None, module_preludes, true)?;
     let checked = finish_prepared_source(prepared, &interfaces.interfaces, &mut report)?;
     for diagnostic in diagnostics {
-        if matches!(diagnostic.code, "proof-todo" | "redundant-pattern" | "convert-cycle" | "convert-diamond") {
+        if matches!(diagnostic.code, "proof-todo" | "redundant-pattern" | "convert-cycle" | "convert-diamond" | "W-BUMP-DIVERGES" | "heap-promote") {
             eprintln!("warning: {}", diagnostic.message);
         }
     }
@@ -45832,7 +46372,8 @@ fn check_program_multi_full_prepared_core(
         ordered.extend(rest);
         modules_buf = ModuleSlice::Owned(ordered);
     }
-    if modules_buf.as_slice()[library_len..]
+    if modules_buf
+        .as_slice()
         .iter()
         .any(crate::rel_engine::module_needs_rel_pipeline)
     {
@@ -45840,7 +46381,7 @@ fn check_program_multi_full_prepared_core(
             ModuleSlice::Owned(v) => v,
             ModuleSlice::Ref(s) => s.to_vec(),
         };
-        crate::rel_engine::transform_user_modules(&mut all[library_len..], scx)?;
+        crate::rel_engine::transform_modules(prelude_buf.as_slice(), &mut all, library_len, scx)?;
         modules_buf = ModuleSlice::Owned(all);
     }
     let defer_generated_headers = modules_buf.as_slice()[library_len..]
@@ -52112,6 +52653,14 @@ impl Checker {
                             "128-bit `Bytes` operations are not available at compile time in this slice",
                         ));
                     }
+                    BytesOp::Grow
+                    | BytesOp::NewAligned
+                    | BytesOp::TryNew
+                    | BytesOp::TryNewAligned => {
+                        return Err(Error::plain(
+                            "aligned/fallible/growing `Bytes` runtime operations are not available at compile time in this slice",
+                        ));
+                    }
                 })
             }
             PrimOp::Sym(sop) => {
@@ -55113,6 +55662,9 @@ impl Checker {
         modules.sort();
         for module in modules {
             for a in &self.meta_state.module_attrs[module] {
+                if a.resolved_heap.is_some() {
+                    continue;
+                }
                 let name = a.name();
                 if BUILTIN_MODULE_ATTRS.contains(&name.as_str()) {
                     continue;
@@ -55123,6 +55675,18 @@ impl Checker {
                         crate::meta_tables::AttrTargetSite::Module,
                         a,
                     ),
+                    None if matches!(
+                        name.as_str(),
+                        "no-alloc" | "in-place" | "allow-alloc" | "global-heap" | "heap-promote"
+                    ) =>
+                    {
+                        Err(Error::at(
+                            a.span,
+                            format!(
+                                "`#![{name}]` is not in scope: import `{name}` from `mem/heap` (e.g. `import mem/heap ({name})`)"
+                            ),
+                        ))
+                    }
                     None => {
                         let suggestion = crate::meta_driver::suggest_attr_typo(
                             &name,
@@ -55136,7 +55700,7 @@ impl Checker {
                         Err(Error::at(
                             a.span,
                             format!(
-                                "unknown module attribute `{name}`{suggestion}: a module header carries `#[profile \"jpl\"]`, `#[deny-warnings]`, `#[global-allocator(...)]`, `#[hotpatch(...)]`, `#[allow(...)]`, `#[deny(...)]`, `#[meta(...)]`, or an attribute declared with `meta attr {name} on Module` (attribute annotations specification section 10)"
+                                "unknown module attribute `{name}`{suggestion}: a module header carries `#[profile \"jpl\"]`, `#[deny-warnings]`, `#[hotpatch(...)]`, `#[allow(...)]`, `#[warn(...)]`, `#[deny(...)]`, `#[meta(...)]`, an imported `Table Closed (Attached ...)` attribute (e.g. `#![no-alloc]` / `#![heap-promote Deny]` from `mem/heap`), or an attribute declared with `meta attr {name} on Module` (attribute annotations specification section 10)"
                             ),
                         ))
                     }
@@ -61031,6 +61595,7 @@ impl Checker {
         let arg_fns_tid = engine.registry.id_of("meta/arg-fns");
         let fn_effects_tid = engine.registry.id_of("meta/fn-effects");
         let fn_allocs_tid = engine.registry.id_of("meta/fn-allocs");
+        let alloc_sites_tid = engine.registry.id_of("meta/alloc-sites");
         let lemmas_tid = engine.registry.id_of("meta/lemmas");
         let proofs_tid = engine.registry.id_of("meta/proofs");
         let assumptions_tid = engine.registry.id_of("meta/assumptions");
@@ -61089,6 +61654,7 @@ impl Checker {
             param_calls_tid: Option<crate::meta_tables::TableId>,
             arg_fns_tid: Option<crate::meta_tables::TableId>,
             deps_tid: Option<crate::meta_tables::TableId>,
+            alloc_sites_tid: Option<crate::meta_tables::TableId>,
             alloc_sites: u64,
             core_nodes: u64,
             in_loop: bool,
@@ -61167,6 +61733,18 @@ impl Checker {
             match expr {
                 Core::Ctor(gid, _) => {
                     cx.alloc_sites += 1;
+                    if let Some(tid) = cx.alloc_sites_tid {
+                        cx.engine.insert_fact(
+                            tid,
+                            &[
+                                MetaValue::global_symbol(cx.caller_sym),
+                                MetaValue::global_symbol(gid.as_str()),
+                                MetaValue::String("Static".to_string()),
+                                MetaValue::String(String::new()),
+                                sp.clone(),
+                            ],
+                        );
+                    }
                     if let Some(tid) = cx.deps_tid {
                         cx.engine.insert_fact(
                             tid,
@@ -61179,7 +61757,22 @@ impl Checker {
                         );
                     }
                 }
-                Core::Reuse { .. } | Core::LazyAlloc | Core::BoxAlloc => {
+                Core::Reuse { ctor, .. } => {
+                    cx.alloc_sites += 1;
+                    if let Some(tid) = cx.alloc_sites_tid {
+                        cx.engine.insert_fact(
+                            tid,
+                            &[
+                                MetaValue::global_symbol(cx.caller_sym),
+                                MetaValue::global_symbol(ctor.as_str()),
+                                MetaValue::String("Reused".to_string()),
+                                MetaValue::String(ctor.to_string()),
+                                sp.clone(),
+                            ],
+                        );
+                    }
+                }
+                Core::LazyAlloc | Core::BoxAlloc => {
                     cx.alloc_sites += 1;
                 }
                 Core::Lam { fn_id, env, .. } => {
@@ -61418,6 +62011,58 @@ impl Checker {
                                 );
                             }
                             cx.cs.calls.push((cx.caller_sym.to_string(), target, is_tail));
+                        }
+                        Core::Ctor(gid, _) => {
+                            if let Some(tid) = cx.alloc_sites_tid {
+                                let placement = if args.clone().next().is_some() { "Ambient" } else { "Static" };
+                                cx.engine.insert_fact(
+                                    tid,
+                                    &[
+                                        MetaValue::global_symbol(cx.caller_sym),
+                                        MetaValue::global_symbol(gid.as_str()),
+                                        MetaValue::String(placement.to_string()),
+                                        MetaValue::String(String::new()),
+                                        sp.clone(),
+                                    ],
+                                );
+                            }
+                        }
+                        Core::Prim(crate::core::PrimOp::HeapCtorIn { .. }) => {
+                            if let Some(tid) = cx.alloc_sites_tid {
+                                let mut it = args.clone();
+                                let detail = match it.next() {
+                                    Some(Core::Int(0)) => "Global".to_string(),
+                                    _ => "Handle".to_string(),
+                                };
+                                let ctor_sym = match it.next() {
+                                    Some(Core::Ctor(gid, _)) => gid.as_str().to_string(),
+                                    _ => "<ctor>".to_string(),
+                                };
+                                cx.engine.insert_fact(
+                                    tid,
+                                    &[
+                                        MetaValue::global_symbol(cx.caller_sym),
+                                        MetaValue::global_symbol(&ctor_sym),
+                                        MetaValue::String("Direct".to_string()),
+                                        MetaValue::String(detail),
+                                        sp.clone(),
+                                    ],
+                                );
+                            }
+                        }
+                        Core::Prim(crate::core::PrimOp::Value(crate::core::ValOp::Construct { .. })) => {
+                            if let Some(tid) = cx.alloc_sites_tid {
+                                cx.engine.insert_fact(
+                                    tid,
+                                    &[
+                                        MetaValue::global_symbol(cx.caller_sym),
+                                        MetaValue::Symbol("<value>".to_string()),
+                                        MetaValue::String("Unboxed".to_string()),
+                                        MetaValue::String(String::new()),
+                                        sp.clone(),
+                                    ],
+                                );
+                            }
                         }
                         Core::Prim(crate::core::PrimOp::Ev { op, .. }) => {
                             use crate::core::EvOp;
@@ -62352,6 +62997,7 @@ impl Checker {
                     param_calls_tid,
                     arg_fns_tid,
                     deps_tid,
+                    alloc_sites_tid,
                     alloc_sites: 0,
                     core_nodes: 0,
                     in_loop: false,

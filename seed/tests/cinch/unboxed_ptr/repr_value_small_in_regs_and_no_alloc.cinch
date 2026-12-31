@@ -1,4 +1,5 @@
 
+import mem/heap (no-alloc)
 #[repr(value)]
 data Small8 = {
   a: U32,

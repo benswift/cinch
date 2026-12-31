@@ -346,7 +346,8 @@ convert external kinds locals ty st = case ty of
     None -> if name == "(->)" then (UCon name arrow-constructor-kind, st)
       else if name == "Io" || name == "b.Io" then (UCon "b.Io" (KFun KRegion KType), st)
       else if name == "Dec" || name == "b.Dec" then (case context-kind name kinds of Some kind -> (UCon name kind, st); None -> (UCon "b.Dec" (KFun KProp KType), st))
-      else if cell-type-name name || elem name ["Ref", "Mut", "Thunk", "Lazy", "Later"] then
+      else if name == "Global" then (UCon "Global" KRegion, st)
+      else if cell-type-name name || elem name ["Ref", "Mut", "In", "Thunk", "Lazy", "Later"] then
         (case context-kind name primitive-kinds of Some kind -> (UCon name kind, st); None -> bad s "unknown kernel ownership type" st)
       else if external && name == "String" then bad s (string/concat "imported nominal scheme needs defining-module type identities: " name) st
       else if primitive name then (literal-type kinds name, st)

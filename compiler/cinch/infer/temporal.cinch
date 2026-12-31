@@ -100,6 +100,7 @@ import data/string as string
 import text/lex (span-col, span-end, span-start)
 import text/lex as lex
 import text/lex/token (Span)
+import text/scan (string-starts-with)
 import text/show (nat-to-string)
 
 import cinch/elaboration (lookup-binding)
@@ -384,7 +385,10 @@ source-native-stable-binding name bindings = case bindings of
       other -> Err "native transition has ambiguous existing declarations"
 source-native-binding-equal: CheckedBinding -> CheckedBinding -> Bool
 source-native-binding-equal actual expected = case (actual, expected) of
-  (MkCheckedBinding name sc role, MkCheckedBinding other scheme kind) -> name == other && role == kind && scheme-equivalent sc scheme
+  (MkCheckedBinding name sc role, MkCheckedBinding other scheme kind) ->
+    name == other && (role == kind || (role == "external" && kind == "primitive")) && scheme-equivalent sc scheme
+  (MkForeignBinding name sc _, MkCheckedBinding other scheme "primitive") -> name == other && scheme-equivalent sc scheme
+  (MkIntrinsicBinding name sc _, MkCheckedBinding other scheme "primitive") -> name == other && scheme-equivalent sc scheme
   (MkBodyBinding binding, MkBodyBinding other) -> binding-equal binding other
   (MkConditionalBinding ImportedMethod name owner slot dictionary head sc guarded, MkConditionalBinding ImportedMethod other parent number factory subject scheme checked) ->
     name == other && owner == parent && slot == number && dictionary == factory && scheme-equivalent (mono head) (mono subject) && scheme-equivalent sc scheme
@@ -427,8 +431,8 @@ source-native-retired-header name declarations = case declarations of
   declaration : rest -> case restore-external declaration of
     DExternal sp actual "value" syntax metadata -> if name == actual then Some metadata else source-native-retired-header name rest
     other -> source-native-retired-header name rest
-source-native-value-retirement: InterfaceSet -> list/List (String, Kind) -> Span -> String -> Json -> TypeContext -> list/List CheckedBinding -> HashMap String Bool -> Store -> (HashMap String Bool, Store)
-source-native-value-retirement interfaces classes sp name header kinds env names st = case field "symbol" header of
+source-native-value-retirement: Bool -> InterfaceSet -> list/List (String, Kind) -> Span -> String -> Json -> TypeContext -> list/List CheckedBinding -> HashMap String Bool -> Store -> (HashMap String Bool, Store)
+source-native-value-retirement is-prim interfaces classes sp name header kinds env names st = case field "symbol" header of
   JStr native -> case imported-scheme sp classes kinds (TUnmodeled sp "native imported value") header st of
     (sc, checked) ->
       let function = case field "keyed_ordering" header of
@@ -438,7 +442,7 @@ source-native-value-retirement interfaces classes sp name header kinds env names
         Some actual -> case check-body-binding name native "external" sc actual of
           Some binding -> source-native-retirement-projection sp (MkBodyBinding binding) kinds env names checked
           None -> (names, add-error sp "native imported body disagrees with its complete defining scheme" checked)
-        None -> source-native-retirement-projection sp (MkCheckedBinding name sc "external") kinds env names checked
+        None -> source-native-retirement-projection sp (MkCheckedBinding name sc (if is-prim then "primitive" else "external")) kinds env names checked
   other -> (names, add-error sp "native transition lost its full imported value identity" st)
 source-native-instance-retirement: InterfaceSet -> ImportedClasses -> list/List (String, Kind) -> Span -> String -> Json -> TypeContext -> list/List CheckedBinding -> HashMap String Bool -> Store -> (HashMap String Bool, Store)
 source-native-instance-retirement interfaces descriptions classes sp name header kinds env names st = case (field "id" header, field "implicit" header) of
@@ -474,7 +478,7 @@ source-native-retirement-names interfaces descriptions classes transitions origi
                     Some actual -> if bool/not (json-eq actual header) || source-native-original-value name original then
                         (names, add-error sp "native transition cannot retire a different header or an existing source definition" st)
                       else if category == "instance" then source-native-instance-retirement interfaces descriptions classes sp name header kinds env names st
-                      else source-native-value-retirement interfaces classes sp name header kinds env names st in
+                      else source-native-value-retirement (category == "primitive") interfaces classes sp name header kinds env names st in
     case result of (more, checked) -> source-native-retirement-names interfaces descriptions classes transitions original rest retired kinds env more checked
 source-native-body-scope-stale: HashMap String Bool -> BodyBindings -> Bool
 source-native-body-scope-stale retired bodies = hash-map/fold (\name present stale -> stale || (case body-binding name (bodies.bindings-members) of Some binding -> True; None -> False)) False retired
@@ -486,23 +490,29 @@ source-native-retained-bindings retired bindings = case bindings of
         MkCheckedBodies scope -> source-native-body-scope-stale retired (scope.bodies)
         other -> referenced (checked-name first) retired) in
     if stale then source-native-retained-bindings retired rest else first : source-native-retained-bindings retired rest
-source-native-retained-observations: HashMap String Bool -> list/List ByteObservation -> list/List ByteObservation
-source-native-retained-observations retired observations = case observations of
+source-native-retained-observations: HashMap String Bool -> HashMap String Bool -> list/List ByteObservation -> list/List ByteObservation
+source-native-retained-observations retired prim-retired observations = case observations of
   [] -> []
   first : rest -> let stale = (case first of
-        TotalObservation name binding -> referenced name retired
+        TotalObservation name binding -> referenced name retired && bool/not (referenced name prim-retired)
         CheckedBodiesObservation scope -> source-native-body-scope-stale retired (scope.bodies)
         other -> False) in
-    if stale then source-native-retained-observations retired rest else first : source-native-retained-observations retired rest
+    if stale then source-native-retained-observations retired prim-retired rest else first : source-native-retained-observations retired prim-retired rest
+source-added-prim-names: list/List Decl -> HashMap String Bool -> HashMap String Bool
+source-added-prim-names declarations acc = case declarations of
+  [] -> acc
+  DPrim _ name _ _ _ : rest -> source-added-prim-names rest (hash-map/insert name True acc)
+  other : rest -> source-added-prim-names rest acc
 source-retire-native-transitions: ElaborationImports -> list/List (String, Kind) -> HashMap String Json -> list/List Decl -> list/List Decl -> list/List Decl -> SourceBodyRun -> SourceBodyRun
 source-retire-native-transitions imports classes transitions original added retired run = if hash-map/is-empty transitions then run else case imports of
   ElaborationImports (Err message) descriptions syntax ordered families nominals reader seed -> source-run-store (add-error zero message (run.run-store)) run
   ElaborationImports (Ok interfaces) descriptions syntax ordered families nominals reader seed ->
     let (names, checked) = source-native-retirement-names interfaces descriptions classes transitions original added retired (run.run-kinds) (run.run-bindings) hash-map/empty (run.run-store) in
     if hash-map/is-empty names || store-error-count checked /= store-error-count (run.run-store) then source-run-store checked run else
+      let prim-retired = source-added-prim-names added hash-map/empty in
       let kinds = (case run.run-kinds of
             TypeContext handling declarations aliases active observations effects source-classes payloads fams ->
-              TypeContext handling declarations aliases active (source-native-retained-observations names observations) effects source-classes payloads fams) in
+              TypeContext handling declarations aliases active (source-native-retained-observations names prim-retired observations) effects source-classes payloads fams) in
       SourceBodyRun kinds (source-native-retained-bindings names (run.run-bindings)) (run.run-outcomes) (run.run-sources) (run.run-data) (run.run-todos) checked (run.run-instances) (run.run-descriptions) (run.run-effects) (run.run-defaults) (run.run-refinements) module-dict-table
 source-retire-native-headers: list/List Decl -> list/List Decl -> SourceBodyRun -> SourceBodyRun
 source-retire-native-headers retired added run =
@@ -670,13 +680,21 @@ finish-bindings st env = filter-map (\item -> case item of
   other -> Some (finish-binding st other)) env
 -- Retain the actual checked canonical payload, including every dispatch
 -- variant and dependency. Selection metadata is not an implementation.
-global-bindings: Store -> list/List CheckedBinding -> GlobalDeclarations -> GlobalDeclarations
-global-bindings st bindings globals = foldl (\globals binding -> case binding of
+global-bindings: TypeContext -> Store -> list/List CheckedBinding -> GlobalDeclarations -> GlobalDeclarations
+global-bindings kinds st bindings globals = foldl (\globals binding -> case binding of
     MkBodyBinding binding -> insert-global-declaration (GlobalBody (GlobalValue (binding-name binding) (binding-role binding) (binding-scheme binding)) binding) globals
     MkProofDefinition definition -> insert-global-declaration (GlobalValue (definition.name) "value" (definition.scheme)) globals
     MkCheckedBinding name sc role -> if role == "closed-proof" then globals else insert-global-declaration (GlobalValue name role (map-scheme-types (normalize st) sc)) globals
-    MkForeignBinding name sc plan -> insert-global-declaration
-      (GlobalPrimitive name "foreign" sc (checked-primitive-implementation plan)) globals
+    MkForeignBinding name sc plan ->
+      let impl = checked-primitive-implementation plan
+          prim-global = GlobalPrimitive name "foreign" sc impl
+          entry = case impl of
+            InlinePrimitiveBody _ | string-starts-with "i." name ->
+              (case context-total-observation name kinds of
+                Some body | binding-matches name "external" sc body -> GlobalBody prim-global body
+                other -> prim-global)
+            other -> prim-global
+      in insert-global-declaration entry globals
     MkMethodBinding name sc owner slot -> insert-global-declaration (GlobalMethod name owner slot (map-scheme-types (normalize st) sc)) globals
     MkConditionalBinding origin name owner slot dictionary head sc guarded ->
       let scheme = map-scheme-types (normalize st) sc in
@@ -855,7 +873,7 @@ backed-proof-lemmas definitions lemmas = case lemmas of
 check-global-core-retaining: CompileTuning -> TypeContext -> list/List CheckedBinding -> list/List CoreInstance -> list/List CoreData -> list/List CoreDefinition -> list/List UsageShape -> Store -> (Store, Option TypingContext)
 check-global-core-retaining tuning kinds bindings instances datas definitions usage st =
   let headers = kinds.kind-declarations
-      globals = instance-globals instances (global-bindings st bindings empty-global-declarations)
+      globals = instance-globals instances (global-bindings kinds st bindings empty-global-declarations)
       lemmas = backed-proof-lemmas definitions (env-proof-lemmas bindings)
   in case close-typing-context-with-indexes-tuned (tuning.workers /= 1) (tuning.target-profile) headers globals (kinds.effects) datas definitions usage of
     Some closed | core-proof-schemes-backed definitions lemmas ->
@@ -1594,6 +1612,7 @@ record-expression all expression = case expression of
   ECase sp value alternatives -> ECase sp (record-expression all value) (record-expression all alternatives)
   EGuarded sp guard body -> EGuarded sp (record-expression all guard) (record-expression all body)
   EForget sp atoms value -> EForget sp atoms (record-expression all value)
+  EAttr sp attr value -> EAttr sp attr (record-expression all value)
   EAnn sp value ty -> EAnn sp (record-expression all value) ty
   EForall sp names body -> EForall sp names (record-expression all body)
   EUsing sp bounds body -> EUsing sp bounds (record-expression all body)

@@ -432,7 +432,8 @@ pub(crate) fn mprotect(addr: i64, size: usize, prot: i32) -> (i64, i64) {
 }
 
 pub(crate) fn getpagesize() -> usize {
-    (unsafe { c::getpagesize() }).max(1) as usize
+    let p = unsafe { c::getpagesize() };
+    if p > 0 { p as usize } else { 4096 }
 }
 
 // ---------------------------------------------------------------------------

@@ -31,7 +31,7 @@ export Attached (..)
 export attr, attr-defaults
 export Eq_AttrTarget, Eq_Attached
 
--- Declaration kinds a typed attribute may annotate.
+-- Declaration and branch kinds a typed attribute may annotate.
 data AttrTarget
   | OnFunction: AttrTarget
   | OnType: AttrTarget
@@ -39,6 +39,7 @@ data AttrTarget
   | OnConstructor: AttrTarget
   | OnModule: AttrTarget
   | OnInstance: AttrTarget
+  | OnBranch: AttrTarget
 
 attr-target-tag: AttrTarget -> Int
 attr-target-tag kind = case kind of
@@ -48,6 +49,7 @@ attr-target-tag kind = case kind of
   OnConstructor -> 3
   OnModule -> 4
   OnInstance -> 5
+  OnBranch -> 6
 
 instance Eq_AttrTarget: Eq AttrTarget
   (==) a b = attr-target-tag a == attr-target-tag b

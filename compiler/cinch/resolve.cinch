@@ -69,7 +69,8 @@ import cinch/resolve/scope (
 import cinch/resolve/scope (
   split-symbol-slash, vector-alternative, view-index, visible-lookup, visible-origin, visible-scopes
 )
-import cinch/resolve/attribute (validate-program-attributes)
+import cinch/resolve/attribute (validate-program-attributes-with)
+import cinch/resolve/iface-attr (extract-interface-typed-attrs)
 import cinch/resolve/shapes (resolve-shapes, structural-contracts)
 import cinch/resolve/slots (lower-slots)
 import cinch/soa/index (u64-to-nat-clamped)
@@ -635,6 +636,8 @@ rename-expr visible locals e = case e of
       (rhs, more) -> (EGuarded s condition rhs, errors <> more)
   EForget s atoms x -> case rename-expr visible locals x of
     (value, errors) -> (EForget s (type-arg-spine s (map (rename-predicate visible locals) (type-args-of atoms))) value, errors)
+  EAttr s attr x -> case rename-expr visible locals x of
+    (value, errors) -> (EAttr s attr value, errors)
   ETypeApp s x ty -> case rename-expr visible locals x of
     (renamed, errors) -> (ETypeApp s renamed (rename-type visible locals ty), errors)
   EAnn s x ty -> case rename-expr visible (annotation-type-locals ty <> locals) x of
@@ -952,7 +955,9 @@ rename-decl machines home visible declarations methods d = case d of
   DModuleProfile s profile ->
     if profile == "jpl" then ([DModuleProfile s "jpl", DModuleProfile s ("mod-jpl:" <> home)], [])
     else if profile == "deny-warnings" then ([DModuleProfile s ("mod-deny-warnings:" <> home)], [])
+    else if profile == "no-alloc" then ([DModuleProfile s ("mod-no-alloc:" <> home)], [])
     else if string-starts-with "allow:" profile then ([DModuleProfile s ("mod-allow:" <> home <> ":" <> string-drop 6 profile)], [])
+    else if string-starts-with "warn:" profile then ([DModuleProfile s ("mod-warn:" <> home <> ":" <> string-drop 5 profile)], [])
     else if string-starts-with "deny:" profile then ([DModuleProfile s ("mod-deny:" <> home <> ":" <> string-drop 5 profile)], [])
     else ([DModuleProfile s profile], [])
   DImport s path mods alias members hidden args -> ([], [])
@@ -1566,7 +1571,7 @@ resolve-context-with prepared p available base checked = case p of
     let imported = (case prepared of
       Some (PreparedDeclarations externals records indexed headers known scopes) -> known
       None -> reference-index (map (\r -> (r: LoadedInterface).name) available)) in
-    case validate-modules sources imported modules empty <> validate-program-attributes modules of
+    case validate-modules sources imported modules empty <> validate-program-attributes-with (extract-interface-typed-attrs available) modules of
       [] -> let (sorted, stuck) = module-order modules imported
                 ready = resolve-shapes available sorted
             in case ((ready, stuck), prepared) of

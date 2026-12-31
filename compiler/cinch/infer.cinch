@@ -51,22 +51,22 @@ import cinch/infer/context (
   ImportedSyntax, TypeContext, canonical-identity, context-body-bindings, context-kind,
   empty-family-context, field, root-name
 )
-import cinch/infer/allocation-hints (AllocationIndex, allocation-index, decl-callee-alloc-bound)
+import cinch/infer/allocation-hints (AllocationIndex, allocation-index)
 import cinch/infer/convert (check-convert-coherence)
 import cinch/infer/driver (
   LawSampling, PreparedContracts, PreparedModule, check-data-closed, check-imported-instance-laws,
   check-law-instances, check-source-laws, check-source-rewrites, check-upgrade-declarations,
   codata-cycle-index, collect-instances-proof-todos, core-args-list, core-max-nat, ctor-list-has,
-  ends-with-text, parse-alloc-bounded-hint, parse-alloc-bounded-on-ok-hint,
-  prepare-contract-usage, prepare-module-with-goals, prepared-usage-read, projected-nominals,
-  retain-mutation-laws, source-native-proof-bounds, source-native-proof-type, unwrap-core-app
+  ends-with-text, prepare-contract-usage, prepare-module-with-goals, prepared-usage-read,
+  projected-nominals, retain-mutation-laws, source-native-proof-bounds, source-native-proof-type,
+  unwrap-core-app
 )
 import cinch/infer/expr (check, infer-closed-quotation)
 import cinch/infer/fip (
-  check-in-place-clauses, check-no-alloc-clauses, compute-in-place-reused-params, decl-is-in-place,
-  eval-bounded-clauses, eval-bounded-on-ok-clauses
+  check-in-place-clauses, check-no-alloc-clauses, compute-in-place-reused-params,
+  compute-zero-alloc-defs, decl-is-in-place
 )
-import cinch/infer/potential (check-potential)
+import cinch/infer/heap-lints (check-global-heap-rules, check-heap-lints)
 import cinch/infer/imports (
   env-givens, env-inventory, indexed, is-corec-name, merge-mutation-state,
   normalized-intrinsic-origins
@@ -492,136 +492,44 @@ check-value-clauses word-bits no-alloc no-raw-ptr datas clauses st = foldl (\st 
   CoreClause sp ps body -> check-value-term sp word-bits no-alloc no-raw-ptr datas body st) st clauses
 
 -- ------------------------------------------------------------------
--- Compile-time `#[alloc("bounded(n)")]` and `#[fip]` safety checks
+-- Compile-time `#[no-alloc]`, `#![no-alloc]`, `#[in-place]`, and `#[global-heap]` checks
 -- ------------------------------------------------------------------
 
--- Buckets are newest first. The first valid bound in source order wins.
-explicit-alloc-bound: list/List String -> Option Nat
-explicit-alloc-bound hints = foldl (\prior hint -> case parse-alloc-bounded-hint hint of
-  Some cap -> Some cap
-  None -> prior) None hints
+module-has-no-alloc: String -> String -> list/List Decl -> Bool
+module-has-no-alloc owner-mod home ds =
+  has-profile-tag ("mod-no-alloc:" <> owner-mod) ds
+    || ((owner-mod == "Main" || owner-mod == "" || owner-mod == home) && has-profile-tag "mod-no-alloc:" ds)
 
-explicit-alloc-bound-on-ok: list/List String -> Option (String, Nat)
-explicit-alloc-bound-on-ok hints = foldl (\prior hint -> case parse-alloc-bounded-on-ok-hint hint of
-  Some pair -> Some pair
-  None -> prior) None hints
-
-check-value-defs: Nat -> AllocationIndex -> list/List (String, list/List Nat) -> list/List CoreData -> list/List CoreDefinition -> Store -> Store
-check-value-defs word-bits ds reused-map datas defs st = case defs of
+check-value-defs: String -> Nat -> list/List Decl -> AllocationIndex -> list/List (String, list/List Nat) -> HashMap String Bool -> HashMap String Bool -> list/List CoreData -> list/List CoreDefinition -> Store -> Store
+check-value-defs home word-bits ds indexed reused-map zero-defs all-locals datas defs st = case defs of
   [] -> st
   (CoreDefinition sp name sc openings givens private clauses) : rest ->
-    let hints = (case hash-map/lookup name ds.facts of Some rows -> rows; None -> []) in
-    let no-alloc = elem "no-alloc" hints in
+    let hints = (case hash-map/lookup name indexed.facts of Some rows -> rows; None -> []) in
+    let owner-mod = def-owner-mod home name in
+    let decl-allows-alloc = has-decl-lint name "allow:" "alloc" ds in
+    let is-global-heap = elem "global-heap" hints in
+    let no-alloc = elem "no-alloc" hints || (module-has-no-alloc owner-mod home ds && bool/not decl-allows-alloc && bool/not is-global-heap) in
     let no-raw-ptr = elem "no-raw-ptr" hints in
     let s0 = if no-raw-ptr && type-has-raw-ptr (scheme-body sc) then add-error sp "`#[no-raw-ptr]` forbids raw pointers (`RawPtr`) in this function signature" st else st in
     let s1 = check-value-clauses word-bits no-alloc no-raw-ptr datas clauses s0 in
-    let s1b = if no-alloc then check-no-alloc-clauses name datas clauses s1 else s1 in
-    let s2 = (case explicit-alloc-bound hints of
-      Some cap ->
-        let (measured, sb) = eval-bounded-clauses name cap sc ds datas reused-map clauses s1b in
-        if measured > cap then
-          add-error sp ("`#[alloc \"bounded(" <> int-to-string (to-int cap) <> ")\"]` on " <> name <> " asserts bounded allocation: worst-case path allocates " <> int-to-string (to-int measured) <> " site(s), above the bound of " <> int-to-string (to-int cap)) sb
-        else sb
-      None -> s1b) in
-    let s2b = (case explicit-alloc-bound-on-ok hints of
-      Some (label, cap) ->
-        eval-bounded-on-ok-clauses sp name label cap sc ds datas reused-map clauses s2
-      None -> s2) in
-    let s3 = if elem "alloc=in-place" hints then check-in-place-clauses name sc ds datas reused-map clauses s2b else s2b in
-    let s4 = check-potential sp name hints sc datas clauses s3 in
-    check-value-defs word-bits ds reused-map datas rest s4
+    let s1b = if no-alloc then check-no-alloc-clauses name indexed datas zero-defs all-locals clauses s1 else s1 in
+    let s2 = if elem "in-place" hints then check-in-place-clauses name sc indexed datas reused-map zero-defs clauses s1b else s1b in
+    check-value-defs home word-bits ds indexed reused-map zero-defs all-locals datas rest s2
 
-decl-is-foreign-import: String -> list/List Decl -> Bool
-decl-is-foreign-import wanted ds = any (\d -> case d of
-  DForeign _ dir _ _ name _ -> dir == "import" && (name == wanted || ends-with-text wanted ("." <> name) || ends-with-text name ("." <> wanted))
-  other -> False) ds
-
-collect-mod-global-alloc: list/List Decl -> Option (Span, String) -> Store -> (Option (Span, String), Store)
-collect-mod-global-alloc ds acc st = case ds of
-  [] -> (acc, st)
-  (DModuleProfile sp prof) : rest ->
-    if string-starts-with "global-allocator-err:" prof then
-      collect-mod-global-alloc rest acc (add-error sp (string-drop 21 prof) st)
-    else if string-starts-with "global-allocator=" prof then
-      case acc of
-        None -> collect-mod-global-alloc rest (Some (sp, prof)) st
-        Some (_, prev) ->
-          if prev == prof then collect-mod-global-alloc rest acc st
-          else collect-mod-global-alloc rest acc (add-error sp "conflicting `#[global-allocator]` policies across modules" st)
-    else collect-mod-global-alloc rest acc st
-  other : rest -> collect-mod-global-alloc rest acc st
-
-collect-hook-global-alloc: list/List Decl -> list/List Decl -> Option (Span, String) -> Option (Span, String) -> Option (Span, String) -> Store -> (Option (Span, String), Option (Span, String), Option (Span, String), Store)
-collect-hook-global-alloc all-ds ds ha hf hr st = case ds of
-  [] -> (ha, hf, hr, st)
-  (DInlineHint sp name (Ok h)) : rest ->
-    if h == "global-allocator=alloc" || h == "global-allocator=free" || h == "global-allocator=realloc" then
-      let s1 =
-            if bool/not (decl-is-foreign-import name all-ds) && bool/not (decl-has-hint name "no-alloc" all-ds) && bool/not (module-has-jpl-profile all-ds) then
-              add-error sp ("`#[" <> h <> "]` on " <> name <> " requires `#[no-alloc]` on Cinch-defined allocator hooks to prevent recursive re-entrancy") st
-            else st in
-      if h == "global-allocator=alloc" then
-        case ha of
-          Some _ -> collect-hook-global-alloc all-ds rest ha hf hr (add-error sp ("duplicate `#[global-allocator(\"alloc\")]` hook on " <> name) s1)
-          None -> collect-hook-global-alloc all-ds rest (Some (sp, name)) hf hr s1
-      else if h == "global-allocator=free" then
-        case hf of
-          Some _ -> collect-hook-global-alloc all-ds rest ha hf hr (add-error sp ("duplicate `#[global-allocator(\"free\")]` hook on " <> name) s1)
-          None -> collect-hook-global-alloc all-ds rest ha (Some (sp, name)) hr s1
-      else
-        case hr of
-          Some _ -> collect-hook-global-alloc all-ds rest ha hf hr (add-error sp ("duplicate `#[global-allocator(\"realloc\")]` hook on " <> name) s1)
-          None -> collect-hook-global-alloc all-ds rest ha hf (Some (sp, name)) s1
-    else collect-hook-global-alloc all-ds rest ha hf hr st
-  other : rest -> collect-hook-global-alloc all-ds rest ha hf hr st
-
-check-global-allocator-rules: AllocationIndex -> list/List Decl -> list/List CoreDefinition -> Store -> Store
-check-global-allocator-rules indexed ds defs st =
-  let (mod-pol, s1) = collect-mod-global-alloc ds None st in
-  let (ha, hf, hr, s2) = collect-hook-global-alloc ds ds None None None s1 in
-  let has-hooks = (case (ha, hf, hr) of (None, None, None) -> False; other -> True) in
-  let s3 =
-        if has-hooks then
-          let s-pol = (case mod-pol of
-            Some (msp, mp) ->
-              if mp /= "global-allocator=default" then
-                add-error msp "module `#[global-allocator]` preset conflicts with custom `#[global-allocator(\"alloc\"|\"free\"|\"realloc\")]` hooks" s2
-              else s2
-            None -> s2) in
-          let s-a = (case ha of
-            None -> let sp = (case hf of Some (fsp, _) -> fsp; None -> (case hr of Some (rsp, _) -> rsp; None -> Span 0 0 0 0)) in
-              add-error sp "custom global allocator is missing a `#[global-allocator(\"alloc\")]` hook (both `alloc` and `free` are required)" s-pol
-            Some _ -> s-pol) in
-          (case hf of
-            None -> let sp = (case ha of Some (asp, _) -> asp; None -> Span 0 0 0 0) in
-              add-error sp "custom global allocator is missing a `#[global-allocator(\"free\")]` hook (both `alloc` and `free` are required)" s-a
-            Some _ -> s-a)
-        else s2 in
-  case mod-pol of
-    Some (msp, "global-allocator=pool") ->
-      (case find (\d -> let name = (d: CoreDefinition).name in name == "main" || ends-with-text name ".main") defs of
-        None -> s3
-        Some (CoreDefinition main-sp main-name _ _ _ _ _) ->
-          case decl-callee-alloc-bound main-name indexed of
-            Some _ -> s3
-            None ->
-              if decl-is-in-place main-name indexed || module-has-jpl-profile ds then s3
-              else add-error main-sp ("`#[global-allocator(\"pool\")]` requires `" <> main-name <> "` to carry a verified allocation bound (`#[no-alloc]`, `#[alloc(\"in-place\")]`, `#[alloc(\"once\")]`, or `#[alloc(\"bounded(n)\")]`), or specify an explicit capacity with `#[global-allocator(\"pool(N)\")]`") s3)
-    other -> s3
-
-check-value-rules: CompileTuning -> Nat -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> Store
-check-value-rules tuning word-bits ds datas core st =
+check-value-rules: CompileTuning -> String -> Nat -> list/List Decl -> list/List CoreData -> list/List CoreDefinition -> Store -> Store
+check-value-rules tuning home word-bits ds datas core st =
   let indexed = allocation-index ds
       reused-map = compute-in-place-reused-params indexed datas core
+      (zero-defs, all-locals) = compute-zero-alloc-defs indexed datas core
       empty-st = store-clear-errors st
       total = length-nat core
       errs =
         if tuning.workers == 1 || total < 16 then
-          with-phase-arena-chunked 65536 8 (\batch -> store-errors (check-value-defs word-bits indexed reused-map datas batch empty-st)) core
+          with-phase-arena-chunked 65536 8 (\batch -> store-errors (check-value-defs home word-bits ds indexed reused-map zero-defs all-locals datas batch empty-st)) core
         else
           let chunks = chunk-list (tuning-chunk-size tuning total) core
-          in flatten-lists (parMap (with-phase-arena-chunked 65536 8 (\batch -> store-errors (check-value-defs word-bits indexed reused-map datas batch empty-st))) chunks)
-  in check-global-allocator-rules indexed ds core (add-diagnostics errs st)
+          in flatten-lists (parMap (with-phase-arena-chunked 65536 8 (\batch -> store-errors (check-value-defs home word-bits ds indexed reused-map zero-defs all-locals datas batch empty-st))) chunks)
+  in check-global-heap-rules indexed ds datas zero-defs all-locals core (add-diagnostics errs st)
 
 store-meta-unchanged: Store -> Store -> Bool
 store-meta-unchanged base st =
@@ -778,7 +686,7 @@ finish-module-stage2 (PendingModuleElaboration inspect-models tuning termination
                   in (store-errors closed, if store-error-count closed == 0 then context else None))
             (\() -> parBoth
               (\() ->
-                let layout-store = check-value-rules tuning word-bits ds datas core empty-st in
+                let layout-store = check-value-rules tuning home word-bits ds datas core empty-st in
                 if store-error-count layout-store /= 0 then (layout-store, [], [], [])
                 else
                   let sampler = LawSampling (LawEnvironment instances (env-body-context env) (core <> native-primitive-definitions env)) datas
@@ -830,9 +738,14 @@ finish-module-stage2 (PendingModuleElaboration inspect-models tuning termination
                     in (rp, store-errors st-p)
             in (pt-rows, div-rows, rp-rows, add-diagnostics (todo-errs <> trm-errs <> pat-errs) finished)
           else ([], [], [], finished) in
-    let (convert-warn-rows, pat-store) =
+    let (convert-warn-rows, pat-store1) =
           if store-error-count pat-store0 == 0 then (conv-rows, add-diagnostics conv-errs pat-store0)
           else ([], pat-store0) in
+    let (heap-warn-rows, pat-store) =
+          if store-error-count pat-store1 == 0 then
+            let div-names = collect-initial-div ds core <> list/map (\(nm, _) -> nm) divergence-rows in
+            check-heap-lints (tuning.jpl || module-has-jpl-profile ds) home ds datas div-names core pat-store1
+          else ([], pat-store1) in
     let retained-classes = (case (retain, store-error-count pat-store) of
           (True, 0) -> retained-classes-ok
           (True, other) -> descriptions
@@ -853,7 +766,7 @@ finish-module-stage2 (PendingModuleElaboration inspect-models tuning termination
           else (core, []) in
     let encoded-repr-sites = list/map (\pair -> case pair of (u, k) -> ("#repr-site:" <> u, k)) repr-sites in
     let encoded-repr-assumps = list/map (\pair -> case pair of (m, e) -> ("#repr-assump:" <> m, e)) repr-assumps in
-    let encoded-redundant-pats = list/map (\pair -> case pair of (m, msg) -> ("#redundant-pattern:" <> m, msg)) (redundant-pat-rows <> convert-warn-rows) in
+    let encoded-redundant-pats = list/map (\pair -> case pair of (m, msg) -> ("#redundant-pattern:" <> m, msg)) (redundant-pat-rows <> convert-warn-rows <> heap-warn-rows) in
     let encoded-divergence = list/map (\(name, stated) -> ("#may-diverge:" <> name, stated)) divergence-rows in
     let all-proof-rows = proof-todo-rows <> encoded-repr-assumps <> encoded-repr-sites <> encoded-redundant-pats <> encoded-divergence in
     let (mutation-laws, mutation-store) =
@@ -875,7 +788,7 @@ finish-module-stage2 (PendingModuleElaboration inspect-models tuning termination
             (CoreClassContext [] []) [] [] [] [] [] empty-family-context [] [] (MutationState [] [] [] []) (tuning.target-profile)) in
     (elab, [], None)
   else
-    let layout-store = case store-errors raw-layout-store of [] -> check-value-rules tuning word-bits ds datas core raw-layout-store; other -> raw-layout-store in
+    let layout-store = case store-errors raw-layout-store of [] -> check-value-rules tuning home word-bits ds datas core raw-layout-store; other -> raw-layout-store in
     let sampler = LawSampling (LawEnvironment instances (env-body-context env) (core <> native-primitive-definitions env)) datas in
     let (source-laws, source-sampled) = case store-errors layout-store of
           [] -> check-law-instances classes linked-kinds families env sampler instances ds layout-store
@@ -916,11 +829,16 @@ finish-module-stage2 (PendingModuleElaboration inspect-models tuning termination
     let (redundant-pat-rows, pat-store0) = case store-errors verified of
           [] -> check-redundant-patterns tuning home ds term-store
           other -> ([], term-store) in
-    let (convert-warn-rows, pat-store) = case store-errors pat-store0 of
+    let (convert-warn-rows, pat-store1) = case store-errors pat-store0 of
           [] ->
             let local-inst-rows = list/map (\i -> let inst = (i: CoreInstance) in (inst.s, inst.name, inst.scheme)) instances in
             check-convert-coherence (tuning.jpl || module-has-jpl-profile ds) home ds datas (env-inventory env) local-inst-rows pat-store0
           other -> ([], pat-store0) in
+    let (heap-warn-rows, pat-store) = case store-errors pat-store1 of
+          [] ->
+            let div-names = collect-initial-div ds core <> list/map (\(nm, _) -> nm) divergence-rows in
+            check-heap-lints (tuning.jpl || module-has-jpl-profile ds) home ds datas div-names core pat-store1
+          other -> ([], pat-store1) in
     let retained-classes = (case (retain, store-error-count pat-store) of
       (True, 0) -> checked-imported-classes ordered-classes rows classes linked-kinds descriptions (reference-index (list/map (\r -> (r: CoreClass).name) descriptions))
       (True, other) -> descriptions
@@ -943,7 +861,7 @@ finish-module-stage2 (PendingModuleElaboration inspect-models tuning termination
       other -> (core, [])) in
     let encoded-repr-sites = list/map (\pair -> case pair of (u, k) -> ("#repr-site:" <> u, k)) repr-sites in
     let encoded-repr-assumps = list/map (\pair -> case pair of (m, e) -> ("#repr-assump:" <> m, e)) repr-assumps in
-    let encoded-redundant-pats = list/map (\pair -> case pair of (m, msg) -> ("#redundant-pattern:" <> m, msg)) (redundant-pat-rows <> convert-warn-rows) in
+    let encoded-redundant-pats = list/map (\pair -> case pair of (m, msg) -> ("#redundant-pattern:" <> m, msg)) (redundant-pat-rows <> convert-warn-rows <> heap-warn-rows) in
     let encoded-divergence = list/map (\(name, stated) -> ("#may-diverge:" <> name, stated)) divergence-rows in
     let all-proof-rows = proof-todo-rows <> encoded-repr-assumps <> encoded-repr-sites <> encoded-redundant-pats <> encoded-divergence in
     let (mutation-laws, mutation-store) = if retain && store-error-count export-store == 0 then

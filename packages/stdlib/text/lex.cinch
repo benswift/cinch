@@ -36,9 +36,10 @@
 --
 -- The self-hosting forms the compiler's own sources use are lexed
 -- here, each as a token that carries what a parser needs:
---   `#[name]`, `#[name(...)]` and `#[name=...]` attribute annotations
---     (amendment section 5) become one `TAttr` token holding the inner
---     text between `#[` and `]`;
+--   `#[name]`, `#[name(...)]`, `#[name=...]`, and space-applied `#[name expr]`
+--     attribute annotations (with `.` or `/` qualified names; amendment section 5)
+--     become one `TAttr` token (or `TInnerAttr` for `#![...]`), with space-applied
+--     expressions canonicalized to `name(expr)` matching `seed/src/lexer.rs`;
 --   `prim` bodies (primitive operations and inline target IR
 --     specification section 2) become the `prim` keyword plus the
 --     balanced `{ ... }` region a registered family name opens, as
@@ -236,7 +237,7 @@ is-expr-end-u8 b = in-ascii-mask 0x0000028400000000 0x2000000020000000 b
 
 #[inline(always)]
 is-attr-name-u8: U8 -> Bool
-is-attr-name-u8 b = in-ascii-mask 0x83ff608200000000 0x07fffffe87fffffe b
+is-attr-name-u8 b = in-ascii-mask 0x83ffe08200000000 0x07fffffe87fffffe b
 
 #[inline(always)]
 is-ident-start-u8: U8 -> Bool
@@ -1820,8 +1821,8 @@ scan-attr-name s = case peek-char s of
   Some c | is-attr-name-char c -> scan-attr-name (skip-char s)
   _ -> s
 
--- A dotted attribute name: non-empty, no leading or trailing `.` or
--- `-` (the compiler's `lex_attr` name rule).
+-- A dotted or slash-qualified attribute name: non-empty, no leading or trailing
+-- `.`, `-`, or `/` (the compiler's `lex_attr` name rule).
 attr-name-valid: String -> Bool
 attr-name-valid name =
   let count = string/length name in
@@ -1831,8 +1832,8 @@ attr-name-valid name =
     Some first -> case char-at name (count - 1) of
       None -> False
       Some last ->
-        not (eq first '.') && not (eq first '-')
-          && not (eq last '.') && not (eq last '-')
+        not (eq first '.') && not (eq first '-') && not (eq first '/')
+          && not (eq last '.') && not (eq last '-') && not (eq last '/')
 
 -- The balanced `(...)` region of an attribute's arguments, string
 -- literals skipped so a `)` inside one does not close the group. At
@@ -1849,8 +1850,36 @@ scan-attr-parens s depth = case peek-char s of
       else scan-attr-parens (skip-char s) (wrapping-sub-u64 depth 1)
     else scan-attr-parens (skip-char s) depth
 
+-- Scan a space-applied Cinch expression inside `#[name expr]` / `#![name expr]`
+-- up to the top-level closing `]`, tracking balanced `()`, `[]`, `{}` and
+-- keeping `"..."` strings opaque.
+#[diverges]
+scan-attr-expr: Scan -> Scan -> List U8 -> ResultScan
+scan-attr-expr s0 s stack = case peek-char s of
+  None -> SRErr (scan-span s0) RefusedAttr
+  Some c ->
+    if eq c '"' then scan-attr-expr s0 (skip-attr-string (skip-char s)) stack
+    else if eq c '(' then scan-attr-expr s0 (skip-char s) (Cons 41 stack)
+    else if eq c '[' then scan-attr-expr s0 (skip-char s) (Cons 93 stack)
+    else if eq c '{' then scan-attr-expr s0 (skip-char s) (Cons 125 stack)
+    else if eq c ']' then
+      case stack of
+        Nil -> SROk s
+        Cons top rest ->
+          if eq-u8 top 93 then scan-attr-expr s0 (skip-char s) rest
+          else SRErr (scan-span s0) RefusedAttr
+    else if eq c ')' then
+      case stack of
+        Cons top rest | eq-u8 top 41 -> scan-attr-expr s0 (skip-char s) rest
+        _ -> SRErr (scan-span s0) RefusedAttr
+    else if eq c '}' then
+      case stack of
+        Cons top rest | eq-u8 top 125 -> scan-attr-expr s0 (skip-char s) rest
+        _ -> SRErr (scan-span s0) RefusedAttr
+    else scan-attr-expr s0 (skip-char s) stack
+
 -- Consume a `"..."` string (the closing quote included), with `\`
--- escapes; used only to keep a `)` inside one opaque.
+-- escapes; used only to keep delimiters inside one opaque.
 #[diverges]
 skip-attr-string: Scan -> Scan
 skip-attr-string s = case peek-char s of
@@ -1895,9 +1924,9 @@ bytes-to-string-at b i j =
       else None
     _ -> None
 
--- The compiler trims an attribute's `= value` text, so the inner text
--- `#[flag=true ]` carries is `flag=true`: walk back over the
--- whitespace before the `]`.
+-- The compiler trims an attribute's `= value` or space-applied expression text,
+-- so `#[flag=true ]` carries `flag=true` and `#[heap-promote Deny ]` carries
+-- `heap-promote(Deny)`: walk back over the whitespace before the `]`.
 trim-attr-end: Bytes -> U64 -> U64
 trim-attr-end b j =
   if eq-u64 j 0 then 0
@@ -1914,10 +1943,10 @@ trim-attr-end b j =
 is-attr-space: U8 -> Bool
 is-attr-space c = eq-u8 c 32 || eq-u8 c 9 || eq-u8 c 13 || eq-u8 c 10
 
--- One `#[...]` attribute: `#[name]`, `#[name(...)]` or
--- `#[name=...]`, the token carrying the inner text between `#[` and
--- `]` with the `= value` text trimmed as the compiler trims it. A
--- missing or malformed name, or an unterminated group, is
+-- One `#[...]` attribute: `#[name]`, `#[name(...)]`, `#[name=...]`, or
+-- space-applied `#[name expr]`. Space-applied expressions canonicalize to
+-- `name(trimmed-expr)` matching `seed/src/lexer.rs` + `bootstrap_lexer.rs`.
+-- A missing or malformed name, `#[name = ...]`, or an unterminated group is
 -- `RefusedAttr`.
 lex-attr: Scan -> Bool -> SubScan
 lex-attr s0 is-inner =
@@ -1960,14 +1989,24 @@ lex-attr-tail is-inner s0 s1 start name =
       else if eq c ' ' || eq c '\t' then
         let s1b = skip-attr-spaces s1 in
         case peek-char s1b of
-          Some q | eq q '"' ->
-            let s2 = skip-attr-string (skip-char s1b) in
-            if is-close-bracket s2
-            then case bytes-to-string-at (scan-src s2) start (scan-off s2) of
-              None -> SubErr (scan-span s0) RefusedAttr
-              Some t -> SubOk (skip-char s2) (attr-token is-inner t)
-            else SubErr (scan-span s0) RefusedAttr
-          _ -> SubErr (scan-span s0) RefusedAttr
+          None -> SubErr (scan-span s0) RefusedAttr
+          Some ch | eq ch '=' || eq ch ']' -> SubErr (scan-span s0) RefusedAttr
+          Some _ ->
+            let expr-start = scan-off s1b in
+            case scan-attr-expr s0 s1b Nil of
+              SRErr sp k -> SubErr sp k
+              SROk s2 ->
+                let src = scan-src s2 in
+                let off = scan-off s2 in
+                if le-u64 off (wrapping-i64-to-u64 (len-i64 src)) then
+                  let stop = trim-attr-end src off in
+                  if le-u64 expr-start stop then
+                    case bytes-to-string-at src expr-start stop of
+                      None -> SubErr (scan-span s0) RefusedAttr
+                      Some expr ->
+                        SubOk (skip-char s2) (attr-token is-inner (concat-all [name, "(", expr, ")"]))
+                  else SubErr (scan-span s0) RefusedAttr
+                else SubErr (scan-span s0) RefusedAttr
       else if eq c ']' then SubOk (skip-char s1) (attr-token is-inner name)
       else SubErr (scan-span s0) RefusedAttr
 

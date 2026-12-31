@@ -219,6 +219,30 @@ numeric-intrinsic-contract symbol =
   "cinch.runtime.bytesLen" -> Some ("Bytes -> Nat", "cinch_bytes_len")
   "cinch.runtime.bytesGet" -> Some ("Bytes -> Nat -> refined (0 <= out && out <= 255) Nat", "cinch_bytes_get")
   "cinch.runtime.bytesNew" -> Some ("Nat -> Bytes", "cinch_bytes_new")
+  "cinch.runtime.bytesGrow" -> Some ("Bytes -> Usize -> Usize -> Bytes", "cinch_bytes_grow")
+  "cinch.runtime.bytesNewAligned" -> Some ("Usize -> Usize -> Bytes", "cinch_bytes_new_aligned")
+  "cinch.runtime.bytesTryNew" -> Some ("Usize -> Option Bytes", "cinch_bytes_try_new")
+  "cinch.runtime.bytesTryNewAligned" -> Some ("Usize -> Usize -> Option Bytes", "cinch_bytes_try_new_aligned")
+  "cinch.runtime.heapCacheLineBytes" -> Some ("Unit -> Usize", "cinch_heap_cache_line_bytes")
+  "cinch.runtime.heapGlobalHandle" -> Some ("Unit -> Usize", "cinch_heap_global_handle")
+  "cinch.runtime.slabFromStatic" -> Some ("RawPtr U8 -> Usize -> Slab", "cinch_slab_from_static")
+  "cinch.runtime.slabFromRange" -> Some ("RawPtr U8 -> Usize -> Slab", "cinch_slab_from_range")
+  "cinch.runtime.slabFromRangeUncached" -> Some ("RawPtr U8 -> Usize -> Slab", "cinch_slab_from_range_uncached")
+  "cinch.runtime.slabCapacity" -> Some ("Slab -> Usize", "cinch_slab_capacity")
+  "cinch.runtime.slabLoadUsize" -> Some ("Slab -> Usize -> Usize", "cinch_slab_load_usize")
+  "cinch.runtime.slabStoreUsize" -> Some ("Slab -> Usize -> Usize -> Unit", "cinch_slab_store_usize")
+  "cinch.runtime.heapSpecDefault" -> Some ("Unit -> Heap", "cinch_heap_spec_default")
+  "cinch.runtime.heapSpecSystem" -> Some ("Unit -> Heap", "cinch_heap_spec_system")
+  "cinch.runtime.heapSpecBumpOver" -> Some ("Heap -> Heap", "cinch_heap_spec_bump_over")
+  "cinch.runtime.heapSpecFixed" -> Some ("Usize -> Heap", "cinch_heap_spec_fixed")
+  "cinch.runtime.heapSpecFixedOn" -> Some ("Slab -> Heap", "cinch_heap_spec_fixed_on")
+  "cinch.runtime.heapSpecPool" -> Some ("Usize -> Heap", "cinch_heap_spec_pool")
+  "cinch.runtime.heapSpecPoolOn" -> Some ("Slab -> Heap", "cinch_heap_spec_pool_on")
+  "cinch.runtime.heapSpecLimit" -> Some ("Usize -> Heap -> Heap", "cinch_heap_spec_limit")
+  "cinch.runtime.heapSpecSynchronized" -> Some ("Heap -> Heap", "cinch_heap_spec_synchronized")
+  "cinch.runtime.heapSpecZeroOnFree" -> Some ("Heap -> Heap", "cinch_heap_spec_zero_on_free")
+  "cinch.runtime.heapSpecFromRaw" -> Some ("(Usize -> Usize -> MaybeNull (RawPtr U8)) -> (RawPtr U8 -> Usize -> Usize -> Unit) -> Option (RawPtr U8 -> Usize -> Usize -> Usize -> Bool) -> Option (RawPtr U8 -> Usize -> Usize -> Usize -> MaybeNull (RawPtr U8)) -> Heap", "cinch_heap_spec_from_raw")
+  "cinch.runtime.heapCreate" -> Some ("Heap -> [IO] Instance", "cinch_heap_create")
   "cinch.runtime.natFromI64" -> Some ("(0 <= x) => (x: I64) -> refined (n == x) Nat", "cinch_nat_from_i64")
   "cinch.runtime.slotsFoldNat" -> Some ("Nat -> U64", "cinch_nat_low_word")
   _ -> case nat-arithmetic-extern symbol of
@@ -753,6 +777,8 @@ data SlotOp
   | SlotPrefetch: SlotOp
   | SlotEnsureUnique: SlotOp
   | SlotCopy: SlotOp
+  | SlotGrow: SlotOp
+  | SlotNewLike: SlotOp
 
 -- | Typed lowering strategy for an array/slot/managed/STM/compute/device runtime intrinsic.
 data IntrinsicLowering
@@ -765,10 +791,12 @@ data IntrinsicLowering
   | LowerTensorGet: IntrinsicLowering
   | LowerTensorSet: IntrinsicLowering
   | LowerSlot: SlotOp -> IntrinsicLowering
+  | LowerSlotsTryGrow: IntrinsicLowering
   | LowerRunMut: IntrinsicLowering
   | LowerFinalizedNew: IntrinsicLowering
   | LowerKeepAlive: IntrinsicLowering
   | LowerIdentityArg: Nat -> IntrinsicLowering
+  | LowerEvDirect: IntrinsicLowering
 
 -- | Single source of truth for an array, tensor, columnar, slot, finalized-resource,
 -- STM cell, compute, or device runtime intrinsic (ABI >= 6).
@@ -802,6 +830,10 @@ slot-entry sc ps ow ext op =
 stm-self: String -> Nat -> list/List IntrinsicParam -> IntrinsicLowering -> ArrayIntrinsic
 stm-self sc tp ps low =
   ArrayIntrinsic sc 0 0 tp ps True None low
+
+ev-poly: String -> String -> ArrayIntrinsic
+ev-poly sc ext =
+  ArrayIntrinsic sc 0 0 0 [] False (Some ext) LowerEvDirect
 
 array-intrinsic-contract-target: String -> ArrayIntrinsic -> String
 array-intrinsic-contract-target symbol desc = case desc.contract-extern of
@@ -861,7 +893,12 @@ array-param-borrow-mask desc =
 runtime-intrinsic-opaque-write: String -> Bool
 runtime-intrinsic-opaque-write symbol = case array-intrinsic symbol of
   Some desc -> desc.opaque-write
-  None -> symbol == "cinch.runtime.bytesNew" || bytes-write-intrinsic symbol
+  None -> symbol == "cinch.runtime.bytesNew"
+    || symbol == "cinch.runtime.bytesGrow"
+    || symbol == "cinch.runtime.bytesNewAligned"
+    || symbol == "cinch.runtime.bytesTryNew"
+    || symbol == "cinch.runtime.bytesTryNewAligned"
+    || bytes-write-intrinsic symbol
 
 -- Each of these operations writes its first argument. In particular,
 -- bytesCopy may read an immutable source but needs a writable destination.
@@ -921,6 +958,9 @@ array-core-intrinsic symbol = case symbol of
   "cinch.runtime.slotsPrefetch" -> Some (slot-entry "forall a. Array a -> U64 -> Unit" [ParamObj, ParamRaw] False "" SlotPrefetch)
   "cinch.runtime.slotsEnsureUnique" -> Some (slot-entry "forall a. Array a -> U64 -> U64 -> U64 -> Array a" [ParamObjOwned, ParamRaw, ParamRaw, ParamRaw] True "cinch_slots_ensure_unique" SlotEnsureUnique)
   "cinch.runtime.slotsCopy" -> Some (slot-entry "forall a. Array a -> U64 -> Array a -> U64 -> U64 -> Unit" [ParamObj, ParamRaw, ParamObj, ParamRaw, ParamRaw] True "cinch_slots_copy" SlotCopy)
+  "cinch.runtime.slotsGrow" -> Some (slot-entry "forall a. Array a -> Usize -> Array a" [ParamObjOwned, ParamRaw] True "cinch_slots_grow" SlotGrow)
+  "cinch.runtime.slotsTryGrow" -> Some (ArrayIntrinsic "forall a. Array a -> Usize -> Option (Array a)" 0 0 1 [ParamObjOwned, ParamRaw] True (Some "cinch_slots_try_grow") LowerSlotsTryGrow)
+  "cinch.runtime.slotsNewLike" -> Some (slot-entry "forall a. Array a -> Usize -> Array a" [ParamObj, ParamRaw] True "cinch_slots_new_like" SlotNewLike)
   "cinch.runtime.runMut" -> Some (ArrayIntrinsic "forall (r: Region) a. (Unit -> [Mut r] a) -> a" 0 1 1 [ParamObj] False (Some "cinch_run_mut") LowerRunMut)
   "cinch.runtime.managedNew" -> Some (ArrayIntrinsic "forall a. a -> (a -> Unit) -> Managed a" 0 0 1 [ParamElemOwned, ParamObjOwned] True (Some "cinch_finalized_new") LowerFinalizedNew)
   "cinch.runtime.localManagedNew" -> Some (ArrayIntrinsic "forall a. a -> (a -> Unit) -> LocalManaged a" 0 0 1 [ParamElemOwned, ParamObjOwned] True (Some "cinch_finalized_new") LowerFinalizedNew)
@@ -936,6 +976,15 @@ array-core-intrinsic symbol = case symbol of
   "cinch.runtime.stmCellHold" -> Some (stm-self "forall a. TVar a -> I64 -> I64" 1 [ParamObj, ParamRaw] (LowerIdentityArg 1))
   "cinch.runtime.stmCellOpen" -> Some (stm-self "forall a. TVar a -> I64 -> a" 1 [ParamObj, ParamRaw] (LowerIdentityArg 1))
   "cinch.runtime.stmCellCast" -> Some (stm-self "forall a b. TVar a -> TVar b" 2 [ParamObjOwned] (LowerIdentityArg 0))
+  "cinch.runtime.heapSpecFromSlab" -> Some (ev-poly "forall s. Usize -> s -> (s -> Slab -> Usize -> Usize -> (s, Option Usize)) -> (s -> Slab -> Usize -> Usize -> Usize -> s) -> Option (s -> Slab -> Usize -> Usize -> Usize -> Usize -> (s, Bool)) -> Heap" "cinch_heap_spec_from_slab")
+  "cinch.runtime.heapSpecFromSlabOn" -> Some (ev-poly "forall s. Slab -> s -> (s -> Slab -> Usize -> Usize -> (s, Option Usize)) -> (s -> Slab -> Usize -> Usize -> Usize -> s) -> Option (s -> Slab -> Usize -> Usize -> Usize -> Usize -> (s, Bool)) -> Heap" "cinch_heap_spec_from_slab_on")
+  "cinch.runtime.heapWith" -> Some (ev-poly "forall a (e: Row). Heap -> ([..e] a) %1 -> [..e] a" "cinch_heap_with")
+  "cinch.runtime.heapTryWith" -> Some (ev-poly "forall a r. Heap -> ([] a) -> (a -> r) -> (Unit -> r) -> r" "cinch_heap_try_with")
+  "cinch.runtime.heapMeasure" -> Some (ev-poly "forall a (e: Row) r. Heap -> ([..e] a) %1 -> (a -> Usize -> Usize -> Usize -> Usize -> r) -> [..e] r" "cinch_heap_measure")
+  "cinch.runtime.heapOpen" -> Some (ev-poly "forall a (e: Row) h. Heap -> (Usize -> h) -> (h -> [..e] a) %1 -> [..e] a" "cinch_heap_open")
+  "cinch.runtime.heapUse" -> Some (ev-poly "forall a (e: Row) h. Instance -> (Usize -> h) -> (h -> [..e] a) %1 -> [..e] a" "cinch_heap_use")
+  "cinch.runtime.heapIn" -> Some (ev-poly "forall (r: Region) a (e: Row). Usize -> ([..e] a) %1 -> [..e] (In r a)" "cinch_heap_in")
+  "cinch.runtime.heapLoop" -> Some (ev-poly "forall s a (e: Row). Heap -> s -> (s -> [..e] Step s a) -> [..e] a" "cinch_heap_loop")
   _ -> None
 
 array-packed-from-list-intrinsic: String -> Option ArrayIntrinsic

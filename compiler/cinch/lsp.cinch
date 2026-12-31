@@ -47,7 +47,7 @@ import cinch/lsp/core (
 import cinch/lsp/datalog (
   DatalogLspIndex, build-datalog-lsp-index, collect-lsp-external-bundle, datalog-code-lenses-list,
   datalog-elab-info-json, datalog-hover-md, datalog-inlay-hints-list, empty-datalog-lsp-index,
-  merge-json-arrays
+  merge-json-arrays, with-alloc-sites-index
 )
 import cinch/lsp/elab-info (elab-info-json)
 import cinch/lsp/fmt (lsp-format-document-json, lsp-format-range-json)
@@ -787,7 +787,7 @@ reanalyze st =
               (meta-prog, _, rel-rep, _, meta-errs) =
                 if has-meta-work prog then run-meta-inspection-with-rel prog hash-map/empty
                 else (prog, empty-table-store, RelInspectionReport [] [], [], [])
-              datalog-idx = build-datalog-lsp-index bands rel-rep
+              datalog-idx = with-alloc-sites-index bands (Program (prog.span) user-mods) (build-datalog-lsp-index bands rel-rep)
               resolve-fn = \input -> resolve-program-with input active-ifaces
           case expand-stages-with-report check-and-retain resolve-fn (\_ -> interface-headers active-ifaces) meta-prog of
             Err exp-errs ->
@@ -811,8 +811,10 @@ reanalyze st =
                   diags = err-diags <> todo-warnings-from-goals goals err-diags
                   schemes = prefer-written defs (index-checked-schemes (slot-labels (elaboration-declarations elab)) (elaboration-all-bindings elab) base-schemes)
                   user-meta-mods = filter (\m -> has-mod-name ((m: Module).name) user-mods) (expanded.modules)
+                  user-res-mods = filter (\m -> has-mod-name ((m: Module).name) user-mods) (resolved.modules)
+                  resolved-datalog-idx = with-alloc-sites-index bands (Program (resolved.span) user-res-mods) datalog-idx
                   all-members = index-type-members render-type-expr user-meta-mods docs
-              in LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) docs diags goals defs schemes all-members (st.lsp-fingerprints) machines datalog-idx (st.lsp-shutdown) (st.lsp-imports) (st.lsp-cursor)
+              in LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) docs diags goals defs schemes all-members (st.lsp-fingerprints) machines resolved-datalog-idx (st.lsp-shutdown) (st.lsp-imports) (st.lsp-cursor)
 
 -- ---------------------------------------------------------- goal queries
 

@@ -69,6 +69,7 @@
 //! (`#![no_std]`, our allocator, our `_start`) is a later rung of the
 //! same design, and this module is the seam it will grow from.
 
+pub(crate) mod atomic;
 #[cfg(target_os = "linux")]
 pub(crate) mod linux;
 pub(crate) mod profile;
@@ -454,6 +455,92 @@ pub(crate) const NO_THREAD_WORD: usize = 1;
 /// fixed power of two for the life of the process.
 pub(crate) fn getpagesize() -> usize {
     back::getpagesize()
+}
+
+/// Cached OS page size in bytes (power-of-two, with 4096-byte fallback).
+/// Supports 4 KiB Linux/x86, 16 KiB Apple Silicon / Android 15 / RPi 5,
+/// and 64 KiB ARM64 RHEL / WebAssembly linear memory pages without repeated
+/// libc calls on allocation paths.
+#[inline]
+pub(crate) fn page_size() -> usize {
+    static CACHED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let cached = CACHED.load(core::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let raw = getpagesize();
+    let ps = if raw >= 4096 && raw.is_power_of_two() {
+        raw
+    } else {
+        4096
+    };
+    CACHED.store(ps, core::sync::atomic::Ordering::Relaxed);
+    ps
+}
+
+/// Target D-cache / DMA coherence line size in bytes:
+/// * `128` on Apple Silicon (`aarch64` Apple) and POWER (`powerpc` / `powerpc64`)
+/// * `32` on bare-metal ARM microcontrollers (Cortex-M7)
+/// * `64` on x86, x86_64, non-Apple ARM/AArch64, RISC-V, Wasm, and other targets
+#[inline(always)]
+pub(crate) const fn cache_line_bytes() -> usize {
+    #[cfg(any(
+        all(target_vendor = "apple", target_arch = "aarch64"),
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    ))]
+    {
+        128
+    }
+    #[cfg(all(target_arch = "arm", target_os = "none"))]
+    {
+        32
+    }
+    #[cfg(not(any(
+        all(target_vendor = "apple", target_arch = "aarch64"),
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        all(target_arch = "arm", target_os = "none"),
+    )))]
+    {
+        64
+    }
+}
+
+/// Mask architectural top-byte / linear-address pointer tags solely for
+/// address-range comparisons (`small::owns`, `OVERLAPPING_SCOPED_BASES`),
+/// leaving the original pointer untouched for loads, stores, and frees.
+///
+/// * `aarch64` (TBI / MTE / PAC): sign-extends bit 55 across bits 56..63,
+///   stripping userspace top-byte tags while preserving canonical kernel bits.
+/// * `x86_64` (Intel LAM_U57): clears bits 57..62 on userspace addresses
+///   (`bit 63 == 0`).
+/// * Other targets: identity.
+#[inline(always)]
+pub(crate) const fn untag_addr(addr: usize) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    {
+        (((addr as isize) << 8) >> 8) as usize
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if (addr as isize) >= 0 {
+            addr & !(0x3F_usize << 57)
+        } else {
+            addr
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        addr
+    }
+}
+
+/// Convenience wrapper around [`untag_addr`] for raw pointers.
+#[inline(always)]
+#[allow(dead_code)]
+pub(crate) fn untag_ptr<T>(p: *const T) -> usize {
+    untag_addr(p as usize)
 }
 
 // ---------------------------------------------------------------------------

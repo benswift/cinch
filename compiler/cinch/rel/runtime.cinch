@@ -2,18 +2,21 @@
 -- inspection all consume the same tree, even inside instance declarations.
 import algebra/semigroup ((<>))
 import cinch/ast (
-  DDecl, DFun, DGeneratedGroup, DInstance, DMeta, DSig, Decl, Expr, MetaInsert, Pat, TypeExpr,
-  decl-spine, decls-of
+  DDecl, DFun, DGeneratedGroup, DInlineHint, DInstance, DMeta, DSig, Decl, Expr, MetaInsert, Pat,
+  TypeExpr, decl-spine, decls-of
 )
 import cinch/rel/elaborate (Scope, elaborate)
 import cinch/rel/ir as ir
 import cinch/rel/physical as physical
+import cinch/rel/residual (residualize)
 import cinch/rel/types (IndexedTableSpec, RelCsrProbeSite)
+import cinch/soa/index (NodeId)
 import data/bool (not)
 import data/hash-map (HashMap)
 import data/hash-map as hash-map
-import data/list (Cons, List, Nil, concat-map, elem, map)
+import data/list (Cons, List, Nil, any, concat-map, elem, map)
 import data/option (None, Option, Some)
+import data/result (Ok)
 import text/lex/token (Span)
 
 export Pending, prepare, requests, finish, describe, sites
@@ -49,10 +52,17 @@ requests item = case item of
   Function _ _ clauses -> concat-map (\(_, p) -> physical/requested-columns p (ir/root p)) clauses
 
 #[diverges]
-finish: String -> HashMap String Expr -> List IndexedTableSpec -> Pending -> List Decl
-finish home tables specs item = case item of
+reads-imported-table: HashMap String Expr -> ir/Program -> NodeId -> Bool
+reads-imported-table imported-tables p i = case ir/operation p i of
+  ir/Read (ir/Table (ir/TableId tk) _) ->
+    case hash-map/lookup tk imported-tables of Some _ -> True; None -> False
+  _ -> any (reads-imported-table imported-tables p) (ir/children p i)
+
+#[diverges]
+finish: String -> HashMap String Expr -> HashMap String Expr -> List IndexedTableSpec -> Pending -> List Decl
+finish home tables imported-tables specs item = case item of
   Keep d -> [d]
-  Group wrap sp items -> [wrap (decl-spine sp (concat-map (finish home tables specs) items))]
+  Group wrap sp items -> [wrap (decl-spine sp (concat-map (finish home tables imported-tables specs) items))]
   Function sp name clauses ->
     case hash-map/lookup (home <> "/" <> name) tables of
       Some rows ->
@@ -63,14 +73,19 @@ finish home tables specs item = case item of
                 Some ty ->
                   let nm = "__cinch_tbl_init_chk_" <> name
                       original = map (\(ps, plan) -> (ps, ir/source plan (ir/root plan))) clauses
-                  in [DSig sp nm ty, DFun sp nm original]
+                  in [DInlineHint sp nm (Ok "allow:alloc"), DSig sp nm ty, DFun sp nm original]
                 None -> []
               [] -> []
         in DFun sp name [([], rows)] : witness
       None ->
-        let emit = \p -> case specs of
-              [] -> ir/source p (ir/root p)
-              _ -> physical/lower specs p (ir/root p)
+        let emit = \p ->
+              if not (hash-map/is-empty imported-tables) && reads-imported-table imported-tables p (ir/root p) then
+                residualize p (\i -> case ir/operation p i of
+                  ir/Read (ir/Table (ir/TableId tk) _) -> hash-map/lookup tk imported-tables
+                  _ -> None) (ir/root p)
+              else case specs of
+                [] -> ir/source p (ir/root p)
+                _ -> physical/lower specs p (ir/root p)
         in [DFun sp name (map (\(pats, p) -> (pats, emit p)) clauses)]
 
 #[diverges]

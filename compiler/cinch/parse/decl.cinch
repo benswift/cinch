@@ -148,13 +148,13 @@ decls-loop-f fuel toks src fix acc =
                   None -> (case inline-attribute text of
                     -- A stack of contracts is read as one, whichever comes first.
                     Some ("recurrence", _) | contract-follows rest -> meta-attr-decl (fuel - 1) [(sp-of t, text)] rest src fix acc
-                    Some (family, hint) -> function-hint-decl (fuel - 1) [(sp-of t, family, hint)] [] [] [] rest src fix acc
+                    Some (family, hint) -> function-hint-decl (fuel - 1) [(sp-of t, family, hint)] [] [] [] [] rest src fix acc
                     None -> (case test-attribute text of
-                      Some item -> function-hint-decl (fuel - 1) [] [(sp-of t, item)] [] [] rest src fix acc
+                      Some item -> function-hint-decl (fuel - 1) [] [(sp-of t, item)] [] [] [] rest src fix acc
                       None -> (case compile-fail-attribute text of
-                        Some cf -> function-hint-decl (fuel - 1) [] [] [(sp-of t, cf)] [] rest src fix acc
+                        Some cf -> function-hint-decl (fuel - 1) [] [] [(sp-of t, cf)] [] [] rest src fix acc
                         None -> (case mutate-attribute text of
-                          Some ma -> function-hint-decl (fuel - 1) [] [] [] [(sp-of t, ma)] rest src fix acc
+                          Some ma -> function-hint-decl (fuel - 1) [] [] [] [(sp-of t, ma)] [] rest src fix acc
                           None -> case when-attribute (sp-of t) text of
                             Some wres -> when-attr-decl (fuel - 1) (sp-of t) wres rest src fix acc
                             None -> meta-attr-decl (fuel - 1) [(sp-of t, text)] rest src fix acc))))))
@@ -270,7 +270,16 @@ meta-attr-decl fuel attrs toks src fix acc =
     t : rest -> if lt-virtual t && is-punct-t (lt-token t) ";" then
       meta-attr-decl (fuel - 1) attrs rest src fix acc
       else case lt-token t of
-        TAttr text -> meta-attr-decl (fuel - 1) ((sp-of t, text) : attrs) rest src fix acc
+        TAttr text -> case inline-attribute text of
+          Some ("recurrence", _) | contract-follows rest -> meta-attr-decl (fuel - 1) ((sp-of t, text) : attrs) rest src fix acc
+          Some (family, hint) -> function-hint-decl (fuel - 1) [(sp-of t, family, hint)] [] [] [] attrs rest src fix acc
+          None -> case test-attribute text of
+            Some item -> function-hint-decl (fuel - 1) [] [(sp-of t, item)] [] [] attrs rest src fix acc
+            None -> case compile-fail-attribute text of
+              Some cf -> function-hint-decl (fuel - 1) [] [] [(sp-of t, cf)] [] attrs rest src fix acc
+              None -> case mutate-attribute text of
+                Some ma -> function-hint-decl (fuel - 1) [] [] [] [(sp-of t, ma)] attrs rest src fix acc
+                None -> meta-attr-decl (fuel - 1) ((sp-of t, text) : attrs) rest src fix acc
         other -> case parse-decl-recover-f (fuel - 1) toks src fix of
           POk d tail -> decls-loop-f (fuel - 1) tail src fix (history/push (wrap-meta-attrs (reverse attrs) d) acc)
           PBad -> PBad
@@ -639,43 +648,51 @@ attach-test-attrs d raw-items prior = case reverse raw-items of
               (DBenchAttr site name (Ok base)) : prior
             None -> (DBenchAttr site "" (Err "`#[bench_only]`/`#[cfg(bench)]` must annotate a function or type declaration")) : prior)
 
+is-special-decl-attr: String -> Bool
+is-special-decl-attr text =
+  string-strip text == "capability" || (case derive-attribute text of Some _ -> True; _ -> False) || (case json-attribute text of Some _ -> True; _ -> False) || (case hotpatch-attribute text of Some _ -> True; _ -> False) || (case repr-arguments text of Some _ -> True; _ -> False) || (case static-attribute text of Some _ -> True; _ -> False)
+
 #[decreases(fuel)]
-function-hint-decl: Nat -> List (Span, String, Result String String) -> List (Span, ParsedTestItem) -> List (Span, Result String CompileFailSpec) -> List (Span, Result String MutateAttrSpec) -> List LToken -> Bytes -> List (String, Fix) -> History -> Ps (List Decl)
-function-hint-decl fuel hints tests cfs muts toks src fix acc =
+function-hint-decl: Nat -> List (Span, String, Result String String) -> List (Span, ParsedTestItem) -> List (Span, Result String CompileFailSpec) -> List (Span, Result String MutateAttrSpec) -> List (Span, String) -> List LToken -> Bytes -> List (String, Fix) -> History -> Ps (List Decl)
+function-hint-decl fuel hints tests cfs muts mattrs toks src fix acc =
   if fuel == 0 then PBad
   else case toks of
-    t : rest -> if lt-virtual t && is-punct-t (lt-token t) ";" then function-hint-decl (fuel - 1) hints tests cfs muts rest src fix acc else
+    t : rest -> if lt-virtual t && is-punct-t (lt-token t) ";" then function-hint-decl (fuel - 1) hints tests cfs muts mattrs rest src fix acc else
       (case lt-token t of
         TAttr text -> (case inline-attribute text of
-          Some (family, value) -> function-hint-decl (fuel - 1) ((sp-of t, family, value) : hints) tests cfs muts rest src fix acc
+          Some (family, value) -> function-hint-decl (fuel - 1) ((sp-of t, family, value) : hints) tests cfs muts mattrs rest src fix acc
           None -> (case test-attribute text of
-            Some item -> function-hint-decl (fuel - 1) hints ((sp-of t, item) : tests) cfs muts rest src fix acc
+            Some item -> function-hint-decl (fuel - 1) hints ((sp-of t, item) : tests) cfs muts mattrs rest src fix acc
             None -> (case compile-fail-attribute text of
-              Some cf -> function-hint-decl (fuel - 1) hints tests ((sp-of t, cf) : cfs) muts rest src fix acc
+              Some cf -> function-hint-decl (fuel - 1) hints tests ((sp-of t, cf) : cfs) muts mattrs rest src fix acc
               None -> (case mutate-attribute text of
-                Some ma -> function-hint-decl (fuel - 1) hints tests cfs ((sp-of t, ma) : muts) rest src fix acc
+                Some ma -> function-hint-decl (fuel - 1) hints tests cfs ((sp-of t, ma) : muts) mattrs rest src fix acc
                 None ->
-                  let lint-only = case (tests, cfs, muts) of
-                        ([], [], []) -> all (\item -> case item of (_, fam, _) -> fam == "allow" || fam == "deny") hints
-                        other -> False in
-                  if lint-only then decls-loop-f (fuel - 1) toks src fix (history/push-all (attach-bad-target-hints hints []) acc)
-                  else decls-loop-f (fuel - 1) toks src fix (history/push (DInlineHint (sp-of t) "" (Err "expected a function or type declaration after attribute")) acc)))))
+                  if not (is-special-decl-attr text) then
+                    function-hint-decl (fuel - 1) hints tests cfs muts ((sp-of t, text) : mattrs) rest src fix acc
+                  else
+                    let lint-only = case (tests, cfs, muts, mattrs) of
+                          ([], [], [], []) -> all (\item -> case item of (_, fam, _) -> fam == "allow" || fam == "warn" || fam == "deny") hints
+                          other -> False in
+                    if lint-only then decls-loop-f (fuel - 1) toks src fix (history/push-all (attach-bad-target-hints hints []) acc)
+                    else decls-loop-f (fuel - 1) toks src fix (history/push (DInlineHint (sp-of t) "" (Err "expected a function or type declaration after attribute")) acc)))))
         other -> (case parse-decl-recover-f (fuel - 1) toks src fix of
           POk d tail ->
             let with-hints = (case (hints, d) of
-              ([], _) -> []
-              (_, DInstance _ _ name _ _ _) | all (\(_, family, _) -> family == "inline" || family == "noinline") hints ->
-                hints-for-decl d name hints (history/prior-hints name acc)
-              _ -> case inline-subject d of
-                Some name -> hints-for-decl d name hints (history/prior-hints name acc)
-                None -> case test-only-subject d of
-                  Some tname | all (\item -> case item of (_, fam, _) -> fam == "allow" || fam == "deny" || fam == "role") hints ->
-                    hints-for-decl d tname hints (history/prior-hints tname acc)
-                  _ -> attach-bad-target-hints hints []) in
-            let with-tests = attach-test-attrs d tests with-hints
+                  ([], _) -> []
+                  (_, DInstance _ _ name _ _ _) | all (\(_, family, _) -> family == "inline" || family == "noinline") hints ->
+                    hints-for-decl d name hints (history/prior-hints name acc)
+                  _ -> case inline-subject d of
+                    Some name -> hints-for-decl d name hints (history/prior-hints name acc)
+                    None -> case test-only-subject d of
+                      Some tname | all (\item -> case item of (_, fam, _) -> fam == "allow" || fam == "warn" || fam == "deny" || fam == "role") hints ->
+                        hints-for-decl d tname hints (history/prior-hints tname acc)
+                      _ -> attach-bad-target-hints hints [])
+                with-tests = attach-test-attrs d tests with-hints
                 with-cfs = attach-compile-fail-attrs d cfs with-tests
                 with-muts = attach-mutate-attrs d muts with-cfs
-            in decls-loop-f (fuel - 1) tail src fix (history/push d (history/push-all with-muts acc))
+                wrapped = wrap-meta-attrs (reverse mattrs) d
+            in decls-loop-f (fuel - 1) tail src fix (history/push wrapped (history/push-all with-muts acc))
           PBad -> PBad))
     [] -> PBad
 

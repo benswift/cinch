@@ -52,7 +52,7 @@ export anf-tag-local, anf-tag-global, anf-tag-lit, anf-tag-let, anf-tag-join, an
 export anf-tag-app, anf-tag-prim, anf-tag-ctor, anf-tag-proj, anf-tag-if, anf-tag-switch
 export anf-tag-lambda, anf-tag-region, anf-tag-alt
 export anf-hflag-none, anf-hflag-is-spawn, anf-hflag-is-ev, anf-hflag-allocates
-export anf-hflag-plain-local
+export anf-hflag-plain-local, anf-cflag-directed
 export anf-gflag-foreign, anf-gflag-plain-use, anf-gflag-qualified, anf-gflag-method
 export anf-alt-is-pvar, anf-alt-is-pas, anf-alt-is-ctor
 export adef-flag-borrow-elig, adef-flag-pure-openings
@@ -364,6 +364,11 @@ anf-hflag-allocates = 4
 -- Set on `anf-tag-local` when `CLocal` has `actuals == []`.
 anf-hflag-plain-local: U8
 anf-hflag-plain-local = 8
+
+-- Set on `anf-tag-ctor` when `ext` carries the `AnfNodeId` of an explicit
+-- target heap `Handle` (`heap-ctor-in`), preventing CSE/LICM hoisting across heaps.
+anf-cflag-directed: U8
+anf-cflag-directed = 8
 
 -- Sub-flags on `anf-tag-global`:
 anf-gflag-foreign: U8

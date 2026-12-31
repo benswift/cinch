@@ -277,6 +277,7 @@ impl Scope {
                     crate::rc::cinch_mark_mt(closure);
                 }
                 crate::arena::mark_mt_all_active();
+                crate::allocator::mark_mt_all_active();
             }
         }
         let state = Arc::new(TaskState::new("cinch.task"));

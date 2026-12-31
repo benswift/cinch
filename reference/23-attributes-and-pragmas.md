@@ -47,9 +47,11 @@ Every compiler-owned attribute accepted today is grouped below by role. Variant 
 | --- | --- | --- | --- |
 | `#[recursion("...")]` | Function declaration | Verifies `"none"`, `"tail"`, or `"bounded(b)"` recursion | Yes |
 | `#[stack("...")]` | Function declaration | Verifies `"constant"` or `"bounded(b)"` stack growth | Yes |
-| `#[no-alloc]` | Function declaration | Verifies zero allocation sites in body | Yes |
-| `#[alloc("once"\|"bounded(n)"\|"in-place")]` | Function declaration | Verifies allocation cap or functional in-place reuse | Yes |
-| `#[global-allocator("...")]` | Inner module, function, or `foreign import` | Selects global allocator policy or installs allocator hooks | Yes |
+| `#[no-alloc]`, `#![no-alloc]` (`mem/heap`) | Function declaration or inner module (`OnFunction`, `OnModule`) | Typed `Table Closed (Attached Unit)` attribute verifying 0 bytes allocated on the caller's heap across all unexempted paths (unannotated zero-alloc helpers and non-escaping `heap/fixed` stack scratch pass automatically) | Yes |
+| `#[in-place]` (`mem/heap`) | Function declaration (`OnFunction`) | Typed `Table Closed (Attached Unit)` attribute verifying Perceus functional-in-place reuse (1:1 constructor reuse and unaliased consuming updates) | Yes |
+| `#[allow-alloc]` (`mem/heap`) | Function declaration or cold branch (`OnFunction`, `OnBranch`) | Typed `Table Closed (Attached Unit)` attribute exempting a setup function inside `#![no-alloc]` or a cold fallback/error branch inside `#[no-alloc]` | Yes |
+| `#[global-heap]` (`mem/heap`) | Top-level `Heap` binding (`OnFunction`) | Typed `Table Closed (Attached Unit)` attribute installing a statically initializable `Heap` value as the binary's startup heap (auto-synchronized) | Yes |
+| `#[heap-promote Allow\|Warn\|Deny]`, `#![heap-promote ...]` (`mem/heap`) | Function declaration or inner module (`OnFunction`, `OnModule`) | Typed `Table Closed (Attached LintLevel)` attribute controlling heap-promotion diagnostics (`Allow`, `Warn`, `Deny`) | No |
 | `#[max-complexity(n)]` | Function declaration | Verifies cyclomatic complexity (branches + 1) ≤ `n` | Yes |
 | `#[max-lines(n)]` | Function declaration | Verifies body source-line span ≤ `n` | Yes |
 | `#[assert-min(n)]` | Function declaration | Verifies at least `n` runtime `decide` checks | Yes |
@@ -87,7 +89,7 @@ Every compiler-owned attribute accepted today is grouped below by role. Variant 
 | `#[derive(C, ...)]` | `data` declaration | Same as a `deriving (C, ...)` clause: one `compiler/DeriveRequest` row per class | No (the derived instances are) |
 | `#[json(option, ...)]` | `data` declaration | Options of the built-in `ToJSON`/`FromJSON` derivers (`field_label`, `sum`, `omit_nothing`, ...), also the request's `options`; an unknown option is an error | No (the derived instances are) |
 | `#[json(flatten)]` | Record field | Marks the field flattened for a JSON deriver; it reads the attribute from `meta/fields.attrs` | No |
-| `#[allow(...)]`, `#[deny(...)]` | Module or declaration | Suppresses or escalates lints and diagnostics (non-suppressible safety lints reject `#[allow(...)]`) | No |
+| `#[allow(...)]`, `#[warn(...)]`, `#[deny(...)]` | Module or declaration | Suppresses, warns on, or escalates non-allocator lints and diagnostics (such as `redundant-diverges`, `undeclared-diverges`, `redundant-pattern`, `meta-cartesian`; allocator contracts use `mem/heap`'s `#[allow-alloc]` and `#[heap-promote Allow\|Warn\|Deny]`) | No |
 | `#[fmt-skip]` | Declaration | Leaves formatting untouched for the annotated declaration when running `cinch fmt` | No |
 | `#![module-scc("...")]` | Module (inner) | Groups mutually dependent modules under one shared layer name when checking module-boundary lints | No |
 
@@ -108,7 +110,7 @@ Every compiler-owned attribute accepted today is grouped below by role. Variant 
 
 # Syntax and attachment
 
-Outer attributes open with `#[` and inner module attributes open with `#![`. The attribute name must immediately follow the opening bracket, and any argument delimiter (`(` or `=`) or closing `]` must immediately follow the name with no intervening whitespace (except the space before a string-literal argument in `#![profile "jpl"]`):
+Outer attributes open with `#[` and inner module attributes open with `#![`. The attribute name must immediately follow the opening bracket (`#[ name]` is rejected). Arguments may follow the name immediately in parentheses (`#[name(...)]`), with a compact `=` (`#[name=literal]`), or separated by spaces as a standard Cinch expression (`#[name Expr]` / `#![name Expr]`):
 
 ```text
 #[inline]
@@ -119,16 +121,21 @@ Outer attributes open with `#[` and inner module attributes open with `#![`. The
 #[recursion("tail")]
 #[repr(C, align(16))]
 #[meta(owner = "parser", revision = 1)]
+#[heap/no-alloc]
+#[heap-promote Deny]
+#[heap/heap-promote heap/Warn]
+#[route Get "/users"]
+#[foo Opts { x = 1 }]
 #![profile("jpl")]
 #![deny-warnings]
 ```
 
-An attribute name consists of ASCII alphanumerics, `_`, `'`, `.`, and `-`, and may not begin or end with `.` or `-`. Malformed syntax is rejected during lexing:
+An attribute name consists of ASCII alphanumerics, `_`, `'`, `.`, `/`, and `-`, and may not begin or end with `.`, `/`, or `-`. Malformed syntax is rejected during lexing:
 
 | Written | Lexer diagnostic |
 | --- | --- |
 | `#[ weight(2)]` | `an attribute needs a name` |
-| `#[weight (2)]` | `unterminated attribute` |
+| `#[/foo]` or `#[foo/]` | `an attribute needs a name` |
 | `#[weight = 2000]` | `unterminated attribute` |
 | `#[!x]` | `an attribute needs a name` |
 | `#[inline` | `unterminated attribute` |
@@ -138,26 +145,26 @@ Four argument forms are lexed:
 1. **Bare:** `#[name]` or `#![name]`, with no arguments.
 2. **Parenthesized:** `#[name(...)]`, balanced text inside parentheses; quoted strings are scanned opaquely so `)` inside a string does not close the attribute.
 3. **Compact `=`:** `#[name=literal]`, an attached `=` tail up to `]` (no spaces around `=`). Reaches the same validators as parenthesized arguments, except where parentheses are explicitly required (such as `#[repr(...)]`).
-4. **Space-separated string:** `#[name "arg"]` or `#![name "arg"]`, shorthand for a single string argument.
+4. **Space-applied expression:** `#[name Expr]` or `#![name Expr]`, capturing a balanced Cinch expression (tracking nested `()`, `[]`, `{}`, and `"..."` strings) up to the closing `]` (for example `#[heap-promote Deny]`, `#[route Get "/users"]`, `#[foo (Bar 1)]`, `#[foo Opts { x = 1 }]`, or `#![profile "jpl"]`). Writing `=` after whitespace (`#[weight = 2000]`) remains rejected as `unterminated attribute`.
 
 ## Attachment positions
 
 Attributes may sit on the line immediately above their target; layout separators introduced by the newline are ignored. Placement rules are enforced by the checker:
 
-| Position | Placement | Admitted compiler-owned names |
+| Position | Placement | Admitted compiler-owned names & `AttrTarget` |
 | --- | --- | --- |
-| Module (inner) | At top of file (implicit root module) or start of nested `module` block | `meta`, `profile`, `deny-warnings`, `global-allocator`, `no-alloc`, `allow`, `deny`, `module-scc` |
+| Module (inner) | At top of file (implicit root module) or start of nested `module` block | `meta`, `profile`, `deny-warnings`, `allow`, `warn`, `deny`, `module-scc`, plus `OnModule` typed attributes (e.g. `mem/heap`'s `#![no-alloc]`, `#![heap-promote Deny]`) |
 | Nested module (outer) | Before `module name` | `meta`, `when` |
-| Declaration | Before signature or declaration | `meta` (any); `when` (top-level); `fmt-skip`, `allow`, `deny` (any); `repr`, `capability`, `delegate` (`data`); `inline`, `noinline` (functions, instances and instance methods); `unroll`, `cold`, safety assertions, `diverges`, `decreases`, `wrappable`, `allow-wrap`, `no-instrument`, `constant-time` (functions); `invariant`, `liveness`, `recurrence`, `refines` (top-level contract or projection functions naming their target); `byval`, `sret`, `diverges` (`foreign`); `trust-contract` (`foreign import`); `rewrite` (rewrite rules) |
+| Declaration | Before signature or declaration | `meta` (any); `when` (top-level); `fmt-skip`, `allow`, `warn`, `deny` (any); `repr`, `capability`, `delegate` (`data`); `inline`, `noinline` (functions, instances and instance methods); `unroll`, `cold`, safety assertions, `diverges`, `decreases`, `wrappable`, `allow-wrap`, `no-instrument`, `constant-time` (functions); `invariant`, `liveness`, `recurrence`, `refines` (top-level contract or projection functions naming their target); `byval`, `sret`, `diverges` (`foreign`); `trust-contract` (`foreign import`); `rewrite` (rewrite rules); plus `OnFunction`/`OnType`/`OnInstance` typed attributes (e.g. `mem/heap`'s `no-alloc`, `in-place`, `allow-alloc`, `global-heap`, `heap-promote`) |
 | Machine property | Inside `machine` block before property | `invariant`, `liveness`, `refines`, `meta` |
 | Meta declaration | Before `meta table`, `meta lattice`, or `meta rule` | `key`, `check`, `foreign-key`, `private`, `check-conflicts`, `widen-after`, `meta-limit`, `materialize`, `unchecked-lattice`, `lsp-badge`, `allow(meta-cartesian)` |
-| Constructor | Before a `data` constructor | `meta` |
-| Record field | Before the field name or before its type | `meta`, `unpack`, `nounpack`; `repr(align(N))`, `repr(packed)`, `repr(packed(N))` (on `repr(C)` `data` records only) |
-| Function clause | Between function name and patterns | `meta`, `weight`, `likely`, `unlikely`, `cold` |
-| `case` alternative | Before the pattern | `meta`, `weight`, `likely`, `unlikely`, `cold` |
-| Guard | Immediately after `\|` | `meta`, `weight`, `likely`, `unlikely`, `cold` |
+| Constructor | Before a `data` constructor | `meta`, plus `OnConstructor` typed attributes |
+| Record field | Before the field name or before its type | `meta`, `unpack`, `nounpack`; `repr(align(N))`, `repr(packed)`, `repr(packed(N))` (on `repr(C)` `data` records only); plus `OnField` typed attributes |
+| Function clause | Between function name and patterns | `meta`, `weight`, `likely`, `unlikely`, `cold`, plus `OnBranch` typed attributes (e.g. `mem/heap`'s `#[allow-alloc]`) |
+| `case` alternative | Before the pattern or arm expression | `meta`, `weight`, `likely`, `unlikely`, `cold`, plus `OnBranch` typed attributes (e.g. `#[allow-alloc]`) |
+| Guard | Immediately after `\|` | `meta`, `weight`, `likely`, `unlikely`, `cold`, plus `OnBranch` typed attributes (e.g. `#[allow-alloc]`) |
 | `if` condition | Immediately after `if` | `meta`, `weight`, `likely`, `unlikely`, `cold` |
-| `if` branch | Before the `then` or `else` expression | `meta`, `weight`, `likely`, `unlikely`, `cold` |
+| `if` branch | Before the `then` or `else` expression | `meta`, `weight`, `likely`, `unlikely`, `cold`, plus `OnBranch` typed attributes (e.g. `#[allow-alloc]`) |
 
 <a id="metadata-and-macro-owned-attributes"></a>
 # Metadata and user-defined attributes
@@ -218,10 +225,10 @@ Libraries and frameworks often need custom, compiler-checked annotations—such 
 
 | Constructor / type | Signature | Role |
 | --- | --- | --- |
-| `attr` | `forall a. List AttrTarget -> Table Closed (Attached a)` | Declares an attribute carrying payload `a` on the listed `AttrTarget` positions (`#[flag]` supplies `()` when `a` is `Unit`; multi-argument `#[route("GET", "/users")]` supplies a tuple). |
+| `attr` | `forall a. List AttrTarget -> Table Closed (Attached a)` | Declares an attribute carrying payload `a` on the listed `AttrTarget` positions (`#[flag]` supplies `()` when `a` is `Unit`; payloads use space-applied Cinch expressions such as `#[heap-promote Deny]` or `#[route Get "/users"]`, or parenthesized `#[route("GET", "/users")]`). |
 | `attr-defaults` | `forall a. a -> List AttrTarget -> Table Closed (Attached a)` | Declares a record-valued attribute with `defaults`, so `#[cfg(flatten = True)]` desugars to `{ ..defaults, flatten = True }` and bare `#[cfg]` desugars to `defaults`. |
-| `AttrTarget` | `OnFunction \| OnType \| OnField \| OnConstructor \| OnModule \| OnInstance` | Admitted declaration, member, or module positions for the attribute. |
-| `Attached a` | `{ target: Symbol, module: ModulePath, span: Span, member: Option String, value: a }` | One validated attachment row (`member` holds `Some "FieldOrCtor"` on `OnField` / `OnConstructor` sites and `None` on declarations or modules). |
+| `AttrTarget` | `OnFunction \| OnType \| OnField \| OnConstructor \| OnModule \| OnInstance \| OnBranch` | Admitted declaration, member, module, or branch (`if` branch, `case` arm, guard, clause) positions for the attribute. |
+| `Attached a` | `{ target: Symbol, module: ModulePath, span: Span, member: Option String, value: a }` | One validated attachment row (`member` holds `Some "FieldOrCtor"` on `OnField` / `OnConstructor` sites and `None` on declarations, modules, or branches). |
 
 <!-- cinch:run exit=0 -->
 ```cinch
@@ -280,7 +287,7 @@ main =
 
 Key guarantees of `meta/attr` bindings:
 
-- **Ordinary module scoping:** Attributes resolve through normal Cinch `import` and `export` lists rather than a global namespace. If two modules export attributes with the same short name (`a/tag` and `b/tag`), qualify them at attachment sites (`#[a.tag(42)]`, `#[b.tag("hello")]`).
+- **Ordinary module scoping:** Attributes resolve through normal Cinch `import` and `export` lists rather than a global namespace. If two modules export attributes with the same short name (`a/tag` and `b/tag`), qualify them at attachment sites (`#[a/tag 42]`, `#[b/tag "hello"]`, `#[heap/no-alloc]`, or `#[a.tag(42)]`). Standard library allocator attributes (`mem/heap`'s `no-alloc`, `in-place`, `allow-alloc`, `global-heap`, `heap-promote`) use this exact mechanism, so a user-defined `no-alloc` table in another module never collides with `mem/heap/no-alloc`.
 - **Target and payload checking:** Attaching an attribute outside its `AttrTarget` list or passing a payload of the wrong type fails compilation immediately.
 - **Sealed against forgery:** Because `attr` and `attr-defaults` return `Table Closed (Attached a)`, external modules cannot inject forged rows with `meta insert`. Both compile-time `meta insert` rules and runtime `Query` comprehensions can query the table directly without startup initialization.
 - **No shadowing:** Compiler-owned validation always runs first, so a user-defined attribute never weakens or overrides built-in attribute rules.
@@ -581,7 +588,7 @@ Common `#[repr]` rejections:
 
 # Safety assertions
 
-Eleven assertion names (fourteen argument forms) attach to function declarations (signature or top-level equations, at most one of each per definition). The checker records every verified assertion in the module's `.cpk` v1 interface and hashes it into `iface_hash`. See [Chapter 22](22-safety-assertions-and-llvm.md) for the proof procedures, manifest format, and LLVM IR lowering.
+Twelve assertion names attach to function declarations (or top-level `Heap` bindings for `#[global-heap]`, at most one of each per definition). The allocator contracts (`no-alloc`, `in-place`, `allow-alloc`, `global-heap`, and `heap-promote : Table Closed (Attached LintLevel)`) are normal sealed `meta/attr` Datalog tables exported by `mem/heap`—import them directly (`import mem/heap (no-alloc, in-place, allow-alloc, heap-promote, Allow, Warn, Deny)`) or qualify them (`import mem/heap as heap`, `#[heap/no-alloc]`, `#[heap/heap-promote heap/Deny]`). The checker records every verified assertion in the module's `.cpk` v1 interface and hashes it into `iface_hash`. See [Chapter 22](22-safety-assertions-and-llvm.md) and [Chapter 25](25-allocators.md) for the proof procedures, manifest format, and LLVM IR lowering.
 
 | Spelling | Argument grammar | Recorded interface fact |
 | --- | --- | --- |
@@ -590,8 +597,11 @@ Eleven assertion names (fourteen argument forms) attach to function declarations
 | `#[recursion("bounded(b)")]` | `"bounded(n)"` (`n` natural number or parameter/index name) | `recursion=bounded(b)` |
 | `#[stack("constant")]` | Exact string `"constant"` | `stack=constant` |
 | `#[stack("bounded(b)")]` | `"bounded(n)"` (same grammar) | `stack=bounded(b)` |
-| `#[no-alloc]` | None | `no-alloc` |
-| `#[alloc("once")]` | Exact string `"once"` | `alloc=once` |
+| `#[no-alloc]` / `#![no-alloc]` (`mem/heap`) | `Unit` (bare) | `no-alloc` |
+| `#[in-place]` (`mem/heap`) | `Unit` (bare) | `in-place` |
+| `#[allow-alloc]` (`mem/heap`) | `Unit` (bare; `OnFunction` or `OnBranch`) | `allow-alloc` |
+| `#[global-heap]` (`mem/heap`) | `Unit` (bare; top-level `Heap` binding) | `global-heap` |
+| `#[heap-promote Allow\|Warn\|Deny]` (`mem/heap`) | `LintLevel` (`Allow`, `Warn`, `Deny`; `OnFunction` or `OnModule`) | — (diagnostic policy) |
 | `#[max-complexity(n)]` | Natural number fitting `u64` | `complexity<=n` |
 | `#[max-lines(n)]` | Natural number fitting `u64` | `lines<=n` |
 | `#[assert-min(n)]` | Natural number fitting `u64` | `assert-min=n` |
@@ -608,10 +618,11 @@ Argument and placement rejections:
 | --- | --- |
 | `#[recursion("strict")]` or `#[recursion(tail)]` | Requires quoted `"none"`, `"tail"`, or `"bounded(n)"`. |
 | `#[stack("linear")]` | Requires quoted `"constant"` or `"bounded(n)"`. |
-| `#[alloc("twice")]` | Currently accepts only `"once"`. |
+| `#[in-place(1)]` or `#[global-heap(1)]` | Payload type mismatch (`Unit` expected). |
+| `#[heap-promote "deny"]` or `#[heap-promote 42]` | Payload type mismatch (`LintLevel` expected). |
 | `#[max-lines(walrus)]` | Requires a natural number literal. |
-| `#[no-alloc(1)]` | Takes no arguments. |
-| Any safety assertion on `data` | Function declarations only. |
+| `#[no-alloc(1)]` | Payload type mismatch (`Unit` expected). |
+| Any safety assertion on `data` | Function declarations only (`#[global-heap]` attaches only to top-level `Heap` bindings). |
 | Duplicate assertion across signature and equation | At most one per assertion name per definition. |
 
 Representative verification failures:
@@ -622,7 +633,7 @@ Representative verification failures:
 | `#[recursion("tail")]` | `` the call to `notail` at this site is not in tail position `` |
 | `#[recursion("bounded(3)")]` | `` the established bound is call-graph (the literal counter ladder: depth <= 4), which does not bound the depth by 3 `` |
 | `#[no-alloc]` | `` `#[no-alloc]` on cons1 asserts the no-allocation rule (JPL rule 3): the constructor `Cons` is constructed here `` |
-| `#[alloc("once")]` | `` the constructor `Cons` is constructed here as well: at most 1 allocation site(s) run per call `` |
+| `#[in-place]` | `` `#[in-place]` on wrap asserts in-place execution: `Cons` (2 field(s)) requires a 1:1 in-place reuse credit `` |
 | `#[max-complexity(1)]` | `` the body's cyclomatic complexity (branches + 1) is 3, above 1 `` |
 | `#[max-lines(2)]` | `` the body spans 3 source lines, above 2 `` |
 | `#[assert-min(2)]` | `` the body has 1 runtime `decide` check(s) (proof obligations do not count), below 2 `` |
@@ -640,10 +651,12 @@ main: Int
 main = 0
 ```
 
-All eleven safety assertion names in one checked program:
+Safety assertions in one checked program:
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import mem/heap (in-place, no-alloc)
+
 #[recursion("none")]
 #[no-alloc]
 #[no-macros]
@@ -665,9 +678,11 @@ length-of xs = case xs of
   Nil -> 0
   Cons _ rest -> 1 + length-of rest
 
-#[alloc("once")]
-wrap: List Nat -> List Nat
-wrap xs = Cons 1 xs
+#[in-place]
+bump-list: List Int -> List Int
+bump-list xs = case xs of
+  Nil -> Nil
+  Cons h rest -> Cons (h + 1) (bump-list rest)
 
 #[assert-min(1)]
 bounded: Nat -> Nat
@@ -695,11 +710,13 @@ Several additional compiler-owned attributes govern termination, target selectio
 - **Temporal contracts and state machines (`#[invariant]`, `#[liveness]`, `#[recurrence]`, `#[refines]`):** Attach checked safety invariants, temporal liveness properties, and stuttering refinements either to property clauses inside a `machine` block or to top-level functions naming their target (such as `#[invariant(countdown, assume = ...)]` or `#[refines(ConcImpl, AbsSpec, measure = ...)]`; see [Chapter 17](17-upgrades-and-temporal-contracts.md#temporal-contract-declarations)).
 - **Automatic deriving (`#[delegate(Sig)]`):** Delegates a signature's methods through a single-field `data` wrapper type cleanly via `meta/delegate`.
 
-# Module policy: `profile` and module `deny-warnings`
+# Module policy: `profile`, `no-alloc`, and module `deny-warnings`
 
-Module-wide policy attributes appear as inner attributes (`#![...]`) at the top of a file or at the start of a nested `module` block, most commonly `#![profile("jpl")]`, `#![deny-warnings]`, and `#![allow(...)]` (see the module policy tables above). A module header also carries any typed attribute declared with `attr [OnModule]` / `attr-defaults defaults [OnModule]` (`meta/attr`) or `meta attr name on Module` (or with an empty target list), checked against that declaration; rules read it directly from that attribute's `Table Closed (Attached a)` binding (or from `meta/modules.attrs` and `attr/name` for `meta attr`). Any other inner module attribute fails checking.
+Module-wide policy attributes appear as inner attributes (`#![...]`) at the top of a file or at the start of a nested `module` block, most commonly `#![profile("jpl")]`, `#![no-alloc]`, `#![deny-warnings]`, `#![allow(...)]`, `#![warn(...)]`, and `#![deny(...)]` (see the module policy tables above). A module header also carries any typed attribute declared with `attr [OnModule]` / `attr-defaults defaults [OnModule]` (`meta/attr`) or `meta attr name on Module` (or with an empty target list), checked against that declaration; rules read it directly from that attribute's `Table Closed (Attached a)` binding (or from `meta/modules.attrs` and `attr/name` for `meta attr`). Any other inner module attribute fails checking.
 
 - `#![profile("jpl")]` accepts only `"jpl"` and may appear at most once per module. See [Chapter 22](22-safety-assertions-and-llvm.md#the-jpl-profile) for the exact rule baseline and stricter-only override rules.
+- `#![no-alloc]` (imported from `mem/heap`) enforces `#[no-alloc]` across every function in the module unless a specific setup function or cold branch opts out with `#[allow-alloc]`.
+- `#![heap-promote Allow|Warn|Deny]` (imported from `mem/heap`) sets module-wide heap-promotion diagnostic severity using `LintLevel` (`Allow`, `Warn`, `Deny`).
 - `#![deny-warnings]` takes no arguments, may appear at most once per module, and promotes all warnings in the module to errors.
 
 <!-- cinch:run exit=0 -->
@@ -819,7 +836,9 @@ These constructs resemble attributes in other languages or sit near declarations
 
 # Retired and rejected attribute spellings
 
-- `#[fip]` was superseded by `#[alloc("in-place")]` and fails as an unknown attribute.
+- `#[fip]` and `#[alloc("once"|"in-place"|"bounded(n)"|"potential(rate,base)"|"no-alloc-on-ok"|"bounded-on-ok(n)")]` have been retired; import and use `mem/heap`'s typed `meta/attr` tables `#[no-alloc]` / `#![no-alloc]`, `#[allow-alloc]`, and `#[in-place]` instead.
+- `#[allow(alloc)]`, `#[warn(heap-promote)]`, and `#[deny(heap-promote)]` have been retired; import `mem/heap`'s typed `meta/attr` tables (`#[allow-alloc]`, `#[heap-promote Warn]`, `#[heap-promote Deny]`, `#![heap-promote Deny]`) instead.
+- `#[global-allocator("default"|"system"|"pool"|"pool(N)"|"alloc"|"free"|"realloc")]` has been retired; attach `#[global-heap]` (from `mem/heap`) to a top-level `Heap` binding instead.
 - `#[may-fault]` is not a supported attribute.
 - `#[hotpatch]` was superseded by `instance Upgrade` and `compiler/WrapFn` (`#[wrappable]`, `#[allow-wrap]`).
 
@@ -830,5 +849,5 @@ These constructs resemble attributes in other languages or sit near declarations
 | Provisional spelling | Intended purpose | Current status |
 | --- | --- | --- |
 | `#[stack-limit(bytes)]` | Per-entry-point stack byte ceiling beyond `#[stack("bounded(b)")]` | Not implemented; use `--stack-frame-limit` CLI flag |
-| `#[region-budget(bytes)]` | Static arena byte ceiling on region-delimited scopes | Not implemented; use runtime `effect/arena` budgets |
+| `#[region-budget(bytes)]` | Static arena byte ceiling on region-delimited scopes | Not implemented; use runtime `mem/heap` budgets (`heap/fixed`, `heap/limit`, `try-with-heap`) |
 | `#[represent(carrier)]` | Attribute form for custom type-indexed container carriers | Not implemented |

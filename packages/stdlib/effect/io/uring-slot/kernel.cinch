@@ -9,6 +9,7 @@
 
 import data/bool
 import data/machine
+import mem/heap (no-alloc)
 
 export slot-free, slot-in-flight, slot-completed, slot-detached
 export pack, phase-of, buf-retained, has-waker, gen-of

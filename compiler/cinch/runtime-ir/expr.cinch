@@ -56,9 +56,9 @@ import cinch/runtime-ir/array (
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/runtime-ir/ev (
-  emit-let, ev-external-allocator, ev-external-arena-abort, ev-external-arena-run,
-  ev-external-catch, ev-external-reader, ev-external-run-mut, ev-external-try-throw, ev-handle,
-  ev-perform, eval-let-body, handler-fields, subst-given-term, try-sink-partial-escape
+  emit-let, ev-external-allocator, ev-external-catch, ev-external-reader, ev-external-run-mut,
+  ev-external-try-throw, ev-handle, ev-perform, eval-let-body, handler-fields, subst-given-term,
+  try-sink-partial-escape
 )
 import cinch/runtime-ir/foreign (
   apply-values, class-vectors, dup-capture-pairs, erased-region-arguments, ev-fresh-id, ev-lift-app,
@@ -354,9 +354,11 @@ expression-inner definitions locals w input = let term = late-case locals w inpu
       (ready, trace) -> expression definitions locals (insn3 ready "  call i64 @cinch_ev_restore_trace(i64 " trace ")") err
   CPrimitive sp ty op args | op == "using-cleanup" || op == "using-unwind" || op == "using-consumed" ->
     using-cleanup-expression definitions locals w sp ty op args
+  CPrimitive _ _ "allow-alloc" (CArgument _ body (CArgumentsEnd _)) ->
+    expression definitions locals w body
   CPrimitive sp ty op args ->
     let hooks = if op == "par-both" then join-hooks () else expr-hooks () in
-    if ev-in-ev-function locals && op /= "val-local-scope" && op /= "thunk-delay" then
+    if ev-in-ev-function locals && op /= "val-local-scope" && op /= "thunk-delay" && op /= "heap-ctor-in" then
       let fid = ev-fresh-id locals term in
       (case ev-lift-arg-spine fid args of
         Some (lifted, args2) -> expression definitions locals w (CLet sp ty fid "#evp" (mono (core-type lifted)) lifted (CPrimitive sp ty op args2))
@@ -674,7 +676,7 @@ box-gadt-constructor definitions locals w sp d cctx c tag args =
 direct-call: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List CoreTerm -> (Writer, String)
 direct-call definitions locals w sp name actuals args = call-name definitions locals w sp name actuals [] args
 call-name: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List String -> list/List CoreTerm -> (Writer, String)
-call-name definitions locals w sp name actuals givens args = if (case program-foreign-binding name (writer-program w) of Some _ -> True; None -> False) then foreign-call definitions locals w sp name givens args else (case (try-rodata-call (expr-hooks ())) definitions locals w sp name actuals givens args of Some ro -> ro; None -> call-name-rest definitions locals w sp name actuals givens args)
+call-name definitions locals w sp name actuals givens args = if (case program-foreign-binding name (writer-program w) of Some _ -> True; None -> False) then foreign-call definitions locals w sp name givens args else (case (try-rodata-call (expr-hooks ())) definitions locals w sp name actuals givens args of Some ro -> ro; None -> case (ev-external-allocator (expr-hooks ())) definitions locals w sp name actuals givens args of Some lowered -> lowered; None -> call-name-rest definitions locals w sp name actuals givens args)
 call-name-rest: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List UType -> list/List String -> list/List CoreTerm -> (Writer, String)
 call-name-rest definitions locals w sp name actuals givens args = if (case mvar-plan name of Some plan -> True; None -> False) then (mvar-call (expr-hooks ())) definitions locals w sp name actuals givens args else if (case array-plan name of Some plan -> True; None -> False) then (array-call (expr-hooks ())) definitions locals w sp name actuals givens args else if builtin-known name then (builtin-call (expr-hooks ())) definitions locals w sp name actuals givens args else
   case instance-named name ((writer-program w).instances) of
@@ -734,27 +736,11 @@ call-name-rest definitions locals w sp name actuals givens args = if (case mvar-
               (case args of [single] -> (ev-external-catch (expr-hooks ())) definitions locals w sp actuals single; other -> external-call definitions locals w sp name actuals givens args)
             else if dname == "effect/throw.try-throw" then
               (case args of [single] -> (ev-external-try-throw (expr-hooks ())) definitions locals w sp actuals single; other -> external-call definitions locals w sp name actuals givens args)
-            else if dname == "effect/arena.abort" && (case (givens, args) of ([], [tok, err]) -> True; other -> False) then
-              (case args of [tok, err] -> (ev-external-arena-abort (expr-hooks ())) definitions locals w sp tok err; other -> external-call definitions locals w sp name actuals givens args)
             else if dname == "data/mutable.run-mut" && (case (givens, args) of ([], [body]) -> True; other -> False) then
               (case args of [body] -> (ev-external-run-mut (expr-hooks ())) definitions locals w sp (case actuals of res-ty : _ -> res-ty; [] -> UCon "Unit" KType) body; other -> external-call definitions locals w sp name actuals givens args)
-            else if dname == "effect/arena.with-arena" && (case (givens, args) of ([], [body]) -> True; other -> False) then
-              (case (actuals, args) of
-                (err-ty : ok-ty : _, [body]) -> case (word-class (w.context) err-ty, word-class (w.context) ok-ty) of
-                  (Some err-code, Some ok-code) -> (ev-external-arena-run (expr-hooks ())) definitions locals w sp False err-code ok-code None body
-                  other -> unsupported w sp "with-arena needs checked runtime representations"
-                other -> external-call definitions locals w sp name actuals givens args)
-            else if dname == "effect/arena.with-arena-budget" && (case (givens, args) of ([], [budget, body]) -> True; other -> False) then
-              (case (actuals, args) of
-                (ok-ty : _, [budget, body]) -> case word-class (w.context) ok-ty of
-                  Some ok-code -> (ev-external-arena-run (expr-hooks ())) definitions locals w sp True 1 ok-code (Some budget) body
-                  None -> unsupported w sp "with-arena-budget needs checked runtime representation"
-                other -> external-call definitions locals w sp name actuals givens args)
-            else (case (ev-external-allocator (expr-hooks ())) definitions locals w sp dname actuals givens args of
+            else (case (ev-external-reader (expr-hooks ())) definitions locals w sp dname actuals givens args of
               Some lowered -> lowered
-              None -> (case (ev-external-reader (expr-hooks ())) definitions locals w sp dname actuals givens args of
-                Some lowered -> lowered
-                None -> external-call definitions locals w sp name actuals givens args))
+              None -> external-call definitions locals w sp name actuals givens args)
 foreign-call: list/List CoreDefinition -> list/List Local -> Writer -> Span -> String -> list/List String -> list/List CoreTerm -> (Writer, String)
 foreign-call definitions locals w sp name givens args = case program-foreign-binding name (writer-program w) of
   None -> unsupported w sp "foreign call has no checked ABI plan"

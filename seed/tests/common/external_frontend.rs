@@ -606,12 +606,13 @@ fn resolve_prelude_sources(
     if !prelude_root.is_dir() {
         return Ok(Vec::new());
     }
-    // Stage 3 evaluates `meta/*` rules from source rather than cached `base.cpk`
-    // interfaces, so keep `meta/*` (derivers, attribute rules, `meta/compiler`,
-    // `meta/derive`, `meta/ast`) eligible for source loading.
+    // Stage 3 evaluates `meta/*` deriver/rule modules from source rather than cached
+    // `base.cpk` interfaces, so keep non-library `meta/*` (`meta/compiler`,
+    // `meta/derive`, `meta/ast`) eligible for source loading; `meta/attr` is a
+    // pure runtime data module supplied by `library.o` / `base.cpk`.
     let mut provided: BTreeSet<String> = iface_modules
         .iter()
-        .filter(|m| !m.starts_with("meta/"))
+        .filter(|m| !m.starts_with("meta/") || *m == "meta/attr")
         .cloned()
         .collect();
     let mut queue: Vec<String> = Vec::new();

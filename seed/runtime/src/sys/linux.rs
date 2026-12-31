@@ -974,7 +974,8 @@ pub(crate) unsafe fn pthread_setspecific(key: Key, value: *const c_void) -> (i64
 }
 
 pub(crate) fn getpagesize() -> usize {
-    (unsafe { c::getpagesize() }).max(1) as usize
+    let p = unsafe { c::getpagesize() };
+    if p > 0 { p as usize } else { 4096 }
 }
 
 pub(crate) unsafe fn posix_openpt(flags: i32) -> (i64, i64) {

@@ -144,6 +144,8 @@ globals-bodies globals = globals.body-context.bindings-members
 body-declaration-valid: CoreGlobal -> Bool
 body-declaration-valid declaration = case declaration of
   GlobalBody (GlobalValue name role sc) binding -> binding-matches name role sc binding
+  GlobalBody (GlobalPrimitive name "foreign" sc (InlinePrimitiveBody _)) binding ->
+    string-starts-with "i." name && binding-matches name "external" sc binding
   GlobalBody other binding -> False
   GlobalGuardedBody (GlobalValue name role sc) binding -> guarded-matches name role sc binding
   GlobalGuardedBody other binding -> False

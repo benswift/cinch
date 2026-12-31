@@ -55,7 +55,7 @@ For a complete program, see [Reading a signature in the editor](27-language-serv
 - [15 · FFI, representation, and inline primitives](15-ffi-layout-and-attributes.md): calling C code safely, controlling ABI layout, and writing inline primitives
 - [23 · Attributes and pragmas](23-attributes-and-pragmas.md): complete index of compiler-owned `#[...]` attributes and user-defined typed `meta/attr` attributes
 - [24 · Type layout and runtime representation](24-type-layout.md): C layout, alignment, packing, transparent wrappers, and FFI boundaries
-- [25 · Allocators and heap tuning](25-allocators.md): runtime memory variables, leak checking, heap caps, and `effect/arena` budgets
+- [25 · Allocators and heap tuning](25-allocators.md): runtime memory variables, leak checking, heap caps, composable `mem/heap` strategies, destination-typed `In r a` allocation, and `#[global-heap]`
 - [31 · How memory layout works](31-memory-layout.md): representation classes, niche fusion, bit-packing, pointer tagging, and block headers
 
 ## Status

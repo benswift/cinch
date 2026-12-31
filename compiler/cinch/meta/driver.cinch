@@ -36,7 +36,7 @@ import cinch/meta/types (
 import cinch/meta/types (normalize-table-name)
 import cinch/parse (parse-generated-declarations)
 import cinch/parse/token (Fix)
-import cinch/rel/engine (run-rel-pipeline-with-report)
+import cinch/rel/engine (run-rel-pipeline-with-interfaces)
 import cinch/rel/types (RelInspectionReport)
 import cinch/report (Diagnostic)
 import cinch/soa/index (nat-to-u64-clamped)
@@ -57,8 +57,9 @@ import text/scan (
 )
 import text/show (nat-to-string)
 
-export collect-snapshot-paths, has-meta-work, run-meta-program, run-meta-inspection,
-  run-meta-inspection-with-rel, run-resolution-lints
+export collect-snapshot-paths, has-meta-work, run-meta-program, run-meta-program-with-interfaces,
+  run-meta-inspection, run-meta-inspection-with-rel, run-meta-inspection-with-interfaces,
+  run-resolution-lints
 
 default-meta-fixes: List (String, Fix)
 default-meta-fixes =
@@ -97,8 +98,12 @@ data MetaOutput = {
 
 -- | Execute all Step 1/2 relational rules, `meta insert` strata, `meta/attr` tables,
 -- `.rodata` CSR table reification, and runtime `query` lowering, returning `RelInspectionReport`.
-run-meta-inspection-with-rel: Program -> HashMap String Bytes -> (Program, MetaTableStore, RelInspectionReport, List String, List Diagnostic)
-run-meta-inspection-with-rel prog loaded-snaps =
+run-meta-inspection-with-interfaces:
+  List (String, String, String, Option TypeExpr) ->
+  Program ->
+  HashMap String Bytes ->
+  (Program, MetaTableStore, RelInspectionReport, List String, List Diagnostic)
+run-meta-inspection-with-interfaces iface-attrs prog loaded-snaps =
   if not (has-meta-work prog) then (prog, empty-table-store, RelInspectionReport [] [], [], [])
   else
     let fn-env = build-fn-env prog in
@@ -111,13 +116,17 @@ run-meta-inspection-with-rel prog loaded-snaps =
       Some err -> (prog, store1, RelInspectionReport [] [], [], snap-errs <> quote-args-errs <> allow-gov-errs <> [err])
       None ->
         let parse-gen-insts = \rows -> filter-map generated-instances (tag-origin-rows (prog.modules) rows)
-            (rel-prog, store3, rel-report, rel-errs) = run-rel-pipeline-with-report fn-env reads-resolution parse-gen-insts prog facts.eval-tables
+            (rel-prog, store3, rel-report, rel-errs) = run-rel-pipeline-with-interfaces iface-attrs fn-env reads-resolution parse-gen-insts prog facts.eval-tables
             cap-errs = check-manifest-capabilities loaded-snaps store3
         in case materialize-sinks fn-env rel-prog store3 (snap-errs <> quote-args-errs <> allow-gov-errs <> rel-errs <> cap-errs) of
           (updated, notes, errors) ->
             if not (any (\m -> any late-lint (module-decls m)) (updated.modules)) then (updated, store3, rel-report, notes, errors)
             else let frozen = filter-map freeze-input (to-list loaded-snaps)
                  in (Program (updated.span) (map (retain-lint-inputs frozen) (updated.modules)), store3, rel-report, notes, errors)
+
+run-meta-inspection-with-rel: Program -> HashMap String Bytes -> (Program, MetaTableStore, RelInspectionReport, List String, List Diagnostic)
+run-meta-inspection-with-rel prog loaded-snaps =
+  run-meta-inspection-with-interfaces [] prog loaded-snaps
 
 run-meta-inspection: Program -> HashMap String Bytes -> (Program, MetaTableStore, List String, List Diagnostic)
 run-meta-inspection prog loaded-snaps =
@@ -129,6 +138,15 @@ run-meta-program: Program -> HashMap String Bytes -> (Program, List String, List
 run-meta-program prog loaded-snaps =
   case run-meta-inspection prog loaded-snaps of
     (updated, _, notes, errors) -> (updated, notes, errors)
+
+run-meta-program-with-interfaces:
+  List (String, String, String, Option TypeExpr) ->
+  Program ->
+  HashMap String Bytes ->
+  (Program, List String, List Diagnostic)
+run-meta-program-with-interfaces iface-attrs prog loaded-snaps =
+  case run-meta-inspection-with-interfaces iface-attrs prog loaded-snaps of
+    (updated, _, _, notes, errors) -> (updated, notes, errors)
 
 -- Parsed module headers cross parMap. Bytes is mutable, so retain the
 -- validated JSON and manifest text as immutable Strings.

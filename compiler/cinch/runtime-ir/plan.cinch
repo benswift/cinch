@@ -3,7 +3,7 @@ import cinch/builtin (array-type-name, cell-type-name)
 import cinch/builtin/names (state-effect-name)
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/core/obligations (pattern-type)
-import cinch/core/ops (CoreClause, CoreDefinition, opening-value-types, task-kind)
+import cinch/core/ops (CoreClause, CoreDefinition, in-type-parts, opening-value-types, strip-in-type, task-kind)
 import cinch/core/syntax (
   CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDischarge,
   CEGiven, CErasedApply, CForget, CGuard, CHandle, CHandler, CIf, CInt, CJoin, CLambda, CLet,
@@ -619,7 +619,7 @@ is-ground-non-value-prim name = case name of
 
 type-value-size-align-slow: RuntimeContext -> UType -> Option (Nat, Nat)
 type-value-size-align-slow context raw-ty =
-  let ty = base (reduce-prepared context.info.reduction raw-ty) in
+  let ty = base (strip-in-type (base (reduce-prepared context.info.reduction raw-ty))) in
   case fixed-array-parts ty of
     Some pair -> pod-type-layout (program-word-bits (context.info)) (context.info.index-of.datas) ty
     None -> case ty of
@@ -675,16 +675,18 @@ is-value-type context ty = case type-value-size-align context ty of Some pair ->
 word-class: RuntimeContext -> UType -> Option Nat
 word-class context ty =
   let b = base ty in
-  case borrow-type-parts b of
-    Some (is-mut, region, carrier) ->
-      if is-value-type context carrier then Some 0
-      else if is-mut then Some 1
-      else word-class context carrier
-    None -> case deferral-parts b of
-      Some _ -> Some 1
-      None -> case lazy-parts b of
+  case in-type-parts b of
+    Some (_, carrier) -> word-class context carrier
+    None -> case borrow-type-parts b of
+      Some (is-mut, region, carrier) ->
+        if is-value-type context carrier then Some 0
+        else if is-mut then Some 1
+        else word-class context carrier
+      None -> case deferral-parts b of
         Some _ -> Some 1
-        None -> value-word-class context ty
+        None -> case lazy-parts b of
+          Some _ -> Some 1
+          None -> value-word-class context ty
 handler-word-type: UType -> Bool
 handler-word-type ty = case handler-parts (base ty) of Some parts -> True; None -> False
 index-term-int-const: IndexTerm -> Option Int
@@ -789,6 +791,13 @@ refinement-fits-immediate wasm32 ty = case refinement-view ty of
 value-word-class: RuntimeContext -> UType -> Option Nat
 value-word-class context raw-ty =
   let ty = reduce-prepared context.info.reduction raw-ty in
+  case in-type-parts (base ty) of
+    Some (_, carrier) -> value-word-class context carrier
+    None -> value-word-class-unwrapped context ty
+
+#[diverges]
+value-word-class-unwrapped: RuntimeContext -> UType -> Option Nat
+value-word-class-unwrapped context ty =
   case sing-type-parts (base ty) of
     Some (carrier, val) -> value-word-class context carrier
     None -> case same-type-parts (base ty) of
@@ -898,7 +907,7 @@ wide-type context ty = case word-class context ty of Some 3 -> True; other -> Fa
 -- The LLVM type a value of this type travels as.
 value-llvm: RuntimeContext -> UType -> String
 value-llvm context ty =
-  let b = base (reduce-prepared context.info.reduction ty) in
+  let b = base (strip-in-type (base (reduce-prepared context.info.reduction ty))) in
   if foreign-pointer b then "ptr"
   else case borrow-type-parts b of
     Some (is-mut, region, carrier) | is-value-type context carrier -> "ptr"

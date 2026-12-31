@@ -283,7 +283,9 @@ classify-error-category msg =
     then "law"
   else if string-contains "#[no-alloc]" low
     || string-contains "no-alloc" low
-    || string-contains "#[alloc" low
+    || string-contains "#[in-place]" low
+    || string-contains "#[global-heap]" low
+    || string-contains "heap-promote" low
     || string-contains "allocation budget" low
     || string-contains "may allocate" low
     then "no_alloc"

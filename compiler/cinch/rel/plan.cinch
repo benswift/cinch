@@ -5,7 +5,7 @@
 import algebra/semigroup ((<>))
 import cinch/ast (
   DData, DDecl, DFun, DGeneratedGroup, DImport, DInlineHint, DInstance, DRecord, DSig, Decl, EAlt,
-  EAnn, EApp, EArg, EArgsEnd, EBin, EBind, EBinding, ECase, ECon, EDo, EDoLet, EIf, ELam, ELet,
+  EAnn, EApp, EArg, EArgsEnd, EAttr, EBin, EBind, EBinding, ECase, ECon, EDo, EDoLet, EGuarded, EIf, ELam, ELet,
   ELetRec, ELetScope, EList, ELocalEnd, ELocalGroup, ELocalMemo, ELocalSignature, ELocalStrict,
   ENeg, EOptic, EOpticEnd, EProject, ERecord, ERecordField, ERecordInit, ERecordSpread,
   ETemplateScope, ETuple, ETypeApp, EVar, Expr, Module, OpticField, PArg, PArgsEnd, PTuple, PVar,
@@ -612,6 +612,9 @@ expr-uses-alias pref expr = case expr of
   ERecord _ nm fs -> string-starts-with pref nm || expr-uses-alias pref fs
   ERecordInit _ _ (Some v) r -> expr-uses-alias pref v || expr-uses-alias pref r
   ERecordField _ _ v r -> expr-uses-alias pref v || expr-uses-alias pref r
+  ERecordSpread _ v r -> expr-uses-alias pref v || expr-uses-alias pref r
+  EAttr _ _ b -> expr-uses-alias pref b
+  EGuarded _ g b -> expr-uses-alias pref g || expr-uses-alias pref b
   _ -> False
 
 #[diverges]
@@ -642,3 +645,4 @@ ensure-rel-helper-imports sp ds =
     |> ensure-one-alias sp "meta/attr" "__cinch_rel_a"
     |> ensure-one-alias sp "data/reflect" "__cinch_rel_r"
     |> ensure-one-alias sp "data/machine" "__cinch_rel_m"
+    |> ensure-one-alias sp "mem/heap" "__cinch_rel_heap"

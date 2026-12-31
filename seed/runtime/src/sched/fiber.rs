@@ -60,7 +60,8 @@ const STACK_CACHE: usize = 64;
 pub(crate) struct Locals {
     task: Option<Arc<TaskState>>,
     arena: *mut crate::arena::Arena,
-    allocator: *mut crate::allocator::ScopedAllocator,
+    alloc: crate::allocator::AllocState,
+    escape_depth: usize,
     eval: crate::eval::State,
     effects: crate::effects::EffectState,
     trace: crate::effects::TraceState,
@@ -74,7 +75,8 @@ impl Locals {
         Locals {
             task,
             arena: std::ptr::null_mut(),
-            allocator: std::ptr::null_mut(),
+            alloc: crate::allocator::AllocState::IDLE,
+            escape_depth: 0,
             eval: crate::eval::State::IDLE,
             effects: crate::effects::EffectState::IDLE,
             trace: crate::effects::TraceState::default(),
@@ -90,7 +92,8 @@ impl Locals {
         Locals {
             task,
             arena: std::ptr::null_mut(),
-            allocator: std::ptr::null_mut(),
+            alloc: crate::allocator::AllocState::IDLE,
+            escape_depth: 0,
             eval: crate::eval::State::IDLE,
             effects: crate::effects::EffectState::IDLE,
             trace: crate::effects::TraceState::default(),
@@ -104,7 +107,8 @@ impl Locals {
         Locals {
             task: crate::task::swap_current(self.task),
             arena: crate::arena::replace_current(self.arena),
-            allocator: crate::allocator::replace_current(self.allocator),
+            alloc: crate::allocator::current_alloc_swap(self.alloc),
+            escape_depth: crate::escape::swap_escape_depth(self.escape_depth),
             eval: crate::eval::swap_state(self.eval),
             effects: crate::effects::swap_state(self.effects),
             trace: crate::effects::swap_trace(self.trace),
@@ -1580,5 +1584,85 @@ mod tests {
             drop(Box::from_raw(probe));
         }
         unmap_stack(base);
+    }
+
+    #[test]
+    fn fiber_switch_swaps_alloc_state_and_chain_id_without_leaking() {
+        let _heavy = crate::heap::TEST_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        let done_a = Arc::new(AtomicBool::new(false));
+        let done_b = Arc::new(AtomicBool::new(false));
+        let da = Arc::clone(&done_a);
+        let db = Arc::clone(&done_b);
+
+        // Run both fibers on a single helping thread so they genuinely interleave
+        // via `yield_now()` on the same OS thread.
+        let prev_workers = crate::par::budget();
+        crate::par::cinch_par_set_workers(1);
+
+        program_thread(|| {
+            let task_a = Arc::new(TaskState::new("test.fiber.alloc_a"));
+            let task_b = Arc::new(TaskState::new("test.fiber.alloc_b"));
+
+            spawn(task_a, Box::new(move || {
+                // Simulate entering a fiber-owned scoped allocator state with a distinct chain_id.
+                let sentinel = 0x1000_usize as *mut crate::allocator::ScopedAllocator;
+                let state = crate::allocator::AllocState {
+                    current: sentinel,
+                    chain_id: 0xABCD_1234,
+                };
+                let prev = crate::allocator::current_alloc_swap(state);
+                assert!(prev.current.is_null());
+
+                for _ in 0..8 {
+                    assert_eq!(crate::allocator::current_raw(), sentinel);
+                    assert_eq!(crate::allocator::current_chain_id(), 0xABCD_1234);
+                    yield_now();
+                    assert_eq!(
+                        crate::allocator::current_raw(),
+                        sentinel,
+                        "fiber A's CURRENT_ALLOC must be restored after yield"
+                    );
+                    assert_eq!(
+                        crate::allocator::current_chain_id(),
+                        0xABCD_1234,
+                        "fiber A's chain_id must be restored after yield"
+                    );
+                }
+
+                let restored = crate::allocator::current_alloc_swap(prev);
+                assert_eq!(restored.current, sentinel);
+                assert_eq!(restored.chain_id, 0xABCD_1234);
+                da.store(true, SeqCst);
+            }));
+
+            spawn(task_b, Box::new(move || {
+                for _ in 0..8 {
+                    assert!(
+                        crate::allocator::current_raw().is_null(),
+                        "fiber A's CURRENT_ALLOC must never leak onto sibling fiber B"
+                    );
+                    assert_ne!(
+                        crate::allocator::current_chain_id(),
+                        0xABCD_1234,
+                        "fiber A's chain_id must never leak onto sibling fiber B"
+                    );
+                    yield_now();
+                }
+                db.store(true, SeqCst);
+            }));
+
+            while !done_a.load(SeqCst) || !done_b.load(SeqCst) {
+                yield_now();
+                if !done_a.load(SeqCst) || !done_b.load(SeqCst) {
+                    assert!(
+                        crate::allocator::current_raw().is_null(),
+                        "fiber A's CURRENT_ALLOC must never leak onto the host/worker thread"
+                    );
+                }
+            }
+        });
+
+        crate::par::cinch_par_set_workers(prev_workers as i64);
+        assert!(crate::allocator::current_raw().is_null());
     }
 }

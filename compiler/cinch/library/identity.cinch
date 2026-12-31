@@ -258,6 +258,7 @@ expr-uses e acc = case e of
   ESyntaxCaptureUnder s n b body -> expr-uses body acc
   EArgumentScope s body -> expr-uses body acc
   EForget s t body -> expr-uses body (type-uses t acc)
+  EAttr s _ body -> expr-uses body acc
   other -> acc
 
 param-uses: list/List TypeParam -> list/List NameUse -> list/List NameUse

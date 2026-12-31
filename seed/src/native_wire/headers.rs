@@ -732,7 +732,7 @@ impl Decoder<'_> {
             let [path, args] = array(attr)? else { return Err(err("invalid attribute")) };
             let span = self.span()?;
             let path = array(path)?.iter().map(|s| self.name(s)).collect::<R<Vec<_>>>()?;
-            Ok(ast::Attribute { path, args: optional_text(args)?.map(str::to_string), span })
+            Ok(ast::Attribute { path, args: optional_text(args)?.map(str::to_string), span, resolved_heap: None })
         }).collect()
     }
 

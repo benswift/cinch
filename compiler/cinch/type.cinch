@@ -33,7 +33,7 @@ import cinch/type/syntax (
   UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire,
   URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageOne, UsageZero, add-error,
   borrow-constructor-kind, carrier-tree, contains-id, escapes, find-cell, float-literal-format,
-  index-families, integer-bounds, integer-carrier, kind-free-bound, kind-is-ground, later-kind,
+  in-type-parts, index-families, integer-bounds, integer-carrier, kind-free-bound, kind-is-ground, later-kind,
   lookup-family, map-uquals, merge-ids, natural-carrier, number-decimal-valid, prepend-error,
   refinement-pi, remove-id, same-tag, sigma-pi, store-error-count, structural-arithmetic-valid,
   type-free-bound, type-text, value-kind, wide-carrier, without-type-pair
@@ -751,11 +751,15 @@ float-string-error carrier text = case float-literal-format carrier of
 shared-pattern-carrier: UType -> UType
 shared-pattern-carrier subject = case borrow-type-parts subject of
   Some (False, region, carrier) -> carrier
-  other -> subject
+  other -> case in-type-parts subject of
+    Some (region, carrier) -> carrier
+    None -> subject
 pattern-constructor-type: UType -> UType -> UType
 pattern-constructor-type subject constructor = case borrow-type-parts subject of
   Some (False, region, carrier) -> borrowed-constructor-fields (UApp (UCon "Ref" borrow-constructor-kind) region) constructor
-  other -> constructor
+  other -> case in-type-parts subject of
+    Some (region, carrier) -> borrowed-constructor-fields (UApp (UCon "In" borrow-constructor-kind) region) constructor
+    None -> constructor
 borrowed-constructor-fields: UType -> UType -> UType
 borrowed-constructor-fields ref constructor = case constructor of
   UFun field result -> UFun (UApp ref field) (borrowed-constructor-fields ref result)

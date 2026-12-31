@@ -107,7 +107,8 @@ export ExprHooks (..), named-allocation, allocate, allocate-typed, allocate-type
   self-values-used, shaped-allocation, simple-word-let, specialize-local, static-closure-with,
   store-typed-slots, binary-literal, string-literal, string-pattern, symbol-literal, try-rodata-call
 
-export trace-site, register-site, finish-call-sites, can-emit-rodata, static-byte-initializer, unwrap-rodata-term
+export trace-site, register-site, finish-call-sites, can-emit-rodata, static-byte-initializer,
+  unwrap-rodata-term, shaped-allocation-in, allocate-typed-in, allocate-typed-fields-in
 data ExprHooks = ExprHooks {
   hook-expr: list/List CoreDefinition -> list/List Local -> Writer -> CoreTerm -> (Writer, String),
   hook-exprs: list/List CoreDefinition -> list/List Local -> Writer -> list/List CoreTerm -> (Writer, list/List String),
@@ -186,6 +187,23 @@ shaped-allocation w pointer bytes kind description =
   else if not wasm && kind == 3 then
     insn-parts (runtime-source-allocation pointer bytes kind description entry 0 w) ["  ", pointer, " = call ptr @cinch.typed.alloc.dict(i64 ", bytes, ", i64 ", shape, ")"]
   else insn-parts (runtime-source-allocation pointer bytes kind description entry 0 w) ["  ", pointer, " = call ptr ", entry, "(i64 ", bytes, kind-word, ", i64 ", shape, ")"]
+
+-- Direct heap-handle constructor allocation (`@cinch_alloc_ctor_in` /
+-- `@cinch_alloc_ctor_desc_in`), bypassing `@CINCH_FAST_SOLE_HEAP_V2`.
+shaped-allocation-in: Writer -> String -> String -> String -> BlockShape -> Writer
+shaped-allocation-in w handle-word pointer bytes description =
+  let ptr32 = program-ptr-bytes (writer-program w) == 4
+      uty = if ptr32 then "i32" else "i64"
+      shape = nat-to-string (description-field description)
+      (w1, h-arg) =
+        if ptr32 then
+          let (wn, h32) = fresh w "%h32" in
+          (insn-parts wn ["  ", h32, " = trunc i64 ", handle-word, " to i32"], h32)
+        else (w, handle-word)
+  in if description-escaped description then
+    insn-parts (runtime-source-allocation pointer bytes 1 description "@cinch_alloc_ctor_desc_in" 1 (with-descriptor w1 description)) ["  ", pointer, " = call ptr @cinch_alloc_ctor_desc_in(", uty, " ", h-arg, ", ", uty, " ", bytes, ", ptr ", descriptor-symbol description, ")"]
+  else
+    insn-parts (runtime-source-allocation pointer bytes 1 description "@cinch_alloc_ctor_in" 0 w1) ["  ", pointer, " = call ptr @cinch_alloc_ctor_in(", uty, " ", h-arg, ", ", uty, " ", bytes, ", i32 ", shape, ")"]
 decimal: Writer -> UType -> String -> (Writer, String)
 decimal w ty text = case immediate-literal (named ty "Nat") text of
   Some word -> (w, word)
@@ -1132,6 +1150,27 @@ allocate-typed w descriptor values = case values of
     let filled = store-typed ready pointer 0 values in
     let (done, result) = fresh filled "%v" in
     (insn5 done "  " result " = ptrtoint ptr " pointer " to i64", result)
+
+allocate-typed-fields-in: Writer -> String -> BlockShape -> list/List UType -> list/List String -> (Writer, String)
+allocate-typed-fields-in w handle-word descriptor tys values = case values of
+  [] -> static-constructor w descriptor
+  first : rest ->
+    let words = payload-words (w.context) tys
+        (allocated, pointer) = fresh w "%ptr"
+        ready = shaped-allocation-in allocated handle-word pointer (nat-to-string (8 * words)) descriptor
+        filled = store-typed-slots ready pointer 0 tys values
+        (done, result) = fresh filled "%v"
+    in (insn5 done "  " result " = ptrtoint ptr " pointer " to i64", result)
+
+allocate-typed-in: Writer -> String -> BlockShape -> list/List (String, String) -> (Writer, String)
+allocate-typed-in w handle-word descriptor values = case values of
+  [] -> static-constructor w descriptor
+  first : rest ->
+    let (allocated, pointer) = fresh w "%ptr"
+        ready = shaped-allocation-in allocated handle-word pointer (nat-to-string (8 * typed-payload values)) descriptor
+        filled = store-typed ready pointer 0 values
+        (done, result) = fresh filled "%v"
+    in (insn5 done "  " result " = ptrtoint ptr " pointer " to i64", result)
 match-pattern: CorePattern -> String -> String -> Writer -> (Writer, list/List Local)
 match-pattern pattern value failed w = case match-pattern-with-tag None None pattern value failed w of
   (done, bindings) -> (runtime-source-bindings bindings done, bindings)

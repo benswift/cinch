@@ -1,5 +1,4 @@
 import cinch/ast (DInlineHint, Decl, is-safety-fact-hint)
-import cinch/infer/driver (parse-alloc-bounded-hint)
 import data/bool
 import data/hash-map (HashMap)
 import data/hash-map as hash-map
@@ -26,7 +25,7 @@ index-allocation-hints decls ordinal facts bounds = case decls of
   [] -> AllocationIndex facts bounds
   DInlineHint _ name (Ok h) : rest | is-safety-fact-hint h ->
     let prior = case hash-map/lookup name facts of Some hs -> hs; None -> []
-        cost = if h == "no-alloc" then Some 0 else if h == "alloc=once" then Some 1 else parse-alloc-bounded-hint h
+        cost = if h == "no-alloc" then Some 0 else None
         next = case (cost, hash-map/lookup name bounds) of
           (Some n, None) -> hash-map/insert name (ordinal, n) bounds
           _ -> bounds

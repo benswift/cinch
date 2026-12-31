@@ -393,6 +393,7 @@ handled-do-error expr = case expr of
   ELet sp bindings body -> first-guard-error (handled-do-error bindings) (handled-do-error body)
   EBinding sp name value rest -> first-guard-error (handled-do-error value) (handled-do-error rest)
   EForget sp atoms value -> handled-do-error value
+  EAttr sp _ value -> handled-do-error value
   EAnn sp value ty -> handled-do-error value
   other -> None
 take-supply: String -> list/List (String, Expr) -> Option (Expr, list/List (String, Expr))

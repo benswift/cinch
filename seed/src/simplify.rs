@@ -2805,14 +2805,8 @@ pub fn fold_inactive_runtime_latch(
     if let Some(main) = &program.main {
         work.push(main.symbol().to_string());
     }
-    if let crate::core::GlobalAllocatorPlan::Custom { alloc_fn, free_fn, realloc_fn } =
-        &program.global_allocator
-    {
-        work.push(alloc_fn.clone());
-        work.push(free_fn.clone());
-        if let Some(rf) = realloc_fn {
-            work.push(rf.clone());
-        }
+    if let Some(gh) = &program.global_heap {
+        work.push(gh.unit.clone());
     }
     for name in program.plans.keys() {
         if !in_excluded(name) && !query_units.contains(name) {
@@ -11425,14 +11419,8 @@ pub fn prune_excluding(program: &mut Program, keep: &[String], excluded: &HashSe
     if let Some(main) = &program.main {
         root(&main.symbol(), &mut live, &mut work);
     }
-    if let crate::core::GlobalAllocatorPlan::Custom { alloc_fn, free_fn, realloc_fn } =
-        &program.global_allocator
-    {
-        root(alloc_fn, &mut live, &mut work);
-        root(free_fn, &mut live, &mut work);
-        if let Some(rf) = realloc_fn {
-            root(rf, &mut live, &mut work);
-        }
+    if let Some(gh) = &program.global_heap {
+        root(&gh.unit, &mut live, &mut work);
     }
     for name in program.plans.keys() {
         if !in_excluded(name) {

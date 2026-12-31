@@ -43,7 +43,7 @@ import cinch/type/syntax (
   UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexConstructor, UIndexForget, UIndexList,
   UIndexMeasure, UIndexPromote, UPi, UProofFun, UPropAnd, UPropFinite, UPropLit, UPropNonNegative,
   UPropNonZero, UPropNot, UPropNotNaN, UPropOr, UPropPositive, UQual, URefine, URequire, URow,
-  UTuple, UType, UUsageArrow, integer-carrier, integer-literal-valid, value-kind
+  UTuple, UType, UUsageArrow, in-type-parts, integer-carrier, integer-literal-valid, value-kind
 )
 -- Core contract operations shared by reduction and type checking.
 import data/bool as bool
@@ -149,14 +149,20 @@ local-borrow-index gamma result term = case term of
       None -> None
     None -> None)
   other -> None
+#[diverges]
+forgotten-field-matches: UType -> UType -> Bool
+forgotten-field-matches field requested = case in-type-parts field of
+  Some (_, carrier) -> contract-equal field requested || forgotten-field-matches carrier requested
+  None -> case refinement-view field of
+    UTuple inputs -> (case requested of UTuple outputs -> forgotten-tuple-fields inputs outputs; other -> contract-equal field requested)
+    URefine id name base predicate -> contract-equal field requested || contract-equal base requested
+    other -> contract-equal field requested
+#[diverges]
 forgotten-tuple-fields: UType -> UType -> Bool
 forgotten-tuple-fields fields targets = case fields of
   UEnd -> case targets of UEnd -> True; other -> False
   UArg field more -> case targets of
-    UArg requested rest -> (case refinement-view field of
-      UTuple inputs -> (case requested of UTuple outputs -> forgotten-tuple-fields inputs outputs; other -> contract-equal field requested)
-      URefine id name base predicate -> contract-equal field requested || contract-equal base requested
-      other -> contract-equal field requested) && forgotten-tuple-fields more rest
+    UArg requested rest -> forgotten-field-matches field requested && forgotten-tuple-fields more rest
     other -> False
   other -> False
 -- Every path producing a refinement retains either its checked producer

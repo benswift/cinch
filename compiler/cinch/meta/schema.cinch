@@ -753,6 +753,7 @@ builtin-reflection-schemas =
     , "meta/functions"
     , "meta/instances"
     , "meta/attrs"
+    , "meta/alloc-sites"
     ]
 
 #[diverges]

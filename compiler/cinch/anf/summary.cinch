@@ -15,7 +15,7 @@ import cinch/anf/opt (anf-compact-slab, anf-optimize-slab)
 import cinch/anf/slab (
   AnfDefRow, AnfNodeId, AnfSlab, AnfSummary, DefId, LocalDefFacts, anf-gflag-method,
   anf-header-flags, anf-header-tag, anf-hflag-allocates, anf-hflag-is-ev, anf-hflag-is-spawn,
-  anf-node-id-raw, anf-slab-a, anf-slab-def, anf-slab-def-count, anf-slab-header-word,
+  anf-node-id-raw, anf-slab-a, anf-slab-aux, anf-slab-def, anf-slab-def-count, anf-slab-header-word,
   anf-slab-node-count, anf-slab-span, anf-slab-tag, anf-slab-type, anf-summary-def-facts,
   anf-summary-uses-concurrency, anf-summary-uses-par, anf-summary-uses-view-proxies, anf-tag-app,
   anf-tag-ctor, anf-tag-global, anf-tag-local, anf-tag-prim, lfact-allocates,
@@ -92,16 +92,18 @@ scan-def-nodes-fast cur-raw lim-raw slab syms tpool self-sym root-raw f0 pmask0 
       f3 = if (hflags & anf-hflag-allocates) /= 0 then (f2 | lfact-allocates) else f2
       f4 = if type-pool-rep-hint tpool tid == trep-wide then (f3 | lfact-has-wide) else f3
       is-global-use = tag == anf-tag-global && (hflags & anf-gflag-method) == 0
-      is-ref = is-global-use || tag == anf-tag-ctor
+      is-ctor = tag == anf-tag-ctor
+      is-ref = is-global-use || is-ctor
       is-prim = tag == anf-tag-prim
       is-local = tag == anf-tag-local
       is-root-app = cur-raw == root-raw && tag == anf-tag-app
-      a = if is-ref || is-prim || is-local || is-root-app then anf-slab-a slab cur else 0
+      a = if is-global-use || is-prim || is-local || is-root-app then anf-slab-a slab cur else 0
       pmask1 =
         if is-local && a < 64 then
           (pmask0 | (((1: U64) << a)))
         else pmask0
-      sflags = if is-ref || is-prim then sym-pool-flags-u32 syms a else 0
+      ref-sym = if is-ctor then anf-slab-aux slab cur else a
+      sflags = if is-ref || is-prim then sym-pool-flags-u32 syms ref-sym else 0
       f5 = if (sflags & sflag-concurrency) /= 0 then (f4 | lfact-uses-concurrency) else f4
       f6 = if is-prim && (sflags & sflag-view-proxy) /= 0 then (f5 | lfact-uses-view-proxies) else f5
       f6p = if is-prim && (sflags & sflag-par) /= 0 then (f6 | lfact-uses-par) else f6
@@ -137,9 +139,11 @@ scan-def-nodes cur-raw lim-raw slab syms tpool self-sym root-nid has-tests test-
           (acc.nsa-param-mask | (((1: U64) << a)))
         else acc.nsa-param-mask
       is-global-use = tag == anf-tag-global && (hflags & anf-gflag-method) == 0
-      is-ref = is-global-use || tag == anf-tag-ctor
+      is-ctor = tag == anf-tag-ctor
+      is-ref = is-global-use || is-ctor
       is-prim = tag == anf-tag-prim
-      sflags = if is-ref || is-prim then sym-pool-flags-u32 syms a else 0
+      ref-sym = if is-ctor then anf-slab-aux slab cur else a
+      sflags = if is-ref || is-prim then sym-pool-flags-u32 syms ref-sym else 0
       f5 =
         if (sflags & sflag-concurrency) /= 0 then
           (f4 | lfact-uses-concurrency)
@@ -165,15 +169,15 @@ scan-def-nodes cur-raw lim-raw slab syms tpool self-sym root-nid has-tests test-
           else acc.nsa-tail-self
         else acc.nsa-tail-self
       f7 = if (0: U32) < tail-self1 then (f6v | lfact-has-tail-self-call) else f6v
-      hit-test = is-ref && (if caller-is-test then False else has-sym-in-set has-tests test-syms a)
-      hit-bench = is-ref && (if caller-allows-bench then False else has-sym-in-set has-benches bench-syms a)
+      hit-test = is-ref && (if caller-is-test then False else has-sym-in-set has-tests test-syms ref-sym)
+      hit-bench = is-ref && (if caller-allows-bench then False else has-sym-in-set has-benches bench-syms ref-sym)
       f8 = if hit-test then (f7 | lfact-has-test-boundary-err) else f7
       f9 = if hit-bench then (f8 | lfact-has-bench-boundary-err) else f8
       test-errs1 =
         if hit-test then
           let
             caller-name = display-sym-name (sym-pool-resolve-u32 syms self-sym)
-            target-name = display-sym-name (sym-pool-resolve-u32 syms a)
+            target-name = display-sym-name (sym-pool-resolve-u32 syms ref-sym)
             sp = compact-span-to (anf-slab-span slab cur)
             msg = "production definition `" <> caller-name <> "` cannot reference test-only definition `" <> target-name <> "`"
           in Cons (Diagnostic "bootstrap.check" sp msg) acc.nsa-test-errs
@@ -182,7 +186,7 @@ scan-def-nodes cur-raw lim-raw slab syms tpool self-sym root-nid has-tests test-
         if hit-bench then
           let
             caller-name = display-sym-name (sym-pool-resolve-u32 syms self-sym)
-            target-name = display-sym-name (sym-pool-resolve-u32 syms a)
+            target-name = display-sym-name (sym-pool-resolve-u32 syms ref-sym)
             sp = compact-span-to (anf-slab-span slab cur)
             msg = "production definition `" <> caller-name <> "` cannot reference bench-only definition `" <> target-name <> "`"
           in Cons (Diagnostic "bootstrap.check" sp msg) acc.nsa-bench-errs

@@ -1230,7 +1230,15 @@ rename-type visible locals t = case t of
 -- An actual source-effect binding retains its own identity and cannot authorize an intrinsic.
 rename-cell-effects: Visible -> list/List String -> TypeExpr -> TypeExpr
 rename-cell-effects visible locals labels = case labels of
-  TArg sp (TName at name) rest -> TArg sp (if cell-effect-name name && bool/not (case visible-lookup name visible of Some binding -> string-starts-with "#effect." (binding-symbol binding); None -> False) then TName at ("#kernel." <> name) else rename-type visible locals (TName at name)) (rename-cell-effects visible locals rest)
+  TArg sp (TName at name) rest ->
+    let is-source-effect = case visible-lookup name visible of
+          Some binding -> string-starts-with "#effect." (binding-symbol binding)
+          None -> False
+        renamed =
+          if cell-effect-name name && bool/not is-source-effect then TName at ("#kernel." <> name)
+          else if name == "Global" && bool/not is-source-effect then TName at name
+          else rename-type visible locals (TName at name)
+    in TArg sp renamed (rename-cell-effects visible locals rest)
   TArg sp label rest -> TArg sp (rename-type visible locals label) (rename-cell-effects visible locals rest)
   other -> rename-type visible locals labels
 

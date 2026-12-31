@@ -7,11 +7,12 @@
 import algebra/semigroup ((<>))
 import cinch/ast (
   DDecl, DFun, DGeneratedGroup, DImport, DInlineHint, DMeta, DModuleProfile, Decl, EAlt, EAnn, EApp,
-  EArg, EBin, EBind, EBinding, ECase, EDo, EDoLet, EIf, ELam, ELet, ELetScope, EList, ELocalGroup,
-  ELocalMemo, ELocalStrict, ENeg, EProject, EQuote, ERecord, ERecordField, ERecordInit,
-  ERecordSpread, ETemplateScope, ETuple, EVar, Expr, MetaDecl, Module, Pat, Program, TApp, TArg,
-  TArgsEnd, TFun, TFunEff, TIndex, TIndexLambda, TInfix, TList, TName, TNegate, TProj, TRefined,
-  TStrLit, TTuple, TypeExpr, decls-of, module-decls, type-args-of
+  EArg, EAttr, EBin, EBind, EBinding, ECase, EDo, EDoLet, EGuarded, EHandle, EIf, ELam, ELet,
+  ELetRec, ELetScope, EList, ELocalGroup, ELocalMemo, ELocalStrict, ENeg, EProject, EQuote,
+  ERecord, ERecordField, ERecordInit, ERecordSpread, ETemplateScope, ETuple, EVar, EWith, Expr,
+  MetaDecl, Module, Pat, Program, TApp, TArg, TArgsEnd, TFun, TFunEff, TIndex, TIndexLambda,
+  TInfix, TList, TName, TNegate, TProj, TRefined, TStrLit, TTuple, TypeExpr, decls-of,
+  module-decls, type-args-of
 )
 import cinch/ast as ast
 import cinch/report (Diagnostic)
@@ -507,10 +508,10 @@ any-decl-meta ds = case ds of
   DInlineHint _ _ (Ok hint) : _ | string-starts-with "allow:" hint || string-starts-with "typed-attr:" hint -> True
   DModuleProfile _ profile : _ | string-starts-with "mod-allow:" profile -> True
   DImport _ path _ _ _ _ _ : rest ->
-    is-rel-stdlib-foundation path || any-decl-meta rest
+    is-rel-stdlib-foundation path || path == "mem/heap" || any-decl-meta rest
   DDecl _ a b : rest -> any-decl-meta (a : b : rest)
   DGeneratedGroup _ owner _ inner : rest ->
-    owner == "__cinch_derive_req__" || owner == "__cinch_attr__" || owner == "__cinch_mod_attr__" || any-decl-meta (decls-of inner <> rest)
+    owner == "__cinch_derive_req__" || owner == "__cinch_attr__" || owner == "__cinch_mod_attr__" || owner == "__cinch_meta_attr__" || any-decl-meta (decls-of inner <> rest)
   DFun _ _ clauses : rest -> clauses-have-eval-quote clauses || any-decl-meta rest
   _ : rest -> any-decl-meta rest
 
@@ -519,6 +520,7 @@ clauses-have-eval-quote cs = any (\(_, body) -> expr-has-eval-quote body) cs
 
 expr-has-eval-quote: Expr -> Bool
 expr-has-eval-quote e = case e of
+  EAttr _ _ _ -> True
   ETemplateScope _ "__cinch_query__" _ -> True
   ETemplateScope _ _ inner -> expr-has-eval-quote inner
   EApp _ (EVar _ fn) (EQuote _ _) -> fn == "eval"
@@ -529,9 +531,11 @@ expr-has-eval-quote e = case e of
   EProject _ x _ -> expr-has-eval-quote x
   ELam _ _ b -> expr-has-eval-quote b
   EIf _ c y n -> expr-has-eval-quote c || expr-has-eval-quote y || expr-has-eval-quote n
+  EGuarded _ g b -> expr-has-eval-quote g || expr-has-eval-quote b
   ECase _ s alts -> expr-has-eval-quote s || expr-has-eval-quote alts
   EAlt _ _ b rest -> expr-has-eval-quote b || expr-has-eval-quote rest
   ELet _ bs b -> expr-has-eval-quote bs || expr-has-eval-quote b
+  ELetRec _ bs b -> expr-has-eval-quote bs || expr-has-eval-quote b
   ELetScope _ x -> expr-has-eval-quote x
   ELocalGroup _ bs b -> expr-has-eval-quote bs || expr-has-eval-quote b
   EBinding _ _ v rest -> expr-has-eval-quote v || expr-has-eval-quote rest
@@ -540,6 +544,8 @@ expr-has-eval-quote e = case e of
   EDo _ stmts -> expr-has-eval-quote stmts
   EBind _ _ v -> expr-has-eval-quote v
   EDoLet _ _ bs -> expr-has-eval-quote bs
+  EHandle _ b h -> expr-has-eval-quote b || expr-has-eval-quote h
+  EWith _ bs b -> expr-has-eval-quote bs || expr-has-eval-quote b
   ETuple _ xs -> expr-has-eval-quote xs
   EList _ xs -> expr-has-eval-quote xs
   EArg _ x rest -> expr-has-eval-quote x || expr-has-eval-quote rest

@@ -59,10 +59,11 @@ import cinch/type (
 import cinch/type/pretty (display-type-text)
 import cinch/type/subst (borrow-type-parts, kind-equal, refinement-view, type-kind, union-effects)
 import cinch/type/syntax (
-  KFun, KProp, KRegion, KType, Kind, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff,
+  KFun, KProp, KRegion, KType, Kind, Quant, UApp, UArg, UBound, UCon, UEnd, UError, UForall, UFun, UFunEff,
   UMeta, UPi, UProofFun, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, URowJoin,
   USigma, UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageMany, UsageOne, UsageZero,
-  arrow-usage-text, cell, escapes, quants-length, quants-list, type-text, uquals-length
+  arrow-usage-text, cell, escapes, handle-type-parts, in-type-parts, quants-length, quants-list,
+  type-text, uquals-length
 )
 import cinch/typing/context (
   MayInterrupt, TypingContext, Uninterrupted, actual-types, add-type-rigids, application-result
@@ -284,8 +285,11 @@ checked-term context scope gamma facts term = checked-term-carrier (core-type te
   -- the polytype's body opened at its rigid ids and performs nothing; an
   -- instantiation opens its value's polytype at forall-free arguments.
   CPolyIntro sp ty ids body -> (case ty of
-    UForall qs inner -> length-nat ids == quants-length qs && wf context scope ty
-      && equal-type-in context (substitute-bound (poly-rigid-pairs (quants-list qs) ids) inner) (core-type body)
+    UForall qs inner ->
+      let rigids = poly-rigid-pairs (quants-list qs) ids in
+      length-nat ids == quants-length qs && wf context scope ty
+      && all (\pair -> case pair of (_, URigid rid rname rlvl KRegion) -> scope-region-closed (URigid rid rname rlvl KRegion) ty; other -> True) rigids
+      && equal-type-in context (substitute-bound rigids inner) (core-type body)
       && effects-fit (core-effects body) (URow UEnd)
       -- The skolems are in scope, as rigid variables, for the body only.
       && (case poly-rigid-scope (quants-list qs) ids scope of
@@ -330,8 +334,20 @@ checked-term context scope gamma facts term = checked-term-carrier (core-type te
         && equal-type-in context (core-type segment) (UCon (interface-global "effect/throw.TraceSegment") KType)
         && equal-type-in context ty (core-type body)
       _ -> False)
-    else if name == "using-consumed" || name == "trace-prompt" then (case args of
+    else if name == "using-consumed" || name == "trace-prompt" || name == "allow-alloc" then (case args of
       CArgument _ body (CArgumentsEnd _) -> equal-type-in context ty (core-type body)
+      other -> False)
+    else if name == "heap-ctor-in" || name == "heap-promote-in" then (case args of
+      CArgument _ hd (CArgument _ body (CArgumentsEnd _)) ->
+        (case (handle-type-parts (reduce-in context (core-type hd)), in-type-parts (reduce-in context ty)) of
+          (Some h-reg, Some (res-reg, res-inner)) ->
+            equal-type-in context h-reg res-reg && equal-type-in context res-inner (core-type body)
+          other -> False)
+      other -> False)
+    else if name == "heap-global-handle" then (case args of
+      CArgumentsEnd _ -> (case handle-type-parts (reduce-in context ty) of
+        Some reg -> equal-type-in context reg (UCon "Global" KRegion)
+        None -> False)
       other -> False)
     else if name == "using-cleanup" || name == "using-unwind" then (case args of
       CArgument _ body (CArgument _ res (CArgument _ close (CArgumentsEnd _))) -> equal-type-in context ty (core-type body)
@@ -342,11 +358,15 @@ checked-term context scope gamma facts term = checked-term-carrier (core-type te
   CProved sp ty certificate body -> equal-type-in context ty (core-type body) && checked-term context scope gamma facts body
   CRefine sp ty certificate body -> (case refinement-view ty of URefine id name carrier predicate -> equal-type-in context carrier (core-type body) && checked-term context scope gamma facts body; other -> False)
   CRefineProof sp ty witness body -> wf context scope (core-type witness) && checked-term context scope gamma facts body && scoped-refinement-proof gamma facts ty witness body
-  CForget sp ty body -> (case (refinement-view (core-type body), ty) of
-    (URefine id name carrier predicate, requested) -> equal-type-scoped context gamma carrier requested
-    (UTuple fields, UTuple requested) -> forgotten-tuple-fields fields requested
-    (actual, requested) | qualified-closure requested -> equal-type-in context (closure-arrow actual) (closure-arrow requested)
-    other -> False) && checked-term context scope gamma facts body
+  CForget sp ty body -> (case in-type-parts (reduce-in context (core-type body)) of
+    Some (_, carrier) ->
+      equal-type-scoped context gamma carrier ty
+        || (case refinement-view carrier of URefine _ _ base _ -> equal-type-scoped context gamma base ty; _ -> False)
+    None -> case (refinement-view (core-type body), ty) of
+      (URefine id name carrier predicate, requested) -> equal-type-scoped context gamma carrier requested
+      (UTuple fields, UTuple requested) -> forgotten-tuple-fields fields requested
+      (actual, requested) | qualified-closure requested -> equal-type-in context (closure-arrow actual) (closure-arrow requested)
+      other -> False) && checked-term context scope gamma facts body
   CCast sp ty body -> checked-term context scope gamma facts body
   CRequire sp ty body -> (case ty of URequire predicates result -> equal-type-in context result (core-type body) && (case scoped-core-predicates gamma predicates of Some introduced -> checked-term context scope gamma (introduced <> facts) body; None -> False); other -> False)
   CDischarge sp ty certificates _ body -> equal-type-scoped context gamma ty (required-body (core-type body)) && checked-term context scope gamma facts body
@@ -744,53 +764,10 @@ task-forwarded-scope context partial = case partial of
   CApply sp ty callee token -> if task-reference-forwarder context callee then Some token else None
   CApplyEff sp ty row callee token -> if task-reference-forwarder context callee then Some token else None
   other -> None
-arena-data-lookup: String -> list/List CoreData -> Option CoreData
-arena-data-lookup name datas = find (\d -> core-data-name d == name) datas
-arena-ctors-nullary: list/List CoreConstructor -> Bool
-arena-ctors-nullary ctors = all (\c -> length-nat (core-constructor-fields c) == 0) ctors
-arena-escape-safe: list/List CoreData -> UType -> Bool
-arena-escape-safe datas ty = case ty of
-  URefine id name base pred -> arena-escape-safe datas base
-  UMeta id k -> True
-  UCon name k ->
-    if name == "Int" || name == "Nat" || name == "Bool" || name == "Unit" || name == "Char"
-      || name == "I8" || name == "I16" || name == "I32" || name == "I64" || name == "I128" || name == "Isize"
-      || name == "U8" || name == "U16" || name == "U32" || name == "U64" || name == "U128" || name == "Usize"
-      || name == "F32" || name == "F64" then True
-    else case arena-data-lookup name datas of
-      Some d -> let ctors = core-data-constructors d in length-nat ctors > 0 && arena-ctors-nullary ctors
-      None -> False
-  other -> False
-arena-escape-primitive: String -> Bool
-arena-escape-primitive name = case interface-identity name of
-  "effect/arena.with-arena" -> True
-  "effect/arena.with-arena-budget" -> True
-  _ -> False
-arena-escape-error-for: TypingContext -> Span -> String -> list/List UType -> Option (Span, String)
-arena-escape-error-for context sp symbol actuals =
-  let name = interface-identity symbol in
-  if name == "effect/arena.with-arena" then (case actuals of
-    [e, a] ->
-      if not (arena-escape-safe (context.datas) e) then Some (sp, "arena escape error type must be scalar/Copy (arena-allocated values cannot escape `with-arena`)")
-      else if not (arena-escape-safe (context.datas) a) then Some (sp, "arena escape return type must be scalar/Copy (arena-allocated values cannot escape `with-arena`)")
-      else None
-    other -> None)
-  else if name == "effect/arena.with-arena-budget" then (case actuals of
-    [a] ->
-      if not (arena-escape-safe (context.datas) a) then Some (sp, "arena escape return type must be scalar/Copy (arena-allocated values cannot escape `with-arena`)")
-      else None
-    other -> None)
-  else None
-arena-escape-error: TypingContext -> Span -> CoreTerm -> Option (Span, String)
-arena-escape-error context sp term = case term of
-  CUse at ty (GlobalSymbol name) role actuals -> arena-escape-error-for context sp name actuals
-  CQualifiedUse at ty (GlobalSymbol name) role actuals evidence -> arena-escape-error-for context sp name actuals
-  other -> None
 #[diverges]
 task-global-trace: TypingContext -> list/List TaskLocal -> list/List UType -> Span -> UType -> CoreTerm -> list/List CoreEvidence -> TaskTrace
 task-global-trace context env scopes sp ty term evidence =
-  let required = first-task-error (arena-escape-error context sp term)
-        (require-task (not (task-reference-forwarder context term)) sp "a task forwarding helper must be fully applied in its source compilation") in
+  let required = require-task (not (task-reference-forwarder context term)) sp "a task forwarding helper must be fully applied in its source compilation" in
   task-result-trace context ty (task-traces-merge (TaskTrace required (concat-map task-evidence-regions evidence) True) (task-trace-list context env scopes False (term-children term)))
 #[diverges]
 task-type-holds-mut: UType -> Bool
@@ -965,6 +942,21 @@ task-trace-position context env scopes consuming escaping term =
             in TaskTrace failure [] (checked.trace-shared)
           other -> task-result-trace context ty checked)
       else task-result-trace context ty checked
+    CPolyIntro sp ty ids body ->
+      let opened = case ty of
+            UForall qs _ -> filter-map (\pair -> case pair of (_, URigid rid rname rlvl KRegion) -> Some (URigid rid rname rlvl KRegion); _ -> None) (poly-rigid-pairs (quants-list qs) ids)
+            _ -> [] in
+      case opened of
+        [] -> task-trace context env scopes consuming body
+        regions ->
+          let inside = case body of
+                CLambda _ lam-ty p inner ->
+                  let penv = task-pattern-env p [] False (transfer-parameter lam-ty) env in
+                  task-trace (transfer/bind-parameter context lam-ty p) penv (regions <> scopes) True inner
+                _ -> task-trace context env (regions <> scopes) True body
+              escaped = any (\reg -> task-region-present reg (inside.trace-regions)) regions
+              escape = require-task (not escaped) sp "region escape: a value or closure captures a scoped region handle"
+          in TaskTrace (first-task-error (inside.trace-error) escape) (inside.trace-regions) (inside.trace-shared)
     CLambda sp ty p body -> let free = task-free (task-pattern-ids p) body in
       let inside = task-trace (transfer/bind-parameter context ty p) (task-pattern-env p [] False (transfer-parameter ty) env) scopes True body in
       let escape = require-task (task-free-scopes env free) sp "region escape: a closure captures a value from a structured scope" in
@@ -1184,9 +1176,10 @@ task-code-present context term =
   CRecursiveValues sp ty region members body -> True
   CSpawn sp ty token callback -> True
   CJoin sp ty token handles -> True
+  CPolyIntro sp (UForall qs _) ids body -> any (\q -> kind-equal ((q: Quant).kind) KRegion) (quants-list qs) || task-code-present context body
   CPrimitive sp ty op args -> has op ["copy-out", "thunk-force", "thunk-delay"] || task-code-present context args
-  CUse sp ty (GlobalSymbol name) role actuals -> arena-escape-primitive name || task-reference-forwarder context term || any-term-child (task-code-present context) term
-  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> arena-escape-primitive name || task-reference-forwarder context term || any-term-child (task-code-present context) term
+  CUse sp ty (GlobalSymbol name) role actuals -> task-reference-forwarder context term || any-term-child (task-code-present context) term
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> task-reference-forwarder context term || any-term-child (task-code-present context) term
   other -> any-term-child (task-code-present context) term)
 task-transfer-patterns: UType -> list/List CorePattern -> list/List Nat
 task-transfer-patterns function patterns = case patterns of

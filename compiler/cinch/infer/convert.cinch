@@ -882,8 +882,9 @@ has-convert-decl-lint decl-key pfx code ds =
 emit-convert-lint: Bool -> String -> list/List Decl -> String -> String -> Span -> String -> (list/List (String, String), Store) -> (list/List (String, String), Store)
 emit-convert-lint is-jpl home ds lint-code decl-key sp msg (warns, st) =
   let owner-mod = if decl-key == "" then home else def-owner-mod home decl-key
-      allowed = has-convert-mod-lint owner-mod home "mod-allow:" lint-code ds
-            || has-convert-decl-lint decl-key "allow:" lint-code ds
+      decl-warned = has-convert-decl-lint decl-key "warn:" lint-code ds
+      allowed = has-convert-decl-lint decl-key "allow:" lint-code ds
+            || (bool/not decl-warned && has-convert-mod-lint owner-mod home "mod-allow:" lint-code ds)
   in if allowed then (warns, st)
      else
        let denied = has-convert-mod-lint owner-mod home "mod-deny:" lint-code ds
