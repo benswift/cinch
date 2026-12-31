@@ -214,8 +214,8 @@ slot env term = case term of
   other -> case spec-unwind-apply term [] of
     (head, args) -> helper-result (env.assumptions) (env.origins) head args
 
-extend: Evidence -> CorePattern -> list/List (Nat, Bool) -> Option SpecScrutSlot -> Evidence
-extend env pat base result =
+extend-evidence: Evidence -> CorePattern -> list/List (Nat, Bool) -> Option SpecScrutSlot -> Evidence
+extend-evidence env pat base result =
   let locals = spec-remember pat base (env.origins)
       next = case result of
         None -> locals
@@ -249,7 +249,7 @@ result-arms: Evidence -> list/List (Nat, Bool) -> Option SpecScrutSlot -> CoreTe
 result-arms env base result arms = case arms of
   CAlternativesEnd _ -> Some SpecNullary
   CAlternative _ pat body rest ->
-    common-result (result-facts (extend env pat base result) body) (result-arms env base result rest)
+    common-result (result-facts (extend-evidence env pat base result) body) (result-arms env base result rest)
   other -> None
 
 -- Each strict fact implies a weak one. The meet always keeps the order

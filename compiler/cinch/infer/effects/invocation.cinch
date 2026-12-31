@@ -26,7 +26,7 @@ data Target
   | Binding: String -> Target
   | Formal: Nat -> (List String -> (Bool, String)) -> Target
 
-data Query = {
+data InvocationQuery = {
   rules: HashMap String Json,
   defs: HashMap String CoreDefinition,
   active: List String,
@@ -66,7 +66,7 @@ bind pats shapes = case (pats, shapes) of
 
 -- A zero-argument definition may do work even if its result is a
 -- function. Only defer a known lambda or a reference with a value binder.
-delayed: Query -> CoreTerm -> Bool
+delayed: InvocationQuery -> CoreTerm -> Bool
 delayed q value = case unwrap-app value of
   (CLambda _ _ _ _, []) -> True
   (CLocal _ _ _ _ _, []) -> True
@@ -115,13 +115,13 @@ immediate task = case task of
 -- Try each feasible clause. A missing binder or an arity mismatch is
 -- not evidence that the actual argument can be discarded.
 #[diverges]
-needs: Query -> List (Nat, String) -> CoreTerm -> Bool
+needs: InvocationQuery -> List (Nat, String) -> CoreTerm -> Bool
 needs q env term =
   let visit = needs q env in
   case term of
     CLet _ _ id _ _ rhs body ->
       let next = (id, shape env rhs) : env in
-      needs q next body || (visit rhs && (not (delayed q rhs) || needs (Query q.rules q.defs q.active q.fallback (Formal id (specialize q env rhs))) next body))
+      needs q next body || (visit rhs && (not (delayed q rhs) || needs (InvocationQuery q.rules q.defs q.active q.fallback (Formal id (specialize q env rhs))) next body))
     CCase _ _ value arms -> visit value || alternatives q env (shape env value) arms
     CIf _ _ test yes no ->
       visit test || (case shape env test of
@@ -140,7 +140,7 @@ needs q env term =
     CApplyEff _ _ _ _ _ -> query-call q env term
     _ -> matches q.target term || any-runtime-child visit term
 
-alternatives: Query -> List (Nat, String) -> String -> CoreTerm -> Bool
+alternatives: InvocationQuery -> List (Nat, String) -> String -> CoreTerm -> Bool
 alternatives q env evidence arms = case arms of
   CAlternativesEnd _ -> False
   CAlternative _ pat body rest ->
@@ -151,7 +151,7 @@ alternatives q env evidence arms = case arms of
       _ -> needs q env body || tail
   _ -> True
 
-query-call: Query -> List (Nat, String) -> CoreTerm -> Bool
+query-call: InvocationQuery -> List (Nat, String) -> CoreTerm -> Bool
 query-call q env term = case unwrap-app term of
   (head, args) ->
     let facts = list/map (shape env) args
@@ -163,14 +163,14 @@ query-call q env term = case unwrap-app term of
     in (called && not (finite-steps q.defs head args)) || (if checked-fold q env head args then arguments q env head args facts 1 (list/drop 1 args)
       else arguments q env head args facts 0 args)
 
-arguments: Query -> List (Nat, String) -> CoreTerm -> List CoreTerm -> List String -> Nat -> List CoreTerm -> Bool
+arguments: InvocationQuery -> List (Nat, String) -> CoreTerm -> List CoreTerm -> List String -> Nat -> List CoreTerm -> Bool
 arguments q env head all-args facts position args = case args of
   [] -> False
   arg : rest ->
     (needs q env arg && (not (delayed q arg) || consumes q env head all-args position facts))
       || arguments q env head all-args facts (position + 1) rest
 
-consumes: Query -> List (Nat, String) -> CoreTerm -> List CoreTerm -> Nat -> List String -> Bool
+consumes: InvocationQuery -> List (Nat, String) -> CoreTerm -> List CoreTerm -> Nat -> List String -> Bool
 consumes q env head all-args position facts =
   let apply = \i tags -> case list/nth i all-args of
         Some arg -> specialize q env arg tags
@@ -184,19 +184,19 @@ consumes q env head all-args position facts =
 
 -- Peel only the supplied binders. A sibling argument may determine
 -- whether the callback can run, whichever binder comes first.
-lambda-consumes: Query -> List (Nat, String) -> Nat -> List String -> (List String -> (Bool, String)) -> CoreTerm -> Option Nat -> Bool
+lambda-consumes: InvocationQuery -> List (Nat, String) -> Nat -> List String -> (List String -> (Bool, String)) -> CoreTerm -> Option Nat -> Bool
 lambda-consumes q env pos tags apply term selected = case (term, tags) of
   (CLambda _ _ (CPVar _ _ id _) body, tag : rest) ->
     lambda-consumes q ((id, tag) : env) (if pos == 0 then 0 else pos - 1) rest apply body (if selected == None && pos == 0 then Some id else selected)
   (CLambda _ _ (CPWild _ _) body, _ : rest) ->
     if selected == None && pos == 0 then False else lambda-consumes q env (if pos == 0 then 0 else pos - 1) rest apply body selected
   _ -> case selected of
-    Some id -> needs (Query q.rules q.defs q.active q.fallback (Formal id apply)) env term
+    Some id -> needs (InvocationQuery q.rules q.defs q.active q.fallback (Formal id apply)) env term
     None -> True
 
 -- Call through the original closure environment. A normal return fact
 -- may constrain another application, but cannot cover a discarded call.
-specialize: Query -> List (Nat, String) -> CoreTerm -> List String -> (Bool, String)
+specialize: InvocationQuery -> List (Nat, String) -> CoreTerm -> List String -> (Bool, String)
 specialize q env value tags = case (value, tags) of
   (CLambda _ _ (CPVar _ _ id _) body, tag : rest) -> lambda-result q ((id, tag) : env) body rest
   (CLambda _ _ (CPWild _ _) body, _ : rest) -> lambda-result q env body rest
@@ -214,19 +214,19 @@ specialize q env value tags = case (value, tags) of
       _ -> (matches q.target value, "")
     None -> (needs q env value, "")
 
-lambda-result: Query -> List (Nat, String) -> CoreTerm -> List String -> (Bool, String)
+lambda-result: InvocationQuery -> List (Nat, String) -> CoreTerm -> List String -> (Bool, String)
 lambda-result q env body tags = case tags of
   [] -> (needs q env body, result-case env body)
   _ -> case body of
     CLambda _ _ _ _ -> specialize q env body tags
     _ -> (needs q env body, "")
 
-demand-in: Query -> CoreDefinition -> Nat -> List String -> (List String -> (Bool, String)) -> Bool
+demand-in: InvocationQuery -> CoreDefinition -> Nat -> List String -> (List String -> (Bool, String)) -> Bool
 demand-in q d position facts apply =
   let check = \clause -> case clause of
         CoreClause _ pats body ->
           list/length-nat pats /= list/length-nat facts || (case list/nth position pats of
-            Some (CPVar _ _ id _) -> needs (Query q.rules q.defs (d.name : q.active) False (Formal id apply)) (bind pats facts) body
+            Some (CPVar _ _ id _) -> needs (InvocationQuery q.rules q.defs (d.name : q.active) False (Formal id apply)) (bind pats facts) body
             Some (CPWild _ _) -> False
             _ -> True)
   in not q.fallback || list/elem d.name q.active || list/is-empty d.clauses || list/any check d.clauses
@@ -250,7 +250,7 @@ immediate-return env body = case body of
 invoked: HashMap String Json -> HashMap String CoreDefinition -> CoreDefinition -> String -> Bool
 invoked rules defs d target =
   list/any (\clause -> case clause of
-    CoreClause _ _ body -> needs (Query rules defs [d.name] True (Binding target)) [] body) d.clauses
+    CoreClause _ _ body -> needs (InvocationQuery rules defs [d.name] True (Binding target)) [] body) d.clauses
 
 -- Postconditions concern a result only when evaluation returns. They do
 -- not discharge evaluation of the condition, let RHS or constructor fields.
@@ -267,7 +267,7 @@ result-case env value = case value of
 -- re-establishes the accumulator fact at each step. For fold-until only
 -- a verified Halt cuts off the suffix. Strict arguments are visited by
 -- query-call even when this predicate discharges the callback obligation.
-fold-safe: Query -> List (Nat, String) -> Bool -> Nat -> Nat -> CoreTerm -> String -> CoreTerm -> Bool
+fold-safe: InvocationQuery -> List (Nat, String) -> Bool -> Nat -> Nat -> CoreTerm -> String -> CoreTerm -> Bool
 fold-safe q env until acc item body invariant xs = case xs of
   CApply _ _ (CApply _ _ head x) rest -> case spec-ctor-head-symbol head of
     Some symbol | defining-name symbol == "data/core.Cons" ->
@@ -278,7 +278,7 @@ fold-safe q env until acc item body invariant xs = case xs of
     _ -> False
   _ -> shape env xs == "data/core.Nil"
 
-checked-fold: Query -> List (Nat, String) -> CoreTerm -> List CoreTerm -> Bool
+checked-fold: InvocationQuery -> List (Nat, String) -> CoreTerm -> List CoreTerm -> Bool
 checked-fold q env head args = case args of
   [CLambda _ _ (CPVar _ _ acc _) (CLambda _ _ (CPVar _ _ item _) body), seed, xs] ->
     let prove = \until -> fold-safe q env until acc item body (shape env seed) xs in
