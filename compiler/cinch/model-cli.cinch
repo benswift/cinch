@@ -172,7 +172,6 @@ try-load-first-interfaces candidates = case candidates of
     Ok loaded -> loaded
     Err _ -> try-load-first-interfaces rest
 
-#[diverges]
 ancestor-base-candidates: String -> Nat -> list/List String -> list/List String
 ancestor-base-candidates dir depth acc =
   if depth == 0 then reverse acc

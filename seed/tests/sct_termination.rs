@@ -200,3 +200,22 @@ fn explicit_mutual_descent() {
     refuses_all("one failure", &cycle(&[3]), &["decreases", "step3"]);
     refuses_all("several failures", &cycle(&[0, 7, 10]), &["decreases", "step0"]);
 }
+
+#[test]
+fn structural_evidence_belongs_to_the_selected_branch_and_parameter() {
+    check_sources(
+        common::cinch_corpus::source("sct_termination", "fold_elements"),
+        "sct-test.cinch",
+    )
+    .expect("a left fold visits children in its second callback argument");
+    refuses(
+        "fold accumulator can be the parent",
+        common::cinch_corpus::source("sct_termination", "fold_accumulator"),
+        "terminat",
+    );
+    refuses(
+        "a guarded zero can fall through",
+        common::cinch_corpus::source("sct_termination", "guarded_zero_fallthrough"),
+        "decreases",
+    );
+}

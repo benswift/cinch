@@ -1423,7 +1423,6 @@ lss-collect-all-state-vals st defs sid limit acc =
     let acc1 = case hash-map/lookup sid (st.ctor-fields) of Some fvals -> fvals <> acc; None -> acc in
     lss-collect-all-state-vals st defs (sid + 1) limit acc1
 
-#[diverges]
 lss-init-sid-dnames: LssState -> HashMap String LssCtorOwner -> Nat -> Nat -> HashMap Nat Nat -> HashMap Nat String -> Option (HashMap Nat String)
 lss-init-sid-dnames st ctor-owners idx limit sids acc =
   if idx >= limit then Some acc

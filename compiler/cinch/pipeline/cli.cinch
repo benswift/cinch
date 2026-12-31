@@ -16,7 +16,7 @@ import cinch/partial-eval/worker-proof (proof-document, replay-document)
 import cinch/driver (link-and-report, link-only-and-report)
 import cinch/elaboration (
   elaboration-class-context, elaboration-core, elaboration-instances, elaboration-proof-todos,
-  elaboration-redundant-diverges, elaboration-redundant-patterns, elaboration-repr-sites
+  elaboration-redundant-patterns, elaboration-repr-sites
 )
 import cinch/elaboration (CheckedProgram, SpeculativeLowerInputs, with-generated)
 import cinch/epoch (compiler-epoch)
@@ -140,7 +140,7 @@ export compile-source-with-object, compile-source-with-object-interfaces,
 export declares-signature, dense-bodies-document, effective-inlining, emit-admitted-object-client
 export emit-admitted-object-client-tuned, emit-object-client, emit-object-client-tuned
 export emit-object-client-using, emit-object-client-using-tuned, emit-proof-todo-warnings,
-  emit-redundant-diverges-warnings, emit-redundant-pattern-warnings
+  emit-redundant-pattern-warnings
 export emit-source-interfaces-tuned, emit-target-program-tuned, failure-output, finish-check
 export four-words, has-signature-overlay, ignore-artifact-outcome, incremental-target-key
 export interface-output-conflict, interface-output-path, invalidate-interface-package,
@@ -911,8 +911,7 @@ after-object-client-hashed-tuned tuning profile inlining debug reclaim publish a
 after-object-client-hashed-tuned-with-view: CompileTuning -> TargetProfile -> Bool -> Bool -> Bool -> Bool -> Bool -> list/List LoadedInterface -> RuntimeObject -> Program -> (Program -> Result String CheckedProgram) -> CheckedProgram -> String -> Result String (list/List (String, String, Json)) -> Path -> [IO] Int
 after-object-client-hashed-tuned-with-view tuning profile inlining debug reclaim publish save-build admitted provider view recheck checked entry exported ir =
   let emit-ir = \c -> emit-target-program-tuned tuning profile inlining debug reclaim c (Some provider) in
-  case emit-redundant-diverges-warnings (elaboration-redundant-diverges (checked.elaboration)) of
-    _ -> case emit-redundant-pattern-warnings (elaboration-redundant-patterns (checked.elaboration)) of
+  case emit-redundant-pattern-warnings (elaboration-redundant-patterns (checked.elaboration)) of
       _ ->
         (case write-proof-cache-entries profile (checked-proof-cache-entries checked) of
         _ ->
@@ -1413,12 +1412,6 @@ emit-proof-todo-warnings items = case items of
   (_, entry) : rest -> case ioWrite (to-bytes ("warning: unfinished proof (`by todo`): " <> entry <> " (assumed, not proved)\n")) of
     _ -> emit-proof-todo-warnings rest
 
-emit-redundant-diverges-warnings: list/List (String, String) -> [IO] Unit
-emit-redundant-diverges-warnings items = case items of
-  [] -> ()
-  (_, entry) : rest -> case ioWrite (to-bytes ("warning: " <> entry <> "\n")) of
-    _ -> emit-redundant-diverges-warnings rest
-
 emit-redundant-pattern-warnings: list/List (String, String) -> [IO] Unit
 emit-redundant-pattern-warnings items = case items of
   [] -> ()
@@ -1547,8 +1540,7 @@ emit-core-summary stage profile src prog =
 after-check-tuned: CompileTuning -> TargetProfile -> Bool -> Bool -> PipelineMode -> Bytes -> Result (list/List Diagnostic) CheckedProgram -> Path -> Path -> Path -> [IO] Int
 after-check-tuned tuning profile inlining reclaim mode src result ir exe report = case result of
   Ok prog ->
-    case emit-redundant-diverges-warnings (elaboration-redundant-diverges (prog.elaboration)) of
-      _ -> case emit-redundant-pattern-warnings (elaboration-redundant-patterns (prog.elaboration)) of
+    case emit-redundant-pattern-warnings (elaboration-redundant-patterns (prog.elaboration)) of
         _ ->
           (case mode of
           TypesOnly -> finish-check ir
@@ -1652,7 +1644,6 @@ compile-project-object-ir-tuned tuning inlining reclaim selection manifest objec
                       [] -> case check-object-client-tuned tuning profile src view checked of
                         Err msg -> write-failure ir msg pipeline-check-refused
                         Ok prog -> do
-                          _ <- emit-redundant-diverges-warnings (elaboration-redundant-diverges (prog.elaboration))
                           _ <- emit-redundant-pattern-warnings (elaboration-redundant-patterns (prog.elaboration))
                           write-runtime-module ir (emit-target-program-tuned tuning profile (effective-inlining tuning inlining) False reclaim prog (Some provider))
       _ <- arena-leave arena
@@ -1676,7 +1667,6 @@ compile-object-lss-stats-tuned tuning inlining debug reclaim selection mode mani
             in case checked-object-bytes profile (\name bytes -> parse-for-tuning tuning name bytes headers) (\bytes program -> check-object-client-tuned tuning profile bytes program checked) source src of
               Err (message, code) -> write-failure ir message code
               Ok (view, prog) -> do
-                _ <- emit-redundant-diverges-warnings (elaboration-redundant-diverges (prog.elaboration))
                 _ <- emit-redundant-pattern-warnings (elaboration-redundant-patterns (prog.elaboration))
                 write-runtime-module-with-stats ir (emit-specialized-client tuning (Some provider) view (\next-view -> check-object-client-tuned tuning profile src next-view checked) (\c -> emit-runtime-program-for-profile-tuned-with-stats tuning profile (effective-inlining tuning inlining) debug reclaim c (Some provider)) prog)
       _ <- arena-leave arena

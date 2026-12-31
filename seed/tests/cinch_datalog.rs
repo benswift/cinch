@@ -16,7 +16,7 @@
 mod common;
 
 use common::cinch_corpus::{fill, source};
-use common::source_frontend::{check_sources, emit_ir, run_source};
+use common::source_frontend::{check_sources, emit_ir, emit_optimized_ir, run_source};
 
 fn assert_runs_zero(case: &str) {
     let src = source("cinch_datalog", case);
@@ -125,7 +125,9 @@ fn rodata_static_tables_and_xidt_csr_hash_index_emission() {
     assert_runs_zero("rodata_csr_lookup");
 
     let src = source("cinch_datalog", "rodata_csr_lookup");
-    let ir = emit_ir(&src).expect("emit LLVM IR for rodata_csr_lookup");
+    // Inspect the same specialized representations used by executable builds.
+    // The seed's raw Core still has unresolved polymorphic layout markers.
+    let ir = emit_optimized_ir(&src).expect("emit LLVM IR for rodata_csr_lookup");
 
     // 1. Precomputed `XIDT` (`\58\49\44\54` in LLVM hex-escaped byte array constants)
     //    open-addressed CSR hash-index slabs must live in `private unnamed_addr constant` `.rodata`.
@@ -346,7 +348,7 @@ fn total_table_over_finite_keys_exhaustiveness_conflicts_and_rodata_lowering() {
     assert_refused_with("total_table_conflict", "E-TABLE-KEY-CONFLICT");
 
     let src = source("cinch_datalog", "total_table_finite");
-    let ir = emit_ir(&src).expect("emit LLVM IR for total_table_finite");
+    let ir = emit_optimized_ir(&src).expect("emit LLVM IR for total_table_finite");
     assert!(
         ir.contains("roarr") && ir.contains("private unnamed_addr constant"),
         "expected static `.rodata` dense row array for `TotalTable` in LLVM IR"
@@ -375,7 +377,7 @@ fn union_find_equivalence_relations_and_rodata_csr_rep_lookup() {
     assert_runs_zero("equiv_union_find");
 
     let src = source("cinch_datalog", "equiv_union_find");
-    let ir = emit_ir(&src).expect("emit LLVM IR for equiv_union_find");
+    let ir = emit_optimized_ir(&src).expect("emit LLVM IR for equiv_union_find");
     assert!(
         (ir.contains("\\58\\49\\44\\54") || ir.contains("XIDT"))
             && ir.contains("roarr")
@@ -391,7 +393,7 @@ fn composite_two_column_rodata_csr_indexes_and_meta_foreign_key() {
     assert_refused_with("foreign_key_dangling", "E-FK-USER");
 
     let src = source("cinch_datalog", "composite_csr_lookup");
-    let ir = emit_ir(&src).expect("emit LLVM IR for composite_csr_lookup");
+    let ir = emit_optimized_ir(&src).expect("emit LLVM IR for composite_csr_lookup");
     if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
         let first = "rel.one$2dby$2dindex2$2dpair";
         let all = "rel.by$2dindex2$2dpair";
@@ -410,6 +412,8 @@ fn composite_two_column_rodata_csr_indexes_and_meta_foreign_key() {
 #[test]
 fn sealed_table_surface_hides_constructors_and_raw_probes() {
     assert_refused_with("sealed_surface_refused", "MkTable");
+    assert_refused_with("sealed_index_bytes", "MkTable");
+    assert_refused_with("sealed_total_index_bytes", "MkTotalTable");
     assert_refused_with("sealed_probe_refused", "probe-csr");
 }
 
@@ -526,4 +530,22 @@ fn metamorphic_index_preserves_field_associations_and_row_order() {
     assert_eq!(original, probe("key", "7", "ticket", "17", "entries", 17));
     // Changing the key of the first row makes the last row the first hit.
     assert_ne!(original, probe("key", "9", "ticket", "17", "row", 31));
+}
+
+#[test]
+fn runtime_convergence_in_the_last_round_still_returns_the_minimum() {
+    // Includes the last round, which establishes that the cell no longer changes.
+    assert_runs_zero("runtime_convergence_at_limit");
+}
+
+#[test]
+fn runtime_exhaustion_cannot_publish_an_unstable_minimum() {
+    // At 65536 rounds the stored minimum is 2. Returning it would exit 2.
+    let src = source("cinch_datalog", "runtime_convergence");
+    common::source_frontend::expect_source_object_exit(
+        &src,
+        &[],
+        73,
+        "cinch: exhausted: query iterations (E-QUERY-CONVERGENCE)",
+    ).unwrap();
 }

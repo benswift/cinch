@@ -444,7 +444,6 @@ scan-has-top-assign cs depth in-str = case cs of
         _ -> scan-has-top-assign rest depth False
     else scan-has-top-assign rest depth False
 
-#[diverges]
 subst-default-placeholder: Expr -> Expr -> Expr
 subst-default-placeholder def-e expr = case expr of
   EVar _ "__cinch_attr_def__" -> def-e
@@ -866,7 +865,6 @@ nonzero-h h = if eq-u64 h 0 then 1 else h
 fnv64-step-byte: U64 -> U8 -> U64
 fnv64-step-byte h b = wrapping-mul-u64 (bit-xor-u64 h (u8-to-u64 b)) fnv64-prime
 
-#[diverges]
 hash-bytes-loop: Bytes -> Nat -> U64 -> U64
 hash-bytes-loop bs idx h =
   if idx < bytes/len bs then
@@ -877,7 +875,6 @@ hash-bytes-loop bs idx h =
 hash-str-fnv: String -> U64
 hash-str-fnv s = hash-bytes-loop (string/to-bytes s) 0 fnv64-offset
 
-#[diverges]
 hash-u64-le: U64 -> Nat -> U64 -> U64
 hash-u64-le w rem h =
   if rem == 0 then nonzero-h h
@@ -997,7 +994,6 @@ collect-mod-recs mname ds schemas = case ds of
   _ : rest -> collect-mod-recs mname rest schemas
 
 -- Reify a converged `MetaVal` into a closed constant Cinch `Expr` (`None` if compile-time-only AST).
-#[diverges]
 reify-meta-val: Span -> Option TypeExpr -> MetaVal -> Option Expr
 reify-meta-val sp hint-ty v = case v of
   MVUnit -> Some (EUnit sp)
@@ -1055,7 +1051,6 @@ reify-meta-val sp hint-ty v = case v of
       None -> None
   _ -> None
 
-#[diverges]
 reify-meta-list: Span -> Option TypeExpr -> List MetaVal -> Option (List Expr)
 reify-meta-list sp el-ty xs = case xs of
   [] -> Some []
@@ -1063,7 +1058,6 @@ reify-meta-list sp el-ty xs = case xs of
     (Some e1, Some er) -> Some (e1 : er)
     _ -> None
 
-#[diverges]
 reify-meta-tuple: Span -> List (Option TypeExpr) -> List MetaVal -> Option (List Expr)
 reify-meta-tuple sp tys xs = case xs of
   [] -> Some []
@@ -1073,7 +1067,6 @@ reify-meta-tuple sp tys xs = case xs of
       (Some e1, Some er) -> Some (e1 : er)
       _ -> None
 
-#[diverges]
 reify-record-fields: Span -> List (String, MetaVal) -> Option Expr
 reify-record-fields sp fs = case fs of
   [] -> Some (EArgsEnd sp)
@@ -1279,7 +1272,6 @@ build-rel-table-summaries mod-scopes all-sites inserts specs tables store =
         samples = map meta-val-render (take 4 vals)
     in RelTableSummary td.td-mod td.td-name td.td-key td.td-span (table-kind-display td.td-kind) rcount icount idx-lbls samples) tables
 
-#[diverges]
 collect-reachable-meta-nodes: Nat -> List RelEdge -> List String -> List String -> List String
 collect-reachable-meta-nodes fuel edges frontier visited =
   if fuel == 0 then visited
@@ -1289,7 +1281,7 @@ collect-reachable-meta-nodes fuel edges frontier visited =
       if elem n visited then collect-reachable-meta-nodes fuel edges rest visited
       else
         let deps = map (\e -> e.edge-dest) (filter (\e -> e.edge-from == n) edges)
-        in collect-reachable-meta-nodes (saturating-sub fuel 1) edges (deps <> rest) (n : visited)
+        in collect-reachable-meta-nodes (fuel - 1) edges (deps <> rest) (n : visited)
 
 run-rel-pipeline-with-report:
   MetaFnEnv ->
@@ -1426,14 +1418,18 @@ execute requested initial is-late-lint parse-insts prog store0 =
           TblCloseTotal _ e -> make "table/close-total" e
           TblEquivFromPairs e -> make "table/equiv-from-pairs" e
           _ -> None) tables
-      projection-edges = concat-map (\td -> case td.td-kind of
+      projection-edges = map (\td -> case td.td-kind of
         TblCloseTotal proj _ -> dependencies td.td-key "table/close-total" (elaborate (scope-for td.td-mod []) None proj)
-        _ -> []) tables
-      ins-edges = concat-map (\item -> dependencies item.target item.via item.program) (inserts <> sources)
-      rule-edges = concat-map (\lr ->
+        _ -> Ok []) tables
+      ins-edges = map (\item -> dependencies item.target item.via item.program) (inserts <> sources)
+      rule-edges = map (\lr ->
         dependencies lr.lri-head "meta rule" (elaborate (scope-for lr.lri-mod []) None lr.lri-body)) legacy-rules
-      q-edges = concat-map (\q -> dependencies q.qd-key "query" q.qd-program) qdefs
-      all-edges = ins-edges <> projection-edges <> rule-edges <> q-edges
+      q-analyses = map (\q -> dependencies q.qd-key "query" q.qd-program) qdefs
+      analyses = ins-edges <> projection-edges <> rule-edges <> q-analyses
+      dependency-errors = filter-map (\result -> case result of Err d -> Some d; Ok _ -> None) analyses
+      edges-of = \result -> case result of Ok edges -> edges; Err _ -> []
+      q-edges = concat-map edges-of q-analyses
+      all-edges = concat-map edges-of (ins-edges <> projection-edges <> rule-edges) <> q-edges
       meta-roots =
         map (\td -> td.td-key) tables
           <> map (\lr -> lr.lri-head) legacy-rules
@@ -1441,7 +1437,9 @@ execute requested initial is-late-lint parse-insts prog store0 =
       all-nodes = meta-roots <> q-keys
       sccs = stratify-graph all-nodes all-edges
       meta-only-sccs = filter (\scc -> any (\n -> not (elem n q-keys)) scc.scc-nodes) sccs
-      meta-strat-errs = check-stratification "E-META-STRATIFY" meta-only-sccs all-edges
+      meta-strat-errs = case dependency-errors of
+        [] -> check-stratification "E-META-STRATIFY" meta-only-sccs all-edges
+        _ -> dependency-errors
       reachable-meta = collect-reachable-meta-nodes (length-nat all-nodes + length-nat all-edges + 4) all-edges meta-roots []
       active-sccs = filter (\scc -> any (\n -> elem n reachable-meta) scc.scc-nodes) sccs
       solve = \nodes st pv -> run-scc-fixpoint ir/round-limit evaluator ms parse-insts nodes tables inserts sources legacy-rules qdefs st pv

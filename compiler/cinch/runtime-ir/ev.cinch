@@ -27,6 +27,7 @@ import cinch/runtime-ir/alloc (
   concrete-ctor-descriptor, demand-worker, fresh-scoped, fuse-scoped-call, materialize-value-ptr,
   request-demand, store-typed-slots, trace-site
 )
+import cinch/runtime-ir/bytes-escape (try-share-binding)
 import cinch/runtime-ir/array (
   capture-pairs, capture-types, capture-values, ev-apply-words, ev-unpack-args, pattern-types,
   program-consumed-params, rec-needs-closure, take-types, value-param-llvms, value-sret-info
@@ -519,9 +520,15 @@ eval-let-body-live-inner hooks definitions locals w id ty value is-uniq body =
            case (eval-let-body-u hooks) definitions locals w id ty value is-uniq rhs2 of
             (ready, val2) -> (eval-let-body-u hooks) definitions locals ready id2 ty2 val2 uniq2 body2)
         Some (sp2, id2, ty2, rhs2, body2) | id2 /= id && not (term-uses-id id rhs2) && term-uses-id id body2 && can-move-across-lets definitions locals w id ty value body2 ->
-          (let uniq2 = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs2 in
-           case hooks.hook-expr definitions locals w rhs2 of
-            (ready, val2) -> (eval-let-body-u hooks) definitions ((MovedLocal id ty value) : locals) ready id2 ty2 val2 uniq2 body2)
+          -- Moving the first binding past the second bypasses emit-let.
+          -- A shared second initializer cannot inherit allocation uniqueness.
+          let moved = (MovedLocal id ty value) : locals in
+          case (try-share-binding hooks) definitions locals w id2 rhs2 body2 of
+            Some (ready, val2) -> (eval-let-body-u hooks) definitions moved ready id2 ty2 val2 False body2
+            None ->
+              let uniq2 = term-is-unique-alloc (program-returns-unique (w.context.info)) [] rhs2 in
+              case hooks.hook-expr definitions locals w rhs2 of
+                (ready, val2) -> (eval-let-body-u hooks) definitions moved ready id2 ty2 val2 uniq2 body2
         other -> case ubody of
           CCase sp2 cty scrut alts | (case unwrap-let-var scrut of Some sid -> sid == id; None -> False) && not (term-uses-id id alts) ->
             hooks.hook-case-value-mode-u definitions locals w ty value True is-uniq alts
@@ -827,6 +834,12 @@ borrowed-alias-ok w id alias-word body =
 
 emit-let: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 emit-let hooks definitions locals w sp id ty rhs body =
+  case (try-share-binding hooks) definitions locals w id rhs body of
+    Some (ready, value) -> (eval-let-body-live hooks) definitions locals ready id ty value False body
+    None -> (ordinary-let hooks) definitions locals w sp id ty rhs body
+
+ordinary-let: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
+ordinary-let hooks definitions locals w sp id ty rhs body =
   if ev-in-ev-function locals && term-can-yield rhs && not (contained-handler rhs) then
     (ev-let-yielding False hooks) definitions locals w sp id ty rhs body
   else if not (term-uses-id id body) then

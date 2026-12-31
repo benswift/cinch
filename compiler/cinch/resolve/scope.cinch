@@ -455,7 +455,7 @@ index-import-edges available source-names ordinal declarations count edges = cas
 #[diverges]
 order-ready-modules: Array Module -> HashMap Nat Nat -> HashMap String (list/List Nat) -> ReadyModules -> list/List Module -> (list/List Module, list/List Module)
 order-ready-modules modules waiting edges queue ordered = case queue of
-  ReadyEnd -> (reverse ordered, waiting-modules modules waiting 0)
+  ReadyEnd -> (reverse ordered, waiting-modules modules waiting (array/length modules) [])
   ReadyNode rank ordinal m left right ->
     let home = m.name
         rest = merge-ready left right
@@ -472,13 +472,19 @@ release-importers modules dependents waiting queue = case dependents of
       None -> release-importers modules rest waiting queue)
     Some count | count > 1 -> release-importers modules rest (hash-map/insert ordinal (count - 1) waiting) queue
     other -> release-importers modules rest waiting queue
-#[diverges]
-waiting-modules: Array Module -> HashMap Nat Nat -> Nat -> list/List Module
-waiting-modules modules waiting ordinal = case array/get modules ordinal of
-  None -> []
-  Some m -> case hash-map/lookup ordinal waiting of
-    Some count | count > 0 -> m : (waiting-modules modules waiting (ordinal + 1))
-    other -> waiting-modules modules waiting (ordinal + 1)
+
+-- Scan backwards so prepending preserves the original module order and
+-- even a long cycle needs no stack of pending list constructors.
+waiting-modules: Array Module -> HashMap Nat Nat -> Nat -> list/List Module -> list/List Module
+waiting-modules modules waiting end acc =
+  if end == 0 then acc else
+  let ordinal = end - 1
+      next = case hash-map/lookup ordinal waiting of
+        Some count | count > 0 -> case array/get modules ordinal of
+          Some m -> m : acc
+          None -> acc
+        other -> acc
+  in waiting-modules modules waiting ordinal next
 
 json-field: String -> Json -> Json
 json-field wanted doc = case doc of

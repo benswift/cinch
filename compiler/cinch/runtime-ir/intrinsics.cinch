@@ -101,7 +101,6 @@ builtin-arguments name values = builtin-arguments-by-class (builtin-classes name
 bytes-borrowable-builtin: String -> Bool
 bytes-borrowable-builtin name = fast-bytes-builtin name || name == "cinch.runtime.bytesLen" || name == "cinch.runtime.bytesGet"
 
-#[diverges]
 false-flags: Nat -> list/List Bool
 false-flags n = if n == 0 then [] else False : false-flags (n - 1)
 

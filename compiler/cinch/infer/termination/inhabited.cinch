@@ -63,7 +63,6 @@ data-uninhabited datas seen name candidates = case candidates of
     else data-uninhabited datas seen name rest
 
 -- | The type a definition finally returns, under its binders and arrows.
-#[diverges]
 final-result: UType -> UType
 final-result ty = case ty of
   UUsageArrow _ arrow -> final-result arrow

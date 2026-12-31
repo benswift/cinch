@@ -312,7 +312,6 @@ desugar-multi-clause sp clauses = case clauses of
     in (map (PVar sp) vars, ECase sp scrut alts)
   [] -> ([], ast/EUnit sp)
 
-#[diverges]
 gen-arg-names: Nat -> Nat -> List String
 gen-arg-names i n =
   if i >= n then []

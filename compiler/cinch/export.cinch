@@ -55,6 +55,7 @@ import cinch/foreign (
 )
 import cinch/instance
 import cinch/interface (fnv-source-hash, iface-hash-document, iface-schema-version)
+import cinch/effect-contract (effect-section)
 import cinch/load (LoadedInterface, nominal-owner)
 import cinch/logical (specification-names)
 import cinch/mutation-wire (
@@ -880,7 +881,12 @@ export-one-task typed index interfaces produced task = case task of
                   let original = document typed (index.layouts) (index.safety-hints) context hash dependencies values types signatures instances (interface-assumptions context typed foreign-rows) foreign-rows laws in
                   let doc = case native of
                         JNull -> original
-                        other -> set-field "exports" (set-field "native_module" native (field "exports" original)) original in
+                        other ->
+                          let surface = set-field "native_module" native (field "exports" original)
+                              checked = case effect-section surface of
+                                JNull -> surface
+                                section -> set-field "effect_refinements" section surface
+                          in set-field "exports" checked original in
                   Ok (position, name, doc, interface-hash doc)
 
 collect-wave-outputs: list/List (Result String (Nat, String, Json, String)) -> list/List (String, String) -> HashMap String Nat -> HashMap String (String, Json) -> Result String (list/List (String, String), HashMap String Nat, HashMap String (String, Json))

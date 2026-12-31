@@ -88,7 +88,6 @@ nat-in-list = elem
 -- Closedness & family / family-data reachability
 -- ------------------------------------------------------------------
 
-#[diverges]
 index-has-rigid-or-meta: IndexTerm -> Bool
 index-has-rigid-or-meta term = case term of
   IRigid _ _ _ -> True

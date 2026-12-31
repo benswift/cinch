@@ -229,7 +229,7 @@ fn caller_records() {
 #[test]
 fn public_contracts() {
     let producer = source("shape_syntax", "package");
-    let doc = common::source_frontend::check_package_client(
+    let (_, doc) = common::source_frontend::check_package_document(
         producer,
         "Api",
         source("shape_syntax", "consumer"),

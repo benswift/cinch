@@ -994,7 +994,6 @@ make-multi-payloads unsigned arms = case arms of
 pow2-int: Nat -> Int
 pow2-int n = if n == 0 then 1 else 2 * pow2-int (n - 1)
 
-#[diverges]
 bits-for-span-go: Int -> Nat -> Int -> Nat
 bits-for-span-go span k bound =
   if bound > span || k >= 60 then k

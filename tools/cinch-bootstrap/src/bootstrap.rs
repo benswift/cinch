@@ -30,6 +30,7 @@ pub const PROTOCOL: i64 = 4;
 pub const RUNTIME_ABIS: &[i64] = &[5, 6, 7, 8, 9, 10];
 pub const DEFAULT_STABLE_SHARDS: usize = 24;
 pub const DEV_SHARDS: usize = 48;
+const LEGACY_TERMINATION_PIN: &str = "7237ff5e06d7a302b7eae4e3134f988bcdb3df22";
 pub const PGO_DEFAULT: bool = true;
 pub const PGO_MISMATCH_WARN_THRESHOLD: u64 = 200;
 
@@ -943,12 +944,17 @@ impl BootstrapContext {
         // Self-hosted training imports the selected provider's interfaces.
         // Its sources must come from the same revision, including on cold CI.
         // Seed training and checkout-built library artifacts use local sources.
+        let mut migration = None;
         let root = if family == "cinch" && self.library_artifact.is_none() && self.provider_hook.is_none() {
-            bootstrap_objects::provider_snapshot(self, &self.library_provider_lock()?)?
+            let pin = self.library_provider_lock()?;
+            if pin.get_str("revision") == Some(LEGACY_TERMINATION_PIN) {
+                migration = Some(self.build.join("pgo-workload"));
+            }
+            bootstrap_objects::provider_snapshot(self, &pin)?
         } else {
             self.root.clone()
         };
-        let (data, workload) = pgo::workload_source(&root)?;
+        let (data, workload) = pgo::training_sources(&root, migration.as_deref())?;
         // A shared cache must never send the trainer into another checkout.
         let manifest_id = sha256::digest(&data);
         let path = self
@@ -1562,10 +1568,28 @@ impl BootstrapContext {
         Ok(exe)
     }
 
+    // The pinned Rust compiler predates the new termination proofs. Give
+    // only that compiler the conservative declarations it still needs.
+    // Stage 1 must then check the original sources to build Stage 2.
+    // Use this same view for receipts, compilation and the status command.
+    fn stage_sources(
+        &self,
+        stage: u32,
+        selected: Option<&crate::runtime_build::RuntimeArtifactAuthority>,
+    ) -> Result<BTreeMap<String, Vec<u8>>, String> {
+        let mut files = self.compiler_sources(selected)?;
+        if stage == 1 && self.override_build_seed.is_none()
+            && self.seed_inputs()?.get_str("revision") == Some(LEGACY_TERMINATION_PIN)
+        {
+            seed_declarations(&mut files, include_str!("stage0-7237ff5e.diverges"))?;
+        }
+        Ok(files)
+    }
+
     pub fn build_next_stage(&self, stage: u32, builder: &Path) -> Result<PathBuf, String> {
         let candidate = self.runtime_provider()?;
         let selected = crate::base_artifact::selected_provider(self, &candidate.configuration, &candidate.identity)?;
-        let files = self.compiler_sources(selected.runtime_artifact())?;
+        let files = self.stage_sources(stage, selected.runtime_artifact())?;
         if stage >= 2 {
             let n_minus_1 = self.seed_stage3.is_some();
             let seed_kind = if n_minus_1 && stage == 2 {
@@ -2812,7 +2836,7 @@ impl BootstrapContext {
             } else if status == "built"
                 && stage > 0
                 && inputs.get_str("source_sha256")
-                    != Some(source_hash(&self.compiler_sources(selected.as_ref().and_then(|provider| provider.runtime_artifact()))?).as_str())
+                    != Some(source_hash(&self.stage_sources(stage, selected.as_ref().and_then(|provider| provider.runtime_artifact()))?).as_str())
             {
                 status = "stale sources".into();
             } else if status == "built"
@@ -3010,6 +3034,30 @@ fn seed_uses_bootstrap_library(manifest: &[u8]) -> Result<bool, String> {
         line == "[dependencies.cinch-bootstrap]"
             || line.split_once('=').is_some_and(|(key, _)| key.trim() == "cinch-bootstrap")
     }))
+}
+
+// Keep the migration local to the old pin. Match whole top-level
+// signatures so a similarly named helper or call cannot acquire an
+// annotation. A renamed or removed binding needs no compatibility entry.
+fn seed_declarations(files: &mut BTreeMap<String, Vec<u8>>, manifest: &str) -> Result<(), String> {
+    for row in manifest.lines() {
+        let mut fields = row.split_whitespace();
+        let Some(path) = fields.next() else { continue };
+        let Some(bytes) = files.get_mut(path) else { continue };
+        let names: BTreeSet<_> = fields.collect();
+        let source = std::str::from_utf8(bytes).map_err(|e| format!("{path}: {e}"))?;
+        let mut output = String::with_capacity(source.len());
+        for line in source.split_inclusive('\n') {
+            if line.split_once(':').is_some_and(|(name, _)| names.contains(name))
+                && !output.ends_with("#[diverges]\n")
+            {
+                output.push_str("#[diverges]\n");
+            }
+            output.push_str(line);
+        }
+        *bytes = output.into_bytes();
+    }
+    Ok(())
 }
 
 pub fn source_hash(files: &BTreeMap<String, Vec<u8>>) -> String {
@@ -4697,6 +4745,36 @@ mod telemetry_tests {
         assert_eq!(arts1.get("modules_ir_total").and_then(Json::as_u64), Some(ir_a.len() as u64));
         assert_eq!(arts1.get("modules_o_total").and_then(Json::as_u64), Some(111));
         assert_eq!(collect_stage_ir_files(&stage1), vec![ir_mods.join("A.ll")]);
+    }
+
+    #[test]
+    fn only_the_old_seed_reads_the_conservative_declarations() {
+        let mut ctx = BootstrapContext::from_env();
+        ctx.override_build_seed = None;
+        ctx.override_seed_inputs = Some(json::obj([(
+            "revision",
+            Json::Str("7237ff5e06d7a302b7eae4e3134f988bcdb3df22".into()),
+        )]));
+        let path = "cinch/core/syntax.cinch";
+        let sources = BTreeMap::from([(
+            path.to_owned(),
+            b"fold-explicit-terms-extra:\n  fold-explicit-terms:\nfold-explicit-terms:\n".to_vec(),
+        )]);
+        ctx.frozen_sources = Some(sources.clone());
+        let seed_view = ctx.stage_sources(1, None).unwrap();
+        assert_eq!(
+            seed_view[path],
+            b"fold-explicit-terms-extra:\n  fold-explicit-terms:\n#[diverges]\nfold-explicit-terms:\n"
+        );
+        assert_ne!(source_hash(&seed_view), source_hash(&sources));
+        for stage in [2, 3] {
+            assert_eq!(ctx.stage_sources(stage, None).unwrap(), sources);
+        }
+        ctx.override_build_seed = Some("custom-seed".into());
+        assert_eq!(ctx.stage_sources(1, None).unwrap(), sources);
+        ctx.override_build_seed = None;
+        ctx.override_seed_inputs = Some(json::obj([("revision", Json::Str("new".into()))]));
+        assert_eq!(ctx.stage_sources(1, None).unwrap(), sources);
     }
 
     #[test]

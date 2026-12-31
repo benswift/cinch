@@ -15,6 +15,7 @@ import data/list (Cons, List, Nil, any, concat-map, elem, filter, foldl, length-
 import data/nat
 import data/option (None, Option, Some)
 import text/scan (join)
+import data/result (Err, Ok, Result)
 
 export dependencies, dependencies-with, stratify-graph, check-stratification
 
@@ -35,9 +36,31 @@ data Flow = {
   site: Span,
 }
 
+-- A partial application and a saturated one may have the same head.
+type Call = (String, Nat)
+type ByCall a = HashMap String (HashMap Nat a)
+
+find-call: forall a. Call -> ByCall a -> Option a
+find-call key index = case key of
+  (name, arity) -> case hash-map/lookup name index of
+    Some row -> hash-map/lookup arity row
+    None -> None
+
+put-call: forall a. Call -> a -> ByCall a -> ByCall a
+put-call key value index = case key of
+  (name, arity) ->
+    let row = case hash-map/lookup name index of Some found -> found; None -> empty
+    in hash-map/insert name (hash-map/insert arity value row) index
+
 data Context = {
-  summaries: List ((String, Nat), List Flow),
+  summaries: ByCall (List Flow),
   bindings: List (String, List Flow),
+}
+
+data Rules = {
+  programs: ByCall (List ir/Program),
+  consumers: ByCall (List Call),
+  active: List Call,
 }
 
 same: Direction -> Direction -> Bool
@@ -80,16 +103,33 @@ to-edge owner via f =
         Unknown -> EdgeNeg
   in RelEdge owner f.key pol (via <> " -> " <> f.path) f.site
 
-dependencies: String -> String -> ir/Program -> List RelEdge
-dependencies owner via program = dependencies-with (\_ _ -> []) owner via program
-
-dependencies-with: (String -> Nat -> List ir/Program) -> String -> String -> ir/Program -> List RelEdge
-dependencies-with helpers owner via p =
-  let reached = discover helpers (calls p (ir/root p)) []
-      bodies = filter (\(_, ps) -> length-nat ps > 0) reached
-      summaries = settle bodies (map (\(k, _) -> (k, [])) bodies)
-      reads = flows (Context summaries []) p (ir/root p)
+read-edges: ByCall (List Flow) -> String -> String -> ir/Program -> List RelEdge
+read-edges summaries owner via p =
+  let reads = flows (Context summaries []) p (ir/root p)
   in map (to-edge owner via) (reverse (foldl include [] reads))
+
+dependencies: String -> String -> ir/Program -> List RelEdge
+dependencies = read-edges empty
+
+-- Only a read node introduces a (formal, key) identity. Instantiation
+-- selects an existing actual or capture and can change only its direction.
+-- Allow each node all four directions in every active summary. Duplicate
+-- origins and unreachable cells merely make this upper bound less tight.
+capacity: Rules -> Nat
+capacity rules =
+  let count = \n k -> case find-call k rules.programs of
+        None -> n
+        Some bodies -> foldl (\total p -> total + ir/node-count p) n bodies
+  in 4 * length-nat rules.active * foldl count 0 rules.active
+
+dependencies-with: (String -> Nat -> List ir/Program) -> String -> String -> ir/Program -> Result Diagnostic (List RelEdge)
+dependencies-with helpers owner via p =
+  let rules = discover helpers (calls p (ir/root p)) (Rules empty empty [])
+      initial = foldl (\index k -> put-call k [] index) empty rules.active
+  in case settle (capacity rules) rules rules.active initial of
+    Some summaries -> Ok (read-edges summaries owner via p)
+    None -> Err (Diagnostic "bootstrap.rel" (ir/site p (ir/root p))
+      "E-REL-CONVERGENCE: helper dependency analysis exceeded the size of its finite fact domain")
 
 -- Collect saturated helper calls once, even when many paths reach a
 -- shared definition. Partial applications cannot reuse a saturated summary.
@@ -101,35 +141,61 @@ calls p i =
     ir/Read (ir/Global key) -> (key, length-nat args) : concat-map (calls p) args
     _ -> concat-map (calls p) (ir/children p i)
 
+register-reader: Call -> ByCall (List Call) -> Call -> ByCall (List Call)
+register-reader reader index callee =
+  let prior = case find-call callee index of Some xs -> xs; None -> []
+  in if elem reader prior then index else put-call callee (reader : prior) index
+
 #[diverges]
-discover:
-  (String -> Nat -> List ir/Program) -> List (String, Nat) ->
-  List ((String, Nat), List ir/Program) -> List ((String, Nat), List ir/Program)
-discover helpers pending known = case pending of
-  [] -> known
-  k : more -> case lookup k known of
-    Some _ -> discover helpers more known
+discover: (String -> Nat -> List ir/Program) -> List Call -> Rules -> Rules
+discover helpers pending rules = case pending of
+  [] -> rules
+  k : more -> case find-call k rules.programs of
+    Some _ -> discover helpers more rules
     None ->
       let (name, arity) = k
           bodies = helpers name arity
           extra = concat-map (\p -> calls p (ir/root p)) bodies
-      in discover helpers (extra <> more) ((k, bodies) : known)
+          readers = foldl (register-reader k) rules.consumers extra
+          active = case bodies of [] -> rules.active; _ -> k : rules.active
+          next = Rules (put-call k bodies rules.programs) readers active
+      in discover helpers (extra <> more) next
 
--- Grow all reachable summaries together. Each pass reads the previous
--- approximation. At most four directions per capture or formal can be added.
-#[diverges]
-settle:
-  List ((String, Nat), List ir/Program) -> List ((String, Nat), List Flow) ->
-  List ((String, Nat), List Flow)
-settle bodies known =
-  let ctx = Context known []
-      step = \(acc, changed) (k, ps) ->
-        let prev = case lookup k known of Some fs -> fs; None -> []
-            added = concat-map (\p -> flows ctx p (ir/root p)) ps
-            next = foldl include prev added
-        in ((k, next) : acc, changed || length-nat next > length-nat prev)
-      (next, changed) = foldl step ([], False) bodies
-  in if changed then settle bodies next else next
+data Pending = {
+  keys: List Call,
+  queued: ByCall (),
+}
+
+enqueue: Pending -> Call -> Pending
+enqueue pending k = case find-call k pending.queued of
+  Some _ -> pending
+  None -> Pending (k : pending.keys) (put-call k () pending.queued)
+
+-- Apt's chaotic iteration with synchronous batches. Read the previous
+-- round throughout a batch to preserve the first witness for diagnostics.
+-- Every changed cell wakes all its readers, including itself on a cycle.
+transfer: Rules -> Context -> (ByCall (List Flow), Pending) -> Call -> (ByCall (List Flow), Pending)
+transfer rules ctx state k = case (find-call k rules.programs, find-call k ctx.summaries) of
+  (Some bodies, Some prev) ->
+    let added = concat-map (\p -> flows ctx p (ir/root p)) bodies
+        next = foldl include prev added
+    in if length-nat next == length-nat prev then state else
+      let (known, pending) = state
+          readers = case find-call k rules.consumers of Some xs -> xs; None -> []
+      in (put-call k next known, foldl enqueue pending readers)
+  other -> state
+
+-- A nonempty next batch requires a previously absent fact. Each key
+-- occurs at most once in a batch, and include preserves all old facts.
+-- Always perform the last stability check, even at exact capacity.
+settle: Nat -> Rules -> List Call -> ByCall (List Flow) -> Option (ByCall (List Flow))
+settle remaining rules batch known = case batch of
+  [] -> Some known
+  _ : _ ->
+    let (next, pending) = foldl (transfer rules (Context known [])) (known, Pending [] empty) batch
+    in case pending.keys of
+      [] -> Some next
+      keys -> if remaining == 0 then None else settle (remaining - 1) rules keys next
 
 instantiate: String -> List (List Flow) -> Flow -> List Flow
 instantiate key actuals f = case f.formal of
@@ -138,12 +204,11 @@ instantiate key actuals f = case f.formal of
     Some reads -> map (through f.direction (key <> " -> " <> f.path)) reads
     None -> []
 
-#[diverges]
 helper: Context -> String -> List (List Flow) -> List Flow
 helper ctx key actuals =
   let strict = concat-map (map (through Strict "")) actuals
       apply = \summary -> strict <> concat-map (instantiate key actuals) summary
-  in case lookup (key, length-nat actuals) ctx.summaries of
+  in case find-call (key, length-nat actuals) ctx.summaries of
     Some summary -> apply summary
     None -> concat-map (\xs -> xs) actuals
 
@@ -345,16 +410,14 @@ is-neg-pol p = case p of
   EdgePos -> False
 
 -- BFS/DFS shortest path inside `comp` from `start` to `goal` to print an exact cycle trace.
-#[diverges]
 find-scc-path: Nat -> List String -> List RelEdge -> String -> String -> List String -> Option (List (String, String, String))
 find-scc-path fuel comp edges cur goal visited =
   if fuel == 0 then None
   else if cur == goal then Some []
   else
     let out-edges = filter (\e -> e.edge-from == cur && elem e.edge-dest comp && not (elem e.edge-dest visited)) edges
-    in try-path-edges (saturating-sub fuel 1) comp edges out-edges goal (cur : visited)
+    in try-path-edges (fuel - 1) comp edges out-edges goal (cur : visited)
 
-#[diverges]
 try-path-edges: Nat -> List String -> List RelEdge -> List RelEdge -> String -> List String -> Option (List (String, String, String))
 try-path-edges fuel comp edges candidates goal visited = case candidates of
   [] -> None

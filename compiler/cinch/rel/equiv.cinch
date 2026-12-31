@@ -73,7 +73,6 @@ intern-mv-pairs rows id-map rev-elems count rev-edges = case rows of
   _ : rest ->
     intern-mv-pairs rest id-map rev-elems count rev-edges
 
-#[diverges]
 uf-init-bytes: Bytes -> Bytes -> Bytes -> U64 -> Nat -> Nat -> Unit
 uf-init-bytes parents ranks canon sentinel idx n =
   if idx < n then
@@ -83,7 +82,6 @@ uf-init-bytes parents ranks canon sentinel idx n =
     in uf-init-bytes parents ranks canon sentinel (idx + 1) n
   else ()
 
-#[diverges]
 uf-find: Bytes -> Nat -> Nat -> Nat
 uf-find parents x fuel =
   if fuel == 0 then x
@@ -109,7 +107,6 @@ uf-union parents ranks fuel u v =
             let _ = uf-write-u64 parents rv (nat-to-u64-uf ru)
             in uf-write-u64 ranks ru (wrapping-add-u64 rku 1)
 
-#[diverges]
 uf-build-canonical:
   Array MetaVal ->
   Bytes ->

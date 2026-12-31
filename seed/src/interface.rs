@@ -2644,10 +2644,18 @@ impl Iface {
             return Err(ParseError("missing key call_summary".into()));
         };
         let mut extra = BTreeMap::new();
-        for key in ["type_families", "data_families", "promoted_ctors", "data_param_kinds", "promoted_fns", "native_module", "parent_module", "type_aliases", "type_slots", "structural_aliases", "family_layout", "typed_templates", "prim_evidence", "meta_snapshots", "byte_free_units"] {
+        for key in ["type_families", "data_families", "promoted_ctors", "data_param_kinds", "promoted_fns", "native_module", "effect_refinements", "parent_module", "type_aliases", "type_slots", "structural_aliases", "family_layout", "typed_templates", "prim_evidence", "meta_snapshots", "byte_free_units"] {
             if let Some(v) = exports_obj.get(key) {
                 extra.insert(key.to_string(), v.clone());
             }
+        }
+        // A schema-10 migration intentionally drops schema-1 bodies.
+        // Validate first, then drop the proof along with its witness.
+        if crate::native_wire::effects::replay(&extra, &values).is_none() {
+            return Err(ParseError("invocation contract does not match the defining body".into()));
+        }
+        if legacy_schema10 {
+            extra.remove("effect_refinements");
         }
         if let Some(table) = extra.get_mut("native_module") {
             if legacy_schema10 {

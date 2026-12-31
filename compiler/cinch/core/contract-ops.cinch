@@ -48,6 +48,7 @@ import cinch/type/syntax (
 -- Core contract operations shared by reduction and type checking.
 import data/bool as bool
 import data/char (code)
+import cinch/literal/scale as scale
 import data/int (rem)
 import data/int as int
 import data/list (all, any, find, lookup, map)
@@ -302,9 +303,8 @@ numeric-method-for-types gamma method first second = case selected-method-functi
   Some function -> total-numeric-operation function
   None -> None
 -- A type-only caller has no selected implementation body to inspect.
-#[diverges]
 pow2-int: Int -> Int
-pow2-int n = if n <= 0 then 1 else let half = pow2-int (int/div n 2) in if rem n 2 == 0 then half * half else 2 * half * half
+pow2-int n = scale/power 2 n
 
 -- Exact comparison of finite IEEE-754 float bits against an integer bound:
 -- returns Some (-1) for <, Some 0 for ==, Some 1 for >, None for NaN/Inf.

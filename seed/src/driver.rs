@@ -11840,20 +11840,9 @@ modules = [{ path = "main.cinch" }]
 mod draft_03_m1_2c_exec_tests {
     use super::*;
 
-    fn compile_and_run_d03_with_ir(
-        src: &str,
-        c_src: Option<&str>,
-        threads_list: &[&str],
-    ) -> String {
-        let tmp = scratch_dir("d03-m12c-exec").unwrap();
-        let profile = crate::core::TargetProfile::native();
+    fn check_d03(src: &str, profile: &crate::core::TargetProfile) -> Result<crate::core::Program> {
         let core_src = crate::cinch_corpus::source("src_driver", "compile_and_run_d03_with_ir");
         let prelude_src = crate::cinch_corpus::source("src_driver", "compile_and_run_d03_with_ir_2");
-        let common_c = r#"
-#include <stdint.h>
-int64_t cinch_test_add(int64_t a, int64_t b) { return a + b; }
-int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
-"#;
         let base_fix = crate::parser::FixityTable::new();
         let core_toks = crate::layout::layout(crate::lexer::lex(core_src).unwrap()).unwrap();
         let core_parsed = crate::parser::parse_modules_with_root(
@@ -11885,15 +11874,30 @@ int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
         let mut scx = StagingCx::default();
         scx.entry_modules = vec!["Main".to_string()];
         let hashes = HashMap::new();
-        let (program, _ifaces, _report, _) = crate::check::check_program_multi_full(
+        crate::check::check_program_multi_full(
             &prelude_mods,
             &main_parsed.modules,
             &hashes,
             &scx,
             &[],
-            &profile,
+            profile,
         )
-        .expect("typecheck Draft 0.3 exec test");
+        .map(|(program, _, _, _)| program)
+    }
+
+    fn compile_and_run_d03_with_ir(
+        src: &str,
+        c_src: Option<&str>,
+        threads_list: &[&str],
+    ) -> String {
+        let tmp = scratch_dir("d03-m12c-exec").unwrap();
+        let profile = crate::core::TargetProfile::native();
+        let common_c = r#"
+#include <stdint.h>
+int64_t cinch_test_add(int64_t a, int64_t b) { return a + b; }
+int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
+"#;
+        let program = check_d03(src, &profile).expect("typecheck Draft 0.3 exec test");
 
         let (mut program, _opt) = crate::specialize::optimize(&program, &profile)
             .expect("specialize");
@@ -11987,52 +11991,24 @@ int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
 
     #[test]
     fn m1_2c_exec_run_blocking_with_cancel_and_fast_drop() {
-        let c_src = r#"
-#include <pthread.h>
-#include <stdint.h>
-
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
-static int g_cancelled = 0;
-static int64_t g_hook_calls = 0;
-
-void test_reset_cancel(void) {
-    pthread_mutex_lock(&g_mu);
-    g_cancelled = 0;
-    g_hook_calls = 0;
-    pthread_mutex_unlock(&g_mu);
-}
-
-void test_trigger_cancel(void) {
-    pthread_mutex_lock(&g_mu);
-    g_cancelled = 1;
-    g_hook_calls += 1;
-    pthread_cond_broadcast(&g_cv);
-    pthread_mutex_unlock(&g_mu);
-}
-
-int64_t test_wait_until_cancelled(void) {
-    pthread_mutex_lock(&g_mu);
-    while (!g_cancelled) {
-        pthread_cond_wait(&g_cv, &g_mu);
-    }
-    pthread_mutex_unlock(&g_mu);
-    return 99;
-}
-
-int64_t test_fast_ok(int64_t v) {
-    return v;
-}
-
-int64_t test_hook_calls(void) {
-    pthread_mutex_lock(&g_mu);
-    int64_t c = g_hook_calls;
-    pthread_mutex_unlock(&g_mu);
-    return c;
-}
-"#;
+        // A hook and an opaque foreign wait do not establish that the hook
+        // wakes the worker. Exercise the real wakeup in runtime/tests/sched.rs.
         let src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_run_blocking_with_cancel_and_fast_drop");
-        compile_and_run_d03(src, Some(c_src), &["1", "4"]);
+        let err = check_d03(src, &crate::core::TargetProfile::native())
+            .err().expect("unproved foreign wakeup");
+        assert!(err.to_string().contains("E-TASK-SHUTDOWN"), "{err}");
+
+        // Outside a cancellable scope the foreign call is allowed. Check
+        // the generated code and the unused hook's lifetime on both pools.
+        let fast = crate::cinch_corpus::source("src_driver", "blocking_fast_drop");
+        let c_src = r#"
+#include <stdint.h>
+static int64_t calls = 0;
+void test_trigger_cancel(void) { calls += 1; }
+int64_t test_hook_calls(void) { return calls; }
+int64_t test_fast_ok(int64_t v) { return v; }
+"#;
+        compile_and_run_d03(fast, Some(c_src), &["1", "4"]);
     }
 
     #[test]

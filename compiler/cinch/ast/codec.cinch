@@ -627,7 +627,6 @@ default-global-tag tag =
 
 -- The interface body is syntax, never checked Core. Decode only the
 -- portable forms and rebuild their lexical scopes before elaboration.
-#[diverges]
 default-row-names: Json -> Option (list/List String)
 default-row-names names = case names of
   JArrEnd -> Some []

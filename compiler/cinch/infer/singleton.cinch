@@ -746,7 +746,6 @@ strict-value-fields fields = case fields of
 strict-value-pure: CoreTerm -> Store -> Bool
 strict-value-pure value st = case normalize st (core-effects value) of URow UEnd -> True; other -> False
 
-#[diverges]
 evidence-has-needed: CoreEvidence -> Bool
 evidence-has-needed ev = case ev of
   CENeeded _ _ _ -> True
@@ -938,7 +937,6 @@ par-method-last: String -> String
 par-method-last text = par-method-last-bytes text (to-bytes text) 0 0 0 False
 -- The segment after the last dot, with the dot itself dropped: `b.both`
 -- gives `both`, not `.both`.
-#[diverges]
 par-method-last-bytes: String -> Bytes -> Nat -> Nat -> Nat -> Bool -> String
 par-method-last-bytes text bs idx char-idx after-dot found =
   if idx < len bs then
