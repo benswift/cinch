@@ -56,7 +56,6 @@ import text/show (int-to-string)
 
 export serve-object-worker-tuned
 
-#[repr(unboxed)]
 data LayerKey
   | LayerKey: String -> LayerKey
 

@@ -48,7 +48,7 @@ import data/list (all, any, concat-map, elem, filter, filter-map, find, foldl, m
 import data/list as list
 import data/nat (from-i64)
 import data/string (byte-length, byte-length-i64, char-at, find-byte-from, get-u8-at, slice-bytes)
-import prim/machine (eq-u8, ge-u8, le-u8, u8-to-i64, wrapping-add-i64, wrapping-sub-i64)
+import prim/machine (eq-u8, ge-u8, le-i64, le-u8, u8-to-i64, wrapping-add-i64, wrapping-sub-i64)
 import text/scan (string-contains, string-ends-with, string-split-on, string-starts-with)
 import text/show (nat-to-string)
 
@@ -143,10 +143,11 @@ bytes-match-at haystack off needle idx nlen =
     else False
   else True
 
-#[decreases(tlen - pos)]
-reg-mentioned-from: String -> I64 -> U8 -> String -> I64 -> I64 -> Bool
-reg-mentioned-from reg rlen b0 text tlen pos =
-  let limit = wrapping-sub-i64 tlen rlen in
+#[decreases(rem)]
+reg-mentioned-from: I64 -> String -> I64 -> U8 -> String -> I64 -> I64 -> Bool
+reg-mentioned-from rem reg rlen b0 text tlen pos =
+  if le-i64 rem 0 then False
+  else let limit = wrapping-sub-i64 tlen rlen in
   if 0 <= pos && pos <= limit then
     let hit = find-byte-from text pos (wrapping-add-i64 limit 1) b0 in
     if hit < pos || hit > limit then False
@@ -154,12 +155,12 @@ reg-mentioned-from reg rlen b0 text tlen pos =
       let after = wrapping-add-i64 hit rlen in
       if after >= tlen || bool/not (is-ident-byte (get-u8-at text after)) then True
       else if pos < after && after <= tlen then
-        reg-mentioned-from reg rlen b0 text tlen after
+        reg-mentioned-from (wrapping-sub-i64 rem 1) reg rlen b0 text tlen after
       else False
     else
       let next = wrapping-add-i64 hit 1 in
       if pos < next && next <= tlen then
-        reg-mentioned-from reg rlen b0 text tlen next
+        reg-mentioned-from (wrapping-sub-i64 rem 1) reg rlen b0 text tlen next
       else False
   else False
 
@@ -167,7 +168,7 @@ reg-mentioned-slice: String -> String -> I64 -> I64 -> Bool
 reg-mentioned-slice reg text start tlen =
   let rlen = byte-length-i64 reg in
   if rlen == 0 || start < 0 || wrapping-sub-i64 tlen start < rlen then False
-  else reg-mentioned-from reg rlen (get-u8-at reg 0) text tlen start
+  else reg-mentioned-from tlen reg rlen (get-u8-at reg 0) text tlen start
 
 reg-mentioned: String -> String -> Bool
 reg-mentioned reg text =
@@ -211,10 +212,11 @@ parse-pos-nat-bytes s pos end acc =
     else None
   else if acc > 0 then Some acc else None
 
-#[decreases(end - pos)]
-find-lparen-i64: String -> I64 -> I64 -> I64
-find-lparen-i64 line pos end =
-  let limit = wrapping-sub-i64 end 5 in
+#[decreases(rem)]
+find-lparen-i64: I64 -> String -> I64 -> I64 -> I64
+find-lparen-i64 rem line pos end =
+  if le-i64 rem 0 then -1
+  else let limit = wrapping-sub-i64 end 5 in
   if 0 <= pos && pos <= limit then
     let hit = find-byte-from line pos (wrapping-add-i64 limit 1) 40 in
     if hit < pos || hit > limit then -1
@@ -225,17 +227,17 @@ find-lparen-i64 line pos end =
       hit
     else
       let next = wrapping-add-i64 hit 1 in
-      if pos < next && next <= end then find-lparen-i64 line next end else -1
+      if pos < next && next <= end then find-lparen-i64 (wrapping-sub-i64 rem 1) line next end else -1
   else -1
 
 extract-single-i64-reg: String -> Option String
 extract-single-i64-reg line =
   let n = byte-length-i64 line
-      p = find-lparen-i64 line 0 n
+      p = find-lparen-i64 n line 0 n
   in if p < 0 then None
      else
        let reg-start = wrapping-add-i64 p 5 in
-       if find-lparen-i64 line reg-start n >= 0 then None
+       if find-lparen-i64 n line reg-start n >= 0 then None
        else
          let rp = find-byte-from line reg-start n 41
              reg-end = if rp < 0 then n else rp
@@ -248,11 +250,11 @@ extract-single-i64-reg line =
 extract-dup-reg-and-count: String -> Option (String, Nat)
 extract-dup-reg-and-count line =
   let n = byte-length-i64 line
-      p = find-lparen-i64 line 0 n
+      p = find-lparen-i64 n line 0 n
   in if p < 0 then None
      else
        let inside-start = wrapping-add-i64 p 5 in
-       if find-lparen-i64 line inside-start n >= 0 then None
+       if find-lparen-i64 n line inside-start n >= 0 then None
        else
          let rp = find-byte-from line inside-start n 41
              inside-end = if rp < 0 then n else rp
@@ -294,10 +296,11 @@ parse-rc-item line =
       None -> None
   else None
 
-#[decreases(end - pos)]
-find-eq-sep-from: String -> I64 -> I64 -> I64
-find-eq-sep-from line pos end =
-  let limit = wrapping-sub-i64 end 2 in
+#[decreases(rem)]
+find-eq-sep-from: I64 -> String -> I64 -> I64 -> I64
+find-eq-sep-from rem line pos end =
+  if le-i64 rem 0 then -1
+  else let limit = wrapping-sub-i64 end 2 in
   if 1 <= pos && pos <= limit then
     let hit = find-byte-from line pos (wrapping-add-i64 limit 1) 61 in
     if hit < pos || hit > limit then -1
@@ -306,7 +309,7 @@ find-eq-sep-from line pos end =
       hit
     else
       let next = wrapping-add-i64 hit 1 in
-      if pos < next && next <= end then find-eq-sep-from line next end else -1
+      if pos < next && next <= end then find-eq-sep-from (wrapping-sub-i64 rem 1) line next end else -1
   else -1
 
 -- Returns the byte index of `=` in `  %reg = rhs`, or `-1` if not an assignment.
@@ -316,7 +319,7 @@ find-assign-eq line n =
     || bool/not (eq-u8 (get-u8-at line 0) 32
       && eq-u8 (get-u8-at line 1) 32
       && eq-u8 (get-u8-at line 2) 37) then -1
-  else find-eq-sep-from line 4 n
+  else find-eq-sep-from n line 4 n
 
 is-terminator-line: String -> Bool
 is-terminator-line line =
