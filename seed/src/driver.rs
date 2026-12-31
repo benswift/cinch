@@ -9616,7 +9616,10 @@ fn driver_with_profile_opts_impl(
     let closed_build = matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr)
         && (emit_modules.is_empty() || base_artifact.is_some())
         && opts.package_objects.is_empty();
-    if closed_build && std::env::var_os("CINCH_NO_PRUNE").is_none() {
+    let whole_latch_build = lowering_scope == crate::interface::LoweringScope::Whole
+        && matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr)
+        && (emit_modules.is_empty() || base_artifact.is_some());
+    if (closed_build && std::env::var_os("CINCH_NO_PRUNE").is_none()) || whole_latch_build {
         let mut roots: Vec<String> = Vec::new();
         let mut mentioned: Vec<String> = Vec::new();
         for rule in &program.rewrites {
@@ -9638,7 +9641,20 @@ fn driver_with_profile_opts_impl(
             .filter(|m| !project_order.contains(m))
             .cloned()
             .collect();
-        crate::simplify::prune_excluding(&mut program, &roots, &prelude_modules);
+        if closed_build && std::env::var_os("CINCH_NO_PRUNE").is_none() {
+            crate::simplify::prune_excluding(&mut program, &roots, &prelude_modules);
+        }
+        if whole_latch_build {
+            crate::simplify::fold_inactive_runtime_latch(
+                &mut program,
+                &mut foreign,
+                &roots,
+                &prelude_modules,
+            );
+            if closed_build && std::env::var_os("CINCH_NO_PRUNE").is_none() {
+                crate::simplify::prune_excluding(&mut program, &roots, &prelude_modules);
+            }
+        }
         trim_allocator();
     }
     drop(project_order);

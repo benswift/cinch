@@ -978,6 +978,53 @@ pub fn split_module(text: &str, count: usize, stable: bool) -> Result<Vec<String
     Ok(parts.into_iter().map(|p| p.concat()).collect())
 }
 
+fn widen_linkonce_to_weak(unit: &Unit) -> String {
+    let (from, to) = match unit.linkage.as_str() {
+        "linkonce_odr" => ("linkonce_odr", "weak_odr"),
+        "linkonce" => ("linkonce", "weak"),
+        _ => return unit.text.clone(),
+    };
+    let replace_token = |prefix: &str| -> String {
+        let mut out = String::with_capacity(prefix.len());
+        let mut replaced = false;
+        let bytes = prefix.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !replaced
+                && prefix[i..].starts_with(from)
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && (i + from.len() == bytes.len() || bytes[i + from.len()].is_ascii_whitespace())
+            {
+                out.push_str(to);
+                i += from.len();
+                replaced = true;
+            } else {
+                let ch = prefix[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    };
+    if unit.kind == "function" {
+        let (head, rest) = match unit.text.split_once('\n') {
+            Some((h, r)) => (h, Some(r)),
+            None => (unit.text.as_str(), None),
+        };
+        if let Some((sym_start, _, _)) = search_symbol(head) {
+            let new_prefix = replace_token(&head[..sym_start]);
+            return match rest {
+                Some(r) => format!("{new_prefix}{}\n{r}", &head[sym_start..]),
+                None => format!("{new_prefix}{}", &head[sym_start..]),
+            };
+        }
+    } else if let Some((lhs, rhs)) = unit.text.split_once(" = ") {
+        let new_rhs = replace_token(rhs);
+        return format!("{lhs} = {new_rhs}");
+    }
+    unit.text.clone()
+}
+
 fn shard_parts(module: &Module, count: usize, stable: bool) -> Result<Vec<Vec<String>>, String> {
     let (shard_of_function, shard_of_global) = if stable {
         (
@@ -1004,13 +1051,20 @@ fn shard_parts(module: &Module, count: usize, stable: bool) -> Result<Vec<Vec<St
     }
 
     let mut out = Vec::with_capacity(count);
+    let mut linkonce_positions: Vec<(usize, usize, &Unit)> = Vec::new();
+    let mut cross_shard_linkonce: BTreeSet<String> = BTreeSet::new();
     for (shard, units) in per_shard.iter().enumerate() {
         let mut parts = module.header.clone();
         let mut defined: BTreeSet<String> = units.iter().map(|u| u.name.clone()).collect();
         if shard == 0 && !module.has_metadata_attachments {
             parts.extend(module.metadata.iter().cloned());
         }
-        parts.extend(globals_per_shard[shard].iter().map(|u| u.text.clone()));
+        for u in &globals_per_shard[shard] {
+            if matches!(u.linkage.as_str(), "linkonce" | "linkonce_odr") {
+                linkonce_positions.push((shard, parts.len(), u));
+            }
+            parts.push(u.text.clone());
+        }
         defined.extend(globals_per_shard[shard].iter().map(|u| u.name.clone()));
         if shard == 0 {
             parts.extend(module.other.iter().cloned());
@@ -1018,7 +1072,12 @@ fn shard_parts(module: &Module, count: usize, stable: bool) -> Result<Vec<Vec<St
         if module.has_metadata_attachments {
             parts.extend(module.metadata.iter().cloned());
         }
-        parts.extend(units.iter().map(|u| u.text.clone()));
+        for u in units {
+            if matches!(u.linkage.as_str(), "linkonce" | "linkonce_odr") {
+                linkonce_positions.push((shard, parts.len(), u));
+            }
+            parts.push(u.text.clone());
+        }
 
         let mut all_refs = BTreeSet::new();
         for p in &parts {
@@ -1054,10 +1113,15 @@ fn shard_parts(module: &Module, count: usize, stable: bool) -> Result<Vec<Vec<St
                                 pending.push(Reverse(dep));
                             }
                         }
-                    } else if unit.kind == "function" {
-                        declarations.insert(symbol, declaration_for(&unit.text)?);
                     } else {
-                        declarations.insert(symbol, external_declaration(unit)?);
+                        if matches!(unit.linkage.as_str(), "linkonce" | "linkonce_odr") {
+                            cross_shard_linkonce.insert(symbol.clone());
+                        }
+                        if unit.kind == "function" {
+                            declarations.insert(symbol, declaration_for(&unit.text)?);
+                        } else {
+                            declarations.insert(symbol, external_declaration(unit)?);
+                        }
                     }
                 }
             }
@@ -1065,6 +1129,13 @@ fn shard_parts(module: &Module, count: usize, stable: bool) -> Result<Vec<Vec<St
         parts.extend(copies.into_values());
         parts.extend(declarations.into_values());
         out.push(parts);
+    }
+    if !cross_shard_linkonce.is_empty() {
+        for (shard_idx, part_idx, unit) in linkonce_positions {
+            if cross_shard_linkonce.contains(&unit.name) {
+                out[shard_idx][part_idx] = widen_linkonce_to_weak(unit);
+            }
+        }
     }
     Ok(out)
 }
@@ -2221,6 +2292,174 @@ pub fn compile_shards_measured(
     Ok((failure, log, total_usage))
 }
 
+/// Choose a balanced shard count for parallel single-object compilation.
+/// Targets ~16 MiB per shard while keeping at least `jobs` shards (and capping
+/// at `min(jobs * 4, 32)`) so multi-core builds have low per-process RSS and
+/// minimal tail latency without over-fragmenting small inputs.
+pub fn default_object_shards(jobs: usize, ir_bytes: u64) -> usize {
+    if jobs <= 1 {
+        return 1;
+    }
+    let by_size = ir_bytes.div_ceil(16 << 20) as usize;
+    by_size
+        .max(jobs)
+        .min(jobs.saturating_mul(4))
+        .min(32)
+        .max(2)
+}
+
+/// Relocatable-link multiple compiled shard `.o` files into a single deterministic
+/// relocatable object file (`ET_REL` on ELF, `MH_OBJECT` on Mach-O) in input order.
+pub fn relink_objects(
+    clang: &str,
+    objects: &[PathBuf],
+    output: &Path,
+    cwd: &Path,
+    env: Option<&BTreeMap<String, String>>,
+) -> Result<(i32, String), String> {
+    if objects.is_empty() {
+        return Err("relink_objects requires at least one object file".into());
+    }
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    if objects.len() == 1 {
+        fs::copy(&objects[0], output).map_err(|e| {
+            format!(
+                "copy {} -> {}: {e}",
+                objects[0].display(),
+                output.display()
+            )
+        })?;
+        return Ok((0, String::new()));
+    }
+    let out_parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_dir = sys::TempDir::new_in(out_parent, ".relink-obj-")
+        .map_err(|e| format!("tempdir in {}: {e}", out_parent.display()))?;
+    let tmp_out = tmp_dir.path().join("relinked.o");
+    let mut cmd = Command::new(clang);
+    cmd.arg("-r").arg("-nostdlib");
+    if cfg!(target_os = "linux") {
+        cmd.arg("-Wl,--build-id=none");
+    }
+    for obj in objects {
+        cmd.arg(obj);
+    }
+    cmd.arg("-o").arg(&tmp_out).current_dir(cwd);
+    if let Some(vars) = env {
+        cmd.env_clear().envs(vars);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("run relink {clang}: {e}"))?;
+    let mut combined = out.stdout;
+    combined.extend_from_slice(&out.stderr);
+    let text = String::from_utf8_lossy(&combined).into_owned();
+    let code = out.status.code().unwrap_or(1);
+    if code == 0 {
+        fs::rename(&tmp_out, output).map_err(|e| {
+            format!(
+                "rename {} -> {}: {e}",
+                tmp_out.display(),
+                output.display()
+            )
+        })?;
+    }
+    Ok((code, text))
+}
+
+/// Shard a single LLVM IR module, compile its shards concurrently with `clang -c`,
+/// and relocatable-link the shard objects into one deterministic `.o` file.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_sharded_object(
+    ir_path: &Path,
+    output: &Path,
+    clang: &str,
+    opt_level: i32,
+    jobs: usize,
+    shards_count: usize,
+    stable: bool,
+    promote_tag: Option<&str>,
+    compile_flags: &[String],
+    cwd: &Path,
+    env: Option<&BTreeMap<String, String>>,
+    cache: Option<&mut ObjectCache>,
+) -> Result<(i32, String), String> {
+    if shards_count < 1 {
+        return Err("shard count must be positive".into());
+    }
+    let ir_abs = if ir_path.is_absolute() {
+        ir_path.to_path_buf()
+    } else {
+        cwd.join(ir_path)
+    };
+    let out_abs = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        cwd.join(output)
+    };
+    let out_parent = out_abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(cwd);
+    fs::create_dir_all(out_parent)
+        .map_err(|e| format!("create {}: {e}", out_parent.display()))?;
+
+    if shards_count == 1 {
+        let (driver, extra) = ir_driver(clang, env, compile_flags);
+        let mut flags = ir_compile_flags(opt_level);
+        flags.extend(extra);
+        let mut cmd = Command::new(&driver);
+        cmd.args(&flags)
+            .arg("-c")
+            .arg(&ir_abs)
+            .arg("-o")
+            .arg(&out_abs)
+            .current_dir(cwd);
+        if let Some(vars) = env {
+            cmd.env_clear().envs(vars);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("run {driver}: {e}"))?;
+        let mut combined = out.stdout;
+        combined.extend_from_slice(&out.stderr);
+        return Ok((
+            out.status.code().unwrap_or(1),
+            String::from_utf8_lossy(&combined).into_owned(),
+        ));
+    }
+
+    let work = sys::TempDir::new_in(out_parent, ".shard-obj-")
+        .map_err(|e| format!("tempdir in {}: {e}", out_parent.display()))?;
+    let shards = write_shards(&ir_abs, work.path(), shards_count, "object", stable, promote_tag)?;
+    let objects = object_paths(work.path(), shards.len(), "object");
+    let (failure, mut log) = compile_shards(
+        &shards,
+        &objects,
+        clang,
+        opt_level,
+        jobs.max(1),
+        work.path(),
+        env,
+        compile_flags,
+        cache,
+    )?;
+    if failure != 0 {
+        return Ok((failure, log));
+    }
+    let (relink_code, relink_log) =
+        relink_objects(clang, &objects, &out_abs, work.path(), env)?;
+    if !relink_log.is_empty() {
+        log.push_str(&relink_log);
+    }
+    Ok((relink_code, log))
+}
+
 // ---------------------------------------------------------------- clang wrapper
 
 pub fn clang_command(argv: &[String]) -> (Option<String>, Vec<String>, Option<String>) {
@@ -2236,6 +2475,10 @@ pub fn clang_command(argv: &[String]) -> (Option<String>, Vec<String>, Option<St
         if word == "-o" {
             index += 1;
             output = argv.get(index).cloned();
+        } else if let Some(rest) = word.strip_prefix("-o") {
+            if !rest.is_empty() {
+                output = Some(rest.to_string());
+            }
         } else if word.starts_with('-') {
             // skip flag
         } else {
@@ -2316,6 +2559,62 @@ pub fn should_passthrough(
     Some(ir_inputs.into_iter().next().unwrap())
 }
 
+/// Decide whether a `-c` clang invocation should be sharded and relocatable-linked.
+pub fn should_shard_object(
+    argv: &[String],
+    inputs: &[String],
+    output: Option<&str>,
+    jobs: usize,
+    shards_override: Option<usize>,
+    threshold: u64,
+) -> Option<(PathBuf, usize)> {
+    let has_c = argv.iter().any(|w| w == "-c");
+    let has_non_obj_stage = argv.iter().any(|w| matches!(w.as_str(), "-S" | "-E"));
+    let has_target_flag = argv.iter().any(|w| {
+        let head = w.split('=').next().unwrap_or(w.as_str());
+        matches!(head, "-target" | "--target" | "-arch")
+    });
+    if !has_c
+        || has_non_obj_stage
+        || has_target_flag
+        || inputs.len() != 1
+        || !inputs[0].ends_with(".ll")
+        || output.is_none()
+    {
+        return None;
+    }
+    let ir_path = PathBuf::from(&inputs[0]);
+    let size = fs::metadata(&ir_path).map(|m| m.len()).unwrap_or(0);
+    if size < threshold {
+        return None;
+    }
+    let count = match shards_override {
+        Some(n) => n,
+        None => default_object_shards(jobs, size),
+    };
+    if count <= 1 {
+        return None;
+    }
+    Some((ir_path, count))
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    env::var(name).ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn clean_child_clang_env() -> BTreeMap<String, String> {
+    let mut env_map: BTreeMap<String, String> = env::vars().collect();
+    env_map.remove("CINCH_CLANG");
+    env_map.remove("CINCH_BASE_ARTIFACT_CLANG_WRAPPER");
+    env_map.remove("CINCH_SHARD_COMPILE_ONLY");
+    env_map
+}
+
 pub fn clang_main(argv: &[String]) -> i32 {
     let (real, inputs, output) = clang_command(argv);
     let Some(real) = real else {
@@ -2328,21 +2627,94 @@ pub fn clang_main(argv: &[String]) -> i32 {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(1);
-    let count: usize = env::var("CINCH_BOOTSTRAP_SHARDS")
+    let shards_override: Option<usize> = env::var("CINCH_BOOTSTRAP_SHARDS")
         .ok()
         .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(jobs);
+        .and_then(|s| s.parse().ok());
+    let count: usize = shards_override.unwrap_or(jobs);
     let stable = env::var("CINCH_SHARD_PARTITION").ok().as_deref() == Some("stable");
     let threshold: u64 = env::var("CINCH_SHARD_MIN_BYTES")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(4 << 20);
 
+    let parse_opt_and_compile_flags = || {
+        let mut opt_level = 0i32;
+        for word in argv {
+            if word.len() == 3 && word.starts_with("-O") {
+                match word.as_bytes()[2] {
+                    b'0'..=b'3' => opt_level = (word.as_bytes()[2] - b'0') as i32,
+                    b's' | b'z' => opt_level = 0,
+                    _ => {}
+                }
+            }
+        }
+        let mut compile_flags: Vec<String> = argv
+            .iter()
+            .filter(|w| {
+                COMPILE_FLAG_PREFIXES.iter().any(|p| w.starts_with(p))
+                    && !LINK_VALUE_FLAGS.iter().any(|p| w.starts_with(p))
+                    && !matches!(w.as_str(), "-O0" | "-O1" | "-O2" | "-O3")
+            })
+            .cloned()
+            .collect();
+        compile_flags.extend(append.iter().cloned());
+        (opt_level, compile_flags)
+    };
+
+    if env_flag_enabled("CINCH_SHARD_COMPILE_ONLY") {
+        if let Some((ir_path, obj_shards)) =
+            should_shard_object(argv, &inputs, output.as_deref(), jobs, shards_override, threshold)
+        {
+            let output_path = PathBuf::from(output.unwrap());
+            let (opt_level, compile_flags) = parse_opt_and_compile_flags();
+            let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let env_map = clean_child_clang_env();
+            let result = (|| -> Result<i32, String> {
+                let mut cache = object_cache(&real, &compile_flags)?;
+                let (code, log) = compile_sharded_object(
+                    &ir_path,
+                    &output_path,
+                    &real,
+                    opt_level,
+                    jobs,
+                    obj_shards,
+                    stable,
+                    Some("cinchobj"),
+                    &compile_flags,
+                    &cwd,
+                    Some(&env_map),
+                    cache.as_mut(),
+                )?;
+                if code != 0 {
+                    eprint!("{log}");
+                } else {
+                    let trimmed = log.trim_end();
+                    if trimmed.ends_with("compiled") {
+                        if let Some(last_line) = trimmed.rsplit('\n').next() {
+                            eprintln!("{last_line}");
+                        }
+                    }
+                }
+                Ok(code)
+            })();
+            return match result {
+                Ok(code) => code,
+                Err(e) => {
+                    eprintln!("shard_ir: {e}");
+                    1
+                }
+            };
+        }
+    }
+
     let Some(ir_path) = should_passthrough(argv, &inputs, output.as_deref(), count, threshold) else {
+        let env_map = clean_child_clang_env();
         return Command::new(&real)
             .args(argv)
             .args(&append)
+            .env_clear()
+            .envs(&env_map)
             .status()
             .ok()
             .and_then(|s| s.code())
@@ -2350,25 +2722,7 @@ pub fn clang_main(argv: &[String]) -> i32 {
     };
     let output = output.unwrap();
 
-    let mut opt_level = 0i32;
-    for word in argv {
-        if word.len() == 3 && word.starts_with("-O") {
-            match word.as_bytes()[2] {
-                b'0'..=b'3' => opt_level = (word.as_bytes()[2] - b'0') as i32,
-                b's' | b'z' => opt_level = 0,
-                _ => {}
-            }
-        }
-    }
-    let mut compile_flags: Vec<String> = argv
-        .iter()
-        .filter(|w| {
-            COMPILE_FLAG_PREFIXES.iter().any(|p| w.starts_with(p))
-                && !LINK_VALUE_FLAGS.iter().any(|p| w.starts_with(p))
-        })
-        .cloned()
-        .collect();
-    compile_flags.extend(append.iter().cloned());
+    let (opt_level, compile_flags) = parse_opt_and_compile_flags();
 
     let link_flags: Vec<String> = argv
         .iter()
@@ -2404,7 +2758,7 @@ pub fn clang_main(argv: &[String]) -> i32 {
         let promote = if count > 1 { Some("cinchsh") } else { None };
         let shards = write_shards(&ir_path, &directory, count, "compiler", stable, promote)?;
         let objects = object_paths(&directory, count, "compiler");
-        let env_map: BTreeMap<String, String> = env::vars().collect();
+        let env_map = clean_child_clang_env();
         let mut cache = object_cache(&real, &compile_flags)?;
         let (failure, log) = compile_shards(
             &shards,
@@ -2435,6 +2789,7 @@ pub fn clang_main(argv: &[String]) -> i32 {
         cmd.arg("-o").arg(&output);
         cmd.args(&append);
         cmd.args(&link_flags);
+        cmd.env_clear().envs(&env_map);
         let code = cmd
             .status()
             .map_err(|e| format!("run {real}: {e}"))?
@@ -2613,5 +2968,183 @@ define i64 @pub_b() {\n\
         let shard1 = parts[1].concat();
         assert!(shard0.contains("define internal void @cinch.typed.rc.dup(i64 %w) alwaysinline"));
         assert!(shard1.contains("define internal void @cinch.typed.rc.dup(i64 %w) alwaysinline"));
+    }
+
+    #[test]
+    fn cross_shard_linkonce_odr_is_widened_to_weak_odr_while_dead_stays_linkonce() {
+        // Put the big caller and big linkonce_odr callee on separate shards.
+        let pad: String = (0..20)
+            .map(|i| format!("  %tmp{i} = add i64 %x, 1\n"))
+            .collect();
+        let ir = format!(
+            "define linkonce_odr i64 @used_weak(i64 %x) {{\n{pad}  ret i64 %x\n}}\n\
+             define linkonce_odr i64 @dead_weak(i64 %x) {{\n  ret i64 %x\n}}\n\
+             define i64 @caller_fn(i64 %x) {{\n{pad}  %r = call i64 @used_weak(i64 %x)\n  ret i64 %r\n}}\n"
+        );
+        let module = parse_module(&ir).unwrap();
+        let parts = shard_parts(&module, 2, false).unwrap();
+        let joined = format!("{}\n---SHARD---\n{}", parts[0].concat(), parts[1].concat());
+        // @used_weak is defined in one shard and called from the other, so it must widen to weak_odr.
+        assert!(
+            joined.contains("define weak_odr i64 @used_weak(i64 %x)"),
+            "expected cross-shard @used_weak to widen to weak_odr:\n{joined}"
+        );
+        // @dead_weak is never referenced across shards, so it remains discardable linkonce_odr.
+        assert!(
+            joined.contains("define linkonce_odr i64 @dead_weak(i64 %x)"),
+            "expected unreferenced @dead_weak to stay linkonce_odr:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn default_object_shards_scales_with_jobs_and_size() {
+        assert_eq!(default_object_shards(1, 200 << 20), 1);
+        assert_eq!(default_object_shards(4, 1 << 20), 4);
+        assert_eq!(default_object_shards(4, 204 << 20), 13);
+        assert_eq!(default_object_shards(8, 204 << 20), 13);
+        assert_eq!(default_object_shards(8, 800 << 20), 32);
+        assert_eq!(default_object_shards(2, 204 << 20), 8);
+    }
+
+    #[test]
+    fn should_shard_object_filters_compile_only_flags_and_thresholds() {
+        let dir = sys::TempDir::new("shard-obj-filter-").unwrap();
+        let ir = dir.path().join("library.ll");
+        fs::write(&ir, "define i64 @f() {\n  ret i64 0\n}\n").unwrap();
+        let out = dir.path().join("library.o");
+        let base_args = vec![
+            "-O2".into(),
+            "-c".into(),
+            ir.to_string_lossy().into_owned(),
+            "-o".into(),
+            out.to_string_lossy().into_owned(),
+            "-ffunction-sections".into(),
+            "-fdata-sections".into(),
+        ];
+        let (_, inputs, output) = clang_command(&base_args);
+        assert_eq!(
+            should_shard_object(&base_args, &inputs, output.as_deref(), 4, None, 1),
+            Some((ir.clone(), 4))
+        );
+        assert_eq!(
+            should_shard_object(&base_args, &inputs, output.as_deref(), 4, Some(6), 1),
+            Some((ir.clone(), 6))
+        );
+        // Below threshold or jobs==1 passes through.
+        assert!(should_shard_object(&base_args, &inputs, output.as_deref(), 4, None, 1 << 20).is_none());
+        assert!(should_shard_object(&base_args, &inputs, output.as_deref(), 1, None, 1).is_none());
+        // Assembly (-S), preprocess (-E), foreign -target, or missing -c pass through.
+        for extra in ["-S", "-E", "-target=aarch64-unknown-linux-gnu"] {
+            let mut a = base_args.clone();
+            a.push(extra.into());
+            let (_, ins, outp) = clang_command(&a);
+            assert!(should_shard_object(&a, &ins, outp.as_deref(), 4, None, 1).is_none());
+        }
+        let no_c: Vec<String> = base_args.iter().filter(|a| *a != "-c").cloned().collect();
+        let (_, ins, outp) = clang_command(&no_c);
+        assert!(should_shard_object(&no_c, &ins, outp.as_deref(), 4, None, 1).is_none());
+    }
+
+    #[test]
+    fn compile_sharded_object_relinks_deterministically_and_links_with_consumer() {
+        let Some(clang_path) = sys::which("clang") else {
+            return;
+        };
+        let clang = clang_path.to_string_lossy().into_owned();
+        let pad: String = (0..16)
+            .map(|i| format!("  %t{i} = add i64 %x, {i}\n"))
+            .collect();
+        let library_ir = format!(
+            "@priv_const = internal constant [4 x i8] c\"ok!\\00\"\n\
+             @tls_slot = internal thread_local global [2 x i64] zeroinitializer\n\
+             @weak_flag = weak global i64 7\n\
+             define internal i64 @inline_inc(i64 %x) alwaysinline {{\n  %r = add i64 %x, 1\n  ret i64 %r\n}}\n\
+             define internal i64 @priv_double(i64 %x) {{\n{pad}  %r = mul i64 %x, 2\n  ret i64 %r\n}}\n\
+             define linkonce_odr i64 @shared_weak(i64 %x) {{\n{pad}  %r = add i64 %x, 3\n  ret i64 %r\n}}\n\
+             define i64 @api_first(i64 %x) {{\n{pad}  %a = call i64 @priv_double(i64 %x)\n  %b = call i64 @inline_inc(i64 %a)\n  ret i64 %b\n}}\n\
+             define i64 @api_second(i64 %x) {{\n{pad}  %a = call i64 @shared_weak(i64 %x)\n  %p = getelementptr [2 x i64], ptr @tls_slot, i64 0, i64 0\n  store i64 %a, ptr %p\n  %v = load i64, ptr %p\n  %w = load i64, ptr @weak_flag\n  %s = add i64 %v, %w\n  ret i64 %s\n}}\n\
+             define i64 @dead_unused_symbol(i64 %x) {{\n  ret i64 %x\n}}\n"
+        );
+        let flags: Vec<String> = if cfg!(target_os = "linux") {
+            vec!["-ffunction-sections".into(), "-fdata-sections".into()]
+        } else {
+            Vec::new()
+        };
+
+        let run_once = |prefix: &str| {
+            let dir = sys::TempDir::new(prefix).unwrap();
+            let ir_path = dir.path().join("library.ll");
+            let obj_path = dir.path().join("library.o");
+            fs::write(&ir_path, &library_ir).unwrap();
+            let (code, log) = compile_sharded_object(
+                &ir_path,
+                &obj_path,
+                &clang,
+                2,
+                3,
+                3,
+                false,
+                Some("cinchobj"),
+                &flags,
+                dir.path(),
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(code, 0, "compile_sharded_object failed:\n{log}");
+            // Temporary shard directory must be cleaned up.
+            let entries: Vec<String> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries.len(), 2, "unexpected leftover temp files: {entries:?}");
+            (dir, obj_path)
+        };
+
+        let (dir1, obj1) = run_once("sharded-obj-a-");
+        let (_dir2, obj2) = run_once("sharded-obj-b-");
+        assert_eq!(
+            sha256::file_hash(&obj1).unwrap(),
+            sha256::file_hash(&obj2).unwrap(),
+            "relocatable object output must be deterministic across runs and directories"
+        );
+
+        // Link a consumer against the sharded relocatable object and run it.
+        // api_first(5) = 5*2 + 1 = 11; api_second(11) = (11 + 3) + 7 = 21.
+        let consumer_ll = dir1.path().join("consumer.ll");
+        let exe = dir1.path().join("consumer");
+        fs::write(
+            &consumer_ll,
+            "declare i64 @api_first(i64)\n\
+             declare i64 @api_second(i64)\n\
+             define i32 @main() {\n\
+               %a = call i64 @api_first(i64 5)\n\
+               %b = call i64 @api_second(i64 %a)\n\
+               %r = trunc i64 %b to i32\n\
+               ret i32 %r\n\
+             }\n",
+        )
+        .unwrap();
+        let mut link = Command::new(&clang);
+        link.arg("-O2").arg("-Wno-override-module");
+        if cfg!(target_os = "linux") {
+            link.arg("-Wl,--gc-sections");
+        } else if cfg!(target_os = "macos") {
+            link.arg("-Wl,-dead_strip");
+        }
+        let link_out = link
+            .arg(&consumer_ll)
+            .arg(&obj1)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .unwrap();
+        assert!(
+            link_out.status.success(),
+            "consumer link failed:\n{}",
+            String::from_utf8_lossy(&link_out.stderr)
+        );
+        let run_status = Command::new(&exe).status().unwrap();
+        assert_eq!(run_status.code(), Some(21));
     }
 }

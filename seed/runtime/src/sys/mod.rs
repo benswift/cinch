@@ -175,7 +175,6 @@ pub(crate) fn getrandom(buf: &mut [u8]) -> (i64, i64) {
 }
 
 /// Close `fd`: 0, or `-1` and the error number.
-#[cfg(not(target_os = "macos"))]
 pub(crate) fn close(fd: i64) -> (i64, i64) {
     back::close(fd)
 }
@@ -272,6 +271,23 @@ pub(crate) fn tcp_send(fd: i64, buf: &[u8]) -> (i64, i64) {
 pub(crate) fn tcp_wait(fd: i64, write: bool, timeout_ns: i64) -> (i64, i64) {
     back::tcp_wait(fd, write, timeout_ns)
 }
+
+/// Interruptible readiness wait over `(fd, cancel_fd)`.
+/// Returns `(1, 0)` ready, `(2, 0)` cancelled, `(0, 0)` timeout, `(-1, errno)` error.
+pub(crate) fn poll_wait_interruptible(
+    fd: i64,
+    write: bool,
+    cancel_fd: i64,
+    timeout_ns: i64,
+) -> (i64, i64) {
+    back::poll_wait_interruptible(fd, write, cancel_fd, timeout_ns)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use back::{eventfd_nonblock, EpollEvent, epoll_create1, epoll_ctl, epoll_pwait, pread_nowait, io_uring_setup, io_uring_enter, mmap_shared_fd};
+
+#[cfg(target_os = "macos")]
+pub(crate) use back::{Kevent, pipe_nonblock, kqueue_create, kevent_call};
 
 /// Pending connection's SO_ERROR (0 means connected), or -1 and errno.
 pub(crate) fn tcp_error(fd: i64) -> (i64, i64) {

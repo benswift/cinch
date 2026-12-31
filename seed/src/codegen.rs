@@ -1989,12 +1989,10 @@ fn emit_module_cow(
     // They are `internal`, so the assembler deleted them anyway: this is
     // IR size and the assembler's parse, not code size.
     let rc_helpers_ir = if reg.reclaim && !reg.rc_debug {
-        // Static thread-locality specialization (parity with `cinch/anf/summary` + `post-pass`):
-        // a closed executable with no concurrency primitives, parallel compute arrays,
-        // or C exports never marks any block atomic, so header loads stay plain non-atomic
-        // loads and MT branches are omitted.
-        let concurrent = object || reg.uses_concurrency;
-        Some(rc_helpers(frame, concurrent, reg.has_view_proxies, helper_haystack))
+        // Reversible Biased Perceus: always emit `load atomic monotonic` and the
+        // cold `%mt:` branch in generic RC helpers (zero runtime overhead on ST
+        // blocks; eliminates brittle compile-time concurrency whitelists).
+        Some(rc_helpers(frame, reg.has_view_proxies, helper_haystack))
     } else {
         None
     };
@@ -2493,10 +2491,6 @@ struct Registry {
     coop_tasks: bool,
     /// External units imported from `.cpk` package objects without local definitions.
     external_units: HashSet<String>,
-    /// True when the program can reach `cinch_mark_mt`, multi-threaded runtime
-    /// sharing (tasks, `par`, `data/array/compute`, `MVar`, `Channel`, `RwLock`,
-    /// `STM`, `Atomic`, pinned engine threads), or `foreign export` entry points.
-    uses_concurrency: bool,
     /// True when emitting a linkable object file whose callers live outside
     /// this compilation unit.
     object: bool,
@@ -3090,16 +3084,6 @@ impl Registry {
                 reg.ctors.insert(f.id.to_string(), spec);
             }
         }
-        reg.uses_concurrency = p
-            .foreigns
-            .values()
-            .any(|plan| plan.export || is_concurrent_foreign_symbol(&plan.symbol))
-            || reg.prims.iter().any(is_concurrent_prim)
-            || p.fns.iter().any(|f| {
-                f.prim.as_ref().is_some_and(is_concurrent_prim)
-                    || is_concurrent_unit_name(f.id.as_str())
-                    || body_reaches_concurrent_external(&f.body, &p.imported_units)
-            });
         let used: Vec<(String, usize)> = reg
             .prims
             .iter()
@@ -10617,163 +10601,21 @@ const RC_FRAME_RELEASED_TOP: i64 = block::RC_FRAME_RELEASED << RC_TOP_SHIFT;
 /// `RC_MIN` (`-2^34`) could wrap into `RC_FRAME` (`+2^34 - 1`).
 const RC_ATOMIC_OVERFLOW_TOP: i64 = block::RC_ATOMIC_OVERFLOW << RC_TOP_SHIFT;
 
-fn is_concurrent_prim(op: &PrimOp) -> bool {
-    matches!(
-        op,
-        PrimOp::Conc(_)
-            | PrimOp::Par { .. }
-            | PrimOp::ArrayCompute { .. }
-            | PrimOp::MVar { .. }
-            | PrimOp::RwLock { .. }
-            | PrimOp::Channel { .. }
-            | PrimOp::Select(_)
-            | PrimOp::Stm { .. }
-            | PrimOp::Atomic(_)
-    )
-}
-
-fn is_concurrent_foreign_symbol(sym: &str) -> bool {
-    sym == "cinch_engine_spawn_pinned"
-        || sym == "pthread_create"
-        || sym.starts_with("cinch_mvar_")
-        || sym.starts_with("cinch_channel_")
-        || sym.starts_with("cinch_select_")
-        || sym.starts_with("cinch_rwlock_")
-        || sym.starts_with("cinch_stm_")
-        || sym.starts_with("cinch_atomic_")
-        || sym.starts_with("cinch_task_")
-        || sym.starts_with("cinch_par_")
-        || sym.starts_with("cinch_coop_")
-        || sym.starts_with("cinch_run_blocking")
-        || sym.starts_with("cinch_array_tabulate")
-        || sym.starts_with("cinch_array_map")
-        || sym.starts_with("cinch_array_zip")
-        || sym.starts_with("cinch_array_filter")
-}
-
-fn is_concurrent_unit_name(name: &str) -> bool {
-    name == "engine/types.engine-spawn-pinned"
-        || name == "engine/types.raw-engine-spawn-pinned"
-        || name == "i.engine$2ftypes$2eengine$2dspawn$2dpinned"
-        || name == "i.engine$2ftypes$2eraw$2dengine$2dspawn$2dpinned"
-        || [
-            "data/array/compute.",
-            "i.data$2farray$2fcompute$2e",
-            "data/array/nd.",
-            "i.data$2farray$2fnd$2e",
-            "data/ad.",
-            "i.data$2fad$2e",
-            "data/device.",
-            "i.data$2fdevice$2e",
-            "data/concurrent/",
-            "i.data$2fconcurrent$2f",
-            "data/det/",
-            "i.data$2fdet$2f",
-            "effect/concurrent.",
-            "i.effect$2fconcurrent$2e",
-            "effect/concurrent/",
-            "i.effect$2fconcurrent$2f",
-            "effect/channel.",
-            "i.effect$2fchannel$2e",
-            "effect/channel/",
-            "i.effect$2fchannel$2f",
-            "effect/stm.",
-            "i.effect$2fstm$2e",
-            "effect/stm/",
-            "i.effect$2fstm$2f",
-            "effect/sync.",
-            "i.effect$2fsync$2e",
-            "effect/sync/",
-            "i.effect$2fsync$2f",
-            "effect/det.",
-            "i.effect$2fdet$2e",
-            "effect/parallel.",
-            "i.effect$2fparallel$2e",
-            "effect/uuid.",
-            "i.effect$2fuuid$2e",
-            "effect/sql.",
-            "i.effect$2fsql$2e",
-            "effect/sql/",
-            "i.effect$2fsql$2f",
-            "engine/runtime.",
-            "i.engine$2fruntime$2e",
-            "engine/ring/spsc.",
-            "i.engine$2fring$2fspsc$2e",
-            "net/http/uring.",
-            "i.net$2fhttp$2furing$2e",
-            "text/xml/stream.",
-            "i.text$2fxml$2fstream$2e",
-        ]
-        .iter()
-        .any(|p| name.starts_with(p))
-}
-
-fn is_known_single_thread_stdlib_unit(name: &str) -> bool {
-    !is_concurrent_unit_name(name)
-        && [
-            "prelude.",
-            "algebra/",
-            "category/",
-            "consensus/",
-            "crypto/",
-            "data/",
-            "effect/",
-            "engine/",
-            "foreign/",
-            "function/",
-            "image/",
-            "meta/",
-            "net/",
-            "prim/",
-            "relation/",
-            "store/",
-            "stream/",
-            "text/",
-        ]
-        .iter()
-        .any(|p| name.starts_with(p))
-}
-
-fn body_reaches_concurrent_external(
-    e: &Core,
-    imported_units: &BTreeMap<String, crate::core::ImportedUnitAbi>,
-) -> bool {
-    let check_sym = |sym: &str| {
-        is_concurrent_unit_name(sym)
-            || (imported_units.contains_key(sym) && !is_known_single_thread_stdlib_unit(sym))
-    };
-    match e {
-        Core::Global(g, _) if check_sym(g.as_str()) => return true,
-        Core::ClosureIs { fn_id, .. } if check_sym(fn_id.as_str()) => return true,
-        _ => {}
-    }
-    crate::core::child_slots_imm(e)
-        .into_iter()
-        .any(|c| body_reaches_concurrent_external(c, imported_units))
-}
-
-/// The header bits above the count field, kept when the released marker
-/// replaces it.
+/// The header bits above the count field, kept when the count field is
+/// rewritten (e.g., frame release marker or `-1 -> +1` sole-ownership demotion).
 const HEADER_RC_MASK: u64 = !((1u64 << block::RC_BITS) - 1);
 
-/// Load the header word at `hp` into a fresh register. The load is
-/// atomic (`monotonic`, an ordinary load on every target, measured free
-/// against a plain one): a block shared with other tasks has its count
-/// changed by their atomic read-modify-writes meanwhile, and a plain load
-/// racing with those reads undef in LLVM's memory model. Stores stay
-/// plain: only a positive count is written in place, and no other thread
-/// can reach that block.
+/// Load the header word at `hp` into a fresh register. The load is always
+/// atomic (`monotonic`, an ordinary `mov`/`ldr` on x86-64/ARM64): under
+/// Reversible Biased Perceus, generic RC helpers unconditionally support both
+/// single-threaded (`rc > 0`) and multi-threaded (`rc < 0`) headers with no
+/// compile-time concurrency whitelist. A plain non-atomic load racing with
+/// another thread's atomic RMW would be UB in LLVM's memory model. Plain stores
+/// remain sound because they run only when `rc > 0` (ST) or after observing
+/// sole-owned `rc == -1` on an owned reference + `fence acquire`.
 fn header_load(b: &mut Builder, hp: &str) -> String {
-    header_load_mt(b, hp, true)
-}
-
-fn header_load_mt(b: &mut Builder, hp: &str, concurrent: bool) -> String {
     let h = b.reg();
-    if concurrent {
-        b.line(&format!("{h} = load atomic i64, ptr {hp} monotonic, align 8"));
-    } else {
-        b.line(&format!("{h} = load i64, ptr {hp}, align 8"));
-    }
+    b.line(&format!("{h} = load atomic i64, ptr {hp} monotonic, align 8"));
     h
 }
 
@@ -10810,13 +10652,33 @@ fn rc_helper_name(drop: bool, class: Class) -> &'static str {
     }
 }
 
-/// The definitions of the four count helpers [`rc_op`] calls, private to
-/// each emitted module. `frame` adds the arms a frame block takes: a dup
-/// of one writes nothing, and a drop of one releases its payload once
-/// (`cinch_frame_release`) instead of counting. A module that neither
-/// holds nor receives a frame block keeps the exact helper it always had,
-/// which is what leaves `--no-stack-alloc` byte-identical.
-fn rc_helpers(frame: bool, concurrent: bool, has_view_proxies: bool, units: &str) -> String {
+/// The definitions of the count helpers [`rc_op`] and `Core::Release` call,
+/// private to each emitted module.
+///
+/// # Reversible Biased Perceus
+///
+/// - **Signed-RC state machine:** `rc > 0` single-threaded (ST), `rc == 0`
+///   immortal/static/arena, `rc < 0` multi-threaded (MT) atomic (`-1` =
+///   sole-owned MT), `RC_FRAME`/`RC_FRAME_RELEASED` stack frame blocks.
+/// - **Asymmetric closure invariant (`MT -> ST` forbidden; `ST -> MT` allowed):**
+///   every mortal child of an MT block is MT, while an ST block may point to MT
+///   children. Demoting a sole-owned parent `-1 -> +1` therefore needs zero
+///   reverse graph walk; MT children heal lazily on contact.
+/// - **Owned-vs-borrowed soundness boundary:**
+///   - `@cinch.rc.unique` (`Core::Release`) and `@cinch.rc.drop.*` consume an
+///     *owned* reference (`|-1| - 1 = 0` other owners, parents, or borrows
+///     anywhere). Observing `rc == -1` via `load atomic monotonic` +
+///     `fence acquire` synchronizes with every prior thread's `Release` drop in
+///     the uninterrupted negative-RC RMW release sequence before restoring
+///     `rc = +1` (preserving `kind` and `layout`) for FBIP in-place reuse or
+///     zero-RMW `%slow` deallocation.
+///   - `@cinch.rc.dup.*` MUST stay atomic (`atomicrmw sub 1 monotonic`) for ALL
+///     `rc < 0`, including `-1`, because `dup` may be called on a *borrowed*
+///     projection of a `rc == -1` child held inside an MT-shared `rc == -2`
+///     parent (or `RwLock::read`/`MVar::read`/`CustomWaker::wake`).
+/// - **No concurrency whitelists:** generic helpers unconditionally emit
+///   `load atomic monotonic` and the cold `%mt:` branch.
+fn rc_helpers(frame: bool, has_view_proxies: bool, units: &str) -> String {
     let mut out = String::new();
     for class in [Class::Obj, Class::TObj] {
         for drop in [false, true] {
@@ -10828,36 +10690,56 @@ fn rc_helpers(frame: bool, concurrent: bool, has_view_proxies: bool, units: &str
             }
             let mut b = Builder::new();
             b.reclaim = true;
-            rc_inline(&mut b, drop, "%w", class, frame, concurrent);
+            rc_inline(&mut b, drop, "%w", class, frame);
             b.line("ret void");
             out.push_str(&format!("define internal void @{}(i64 %w) inlinehint nounwind {{\n{}}}\n", name, b.code));
         }
     }
-    // A drop specialisation's test (`Core::Release`): a nonzero word whose
-    // block's thread-local count is exactly one (and not a lazy view proxy).
+    // A drop specialisation's uniqueness test (`Core::Release`): caller holds
+    // an OWNED reference to `%w`. Fast path tests `rc == +1`; cold path lazily
+    // demotes sole-owned MT `rc == -1` -> `+1` after `fence acquire` (preserving
+    // `kind` and `layout`) so Perceus FBIP in-place reuse recovers after
+    // cross-thread sharing ends. Lazy view proxies (`VIEW_PROXY_TAG = 254`) are
+    // never reported unique.
     if !units.contains(&format!("@{RC_UNIQUE}(")) {
         return out;
     }
     let mut b = Builder::new();
-    let (lblock, lno) = (b.label(), b.label());
+    let (lblock, lcheck_mt, ldemote, lyes, lno) =
+        (b.label(), b.label(), b.label(), b.label(), b.label());
     b.line("%z = icmp eq i64 %w, 0");
     b.line(&format!("br i1 %z, label %{lno}, label %{lblock}"));
     b.start(&lblock);
     b.line("%p = inttoptr i64 %w to ptr");
     b.line("%hp = getelementptr inbounds i8, ptr %p, i64 -8");
-    let h = header_load_mt(&mut b, "%hp", concurrent);
+    let h = header_load(&mut b, "%hp");
     b.line(&format!("%top = shl i64 {h}, {RC_TOP_SHIFT}"));
     if has_view_proxies {
-        b.line(&format!("%rc1 = icmp eq i64 %top, {}", 1i64 << RC_TOP_SHIFT));
         b.line(&format!("%l = lshr i64 {h}, {}", block::LAYOUT_SHIFT));
         b.line(&format!("%t = and i64 %l, {}", block::SHAPE_TAG_MASK));
         b.line(&format!("%notvp = icmp ne i64 %t, {VIEW_PROXY_TAG}"));
-        b.line("%u = and i1 %rc1, %notvp");
-        b.line("ret i1 %u");
+        b.line(&format!("%rc1 = icmp eq i64 %top, {}", 1i64 << RC_TOP_SHIFT));
+        b.line("%fast = and i1 %rc1, %notvp");
+        b.line(&format!("br i1 %fast, label %{lyes}, label %{lcheck_mt}"));
+        b.start(&lcheck_mt);
+        b.line(&format!("%sole_mt = icmp eq i64 %top, {}", -(1i64 << RC_TOP_SHIFT)));
+        b.line("%can_demote = and i1 %sole_mt, %notvp");
+        b.line(&format!("br i1 %can_demote, label %{ldemote}, label %{lno}"));
     } else {
-        b.line(&format!("%u = icmp eq i64 %top, {}", 1i64 << RC_TOP_SHIFT));
-        b.line("ret i1 %u");
+        b.line(&format!("%rc1 = icmp eq i64 %top, {}", 1i64 << RC_TOP_SHIFT));
+        b.line(&format!("br i1 %rc1, label %{lyes}, label %{lcheck_mt}"));
+        b.start(&lcheck_mt);
+        b.line(&format!("%sole_mt = icmp eq i64 %top, {}", -(1i64 << RC_TOP_SHIFT)));
+        b.line(&format!("br i1 %sole_mt, label %{ldemote}, label %{lno}"));
     }
+    b.start(&ldemote);
+    b.line("fence acquire");
+    b.line(&format!("%dm_hi = and i64 {h}, {}", HEADER_RC_MASK as i64));
+    b.line(&format!("%dm_fresh = or i64 %dm_hi, {}", block::RC_FRESH));
+    b.line("store i64 %dm_fresh, ptr %hp, align 8");
+    b.line(&format!("br label %{lyes}"));
+    b.start(&lyes);
+    b.line("ret i1 true");
     b.start(&lno);
     b.line("ret i1 false");
     out.push_str(&format!("define internal i1 @{RC_UNIQUE}(i64 %w) alwaysinline nounwind {{\n{}}}\n", b.code));
@@ -10947,21 +10829,27 @@ fn view_force_helper(reclaim: bool, units: &str) -> String {
 /// The helper [`rc_helpers`] defines for a drop specialisation's test.
 const RC_UNIQUE: &str = "cinch.rc.unique";
 
-/// The fast path of one count operation. An `Obj` word may be 0 (the
-/// `Copy` marker dictionary is the unit word), and a `TObj` word tests its
-/// low bit first: an immediate owns no block. A block word then reads its
-/// header at -8, whose low `RC_BITS` are the signed count, and shifts the
-/// count to the top of the word ([`RC_TOP_SHIFT`]): positive is a count
-/// only this thread changes, updated in place; negative is a block shared
-/// with other tasks, whose count only `cinch_dup_mt`/`cinch_drop_mt`
-/// change (atomically); 0 is immortal (statics, interned symbols) and is
-/// never written.
+/// The fast path of one count operation (Reversible Biased Perceus).
 ///
-/// Dup increments a positive count after one compare. Drop decrements a
-/// count above one after one compare, and hands a count of one to
-/// `cinch_drop_slow`, which releases the block and everything only it
-/// kept alive.
-fn rc_inline(b: &mut Builder, drop: bool, w: &str, class: Class, frame: bool, concurrent: bool) {
+/// An `Obj` word may be 0 (the `Copy` marker dictionary is the unit word), and
+/// a `TObj` word tests its low bit first: an immediate owns no block. A block
+/// word reads its header at -8 via `load atomic i64 monotonic` and shifts the
+/// 35-bit signed count to the top of the word ([`RC_TOP_SHIFT`]):
+///
+/// - Positive (`> 0`, excluding `RC_FRAME`/`RC_FRAME_RELEASED`): ST count,
+///   updated in place with plain arithmetic and a plain store.
+/// - Zero (`0`): immortal (statics, interned symbols, arenas); never written.
+/// - Negative (`< 0`): MT atomic count.
+///   - `drop` on `-1` (sole-owned MT): skips `atomicrmw add`, executes
+///     `fence acquire` (synchronizing with prior `Release` decrements in the
+///     negative-RC RMW release sequence), restores `rc = +1` (preserving
+///     `kind` and `layout`), and jumps directly to `cinch_drop_slow`.
+///   - `drop` on `<= -2`: `atomicrmw add 1 release`, acquiring and repairing
+///     the carry out of bit 34 into `kind` if it took the last reference.
+///   - `dup` on all `< 0` (including `-1`): MUST remain atomic (`atomicrmw sub
+///     1 monotonic` + `-2^33` overflow trap) because `dup` may run on a borrowed
+///     projection of a `rc == -1` child inside an MT-shared `rc == -2` parent.
+fn rc_inline(b: &mut Builder, drop: bool, w: &str, class: Class, frame: bool) {
     let lblock = b.label();
     let ldone = b.label();
     let (word, skip) = if class == Class::TObj {
@@ -10989,19 +10877,16 @@ fn rc_inline(b: &mut Builder, drop: bool, w: &str, class: Class, frame: bool, co
     b.line(&format!(
         "{hp} = getelementptr inbounds i8, ptr {p}, i64 -8"
     ));
-    let h = header_load_mt(b, &hp, concurrent);
+    let h = header_load(b, &hp);
     let top = b.reg();
     b.line(&format!("{top} = shl i64 {h}, {RC_TOP_SHIFT}"));
     let one = 1u64 << block::RC_SHIFT;
     let top_one = 1i64 << RC_TOP_SHIFT;
-    let (lplain, lother) = (b.label(), b.label());
-    let lmt = concurrent.then(|| b.label());
+    let top_neg_one = -(1i64 << RC_TOP_SHIFT);
+    let (lplain, lother, lmt) = (b.label(), b.label(), b.label());
     // A frame block's count is `RC_FRAME`, and a released one's is
     // `RC_FRAME_RELEASED` (block_kinds.rs): neither is ever counted, so
-    // neither is a plain or a shared count. One signed compare excludes
-    // both, and the arm is present exactly when this module can hold or
-    // receive a frame block, which keeps every other module's helper
-    // byte-identical to the one it always had.
+    // neither is a plain or a shared count.
     let not_frame = frame.then(|| {
         let nf = b.reg();
         b.line(&format!("{nf} = icmp slt i64 {top}, {RC_FRAME_RELEASED_TOP}"));
@@ -11033,6 +10918,7 @@ fn rc_inline(b: &mut Builder, drop: bool, w: &str, class: Class, frame: bool, co
     b.start(&lother);
     let lslow_lbl = drop.then(|| b.label());
     if let Some(lslow) = &lslow_lbl {
+        let ldemote = b.label();
         let lframe = not_frame.as_ref().map(|_| b.label());
         let frame_arm = match &lframe {
             Some(lf) => format!(
@@ -11040,19 +10926,26 @@ fn rc_inline(b: &mut Builder, drop: bool, w: &str, class: Class, frame: bool, co
             ),
             None => String::new(),
         };
-        let default_label = lmt.as_deref().unwrap_or(&ldone);
         b.line(&format!(
-            "switch i64 {top}, label %{default_label} [\n  i64 0, label %{ldone}\n  i64 {top_one}, label %{lslow}{frame_arm}\n]"
+            "switch i64 {top}, label %{lmt} [\n  i64 0, label %{ldone}\n  i64 {top_one}, label %{lslow}\n  i64 {top_neg_one}, label %{ldemote}{frame_arm}\n]"
         ));
         b.start(lslow);
         b.line(&format!("call void @cinch_drop_slow(i64 {word})"));
         b.line(&format!("br label %{ldone}"));
+        b.start(&ldemote);
+        let dm_hi = b.reg();
+        let dm_fresh = b.reg();
+        b.line("fence acquire");
+        b.line(&format!("{dm_hi} = and i64 {h}, {}", HEADER_RC_MASK as i64));
+        b.line(&format!("{dm_fresh} = or i64 {dm_hi}, {}", block::RC_FRESH));
+        b.line(&format!("store i64 {dm_fresh}, ptr {hp}, align 8"));
+        b.line(&format!("br label %{lslow}"));
         if let Some(lf) = lframe {
             b.start(&lf);
             b.line(&format!("call void @cinch_frame_release(i64 {word})"));
             b.line(&format!("br label %{ldone}"));
         }
-    } else if let Some(lmt) = &lmt {
+    } else {
         let shared = b.reg();
         b.line(&format!("{shared} = icmp ne i64 {top}, 0"));
         let shared = match &not_frame {
@@ -11064,41 +10957,37 @@ fn rc_inline(b: &mut Builder, drop: bool, w: &str, class: Class, frame: bool, co
             None => shared,
         };
         b.line(&format!("br i1 {shared}, label %{lmt}, label %{ldone}"));
-    } else {
-        b.line(&format!("br label %{ldone}"));
     }
-    if let Some(lmt) = lmt {
-        b.start(&lmt);
-        if let Some(lslow) = &lslow_lbl {
-            let lrel = b.label();
-            let mt_old = b.reg();
-            let mt_top = b.reg();
-            let mt_last = b.reg();
-            let mt_hi = b.reg();
-            let mt_fresh = b.reg();
-            b.line(&format!("{mt_old} = atomicrmw add ptr {hp}, i64 {one} release, align 8"));
-            b.line(&format!("{mt_top} = shl i64 {mt_old}, {RC_TOP_SHIFT}"));
-            b.line(&format!("{mt_last} = icmp eq i64 {mt_top}, {}", -(1i64 << RC_TOP_SHIFT)));
-            b.line(&format!("br i1 {mt_last}, label %{lrel}, label %{ldone}"));
-            b.start(&lrel);
-            b.line("fence acquire");
-            b.line(&format!("{mt_hi} = and i64 {mt_old}, {}", HEADER_RC_MASK as i64));
-            b.line(&format!("{mt_fresh} = or i64 {mt_hi}, {}", block::RC_FRESH));
-            b.line(&format!("store i64 {mt_fresh}, ptr {hp}"));
-            b.line(&format!("br label %{lslow}"));
-        } else {
-            let ltrap = b.label();
-            let mt_old = b.reg();
-            let mt_top = b.reg();
-            let mt_ovf = b.reg();
-            b.line(&format!("{mt_old} = atomicrmw sub ptr {hp}, i64 {one} monotonic, align 8"));
-            b.line(&format!("{mt_top} = shl i64 {mt_old}, {RC_TOP_SHIFT}"));
-            b.line(&format!("{mt_ovf} = icmp sle i64 {mt_top}, {RC_ATOMIC_OVERFLOW_TOP}"));
-            b.line(&format!("br i1 {mt_ovf}, label %{ltrap}, label %{ldone}"));
-            b.start(&ltrap);
-            b.line("call void @llvm.trap()");
-            b.line("unreachable");
-        }
+    b.start(&lmt);
+    if let Some(lslow) = &lslow_lbl {
+        let lrel = b.label();
+        let mt_old = b.reg();
+        let mt_top = b.reg();
+        let mt_last = b.reg();
+        let mt_hi = b.reg();
+        let mt_fresh = b.reg();
+        b.line(&format!("{mt_old} = atomicrmw add ptr {hp}, i64 {one} release, align 8"));
+        b.line(&format!("{mt_top} = shl i64 {mt_old}, {RC_TOP_SHIFT}"));
+        b.line(&format!("{mt_last} = icmp eq i64 {mt_top}, {top_neg_one}"));
+        b.line(&format!("br i1 {mt_last}, label %{lrel}, label %{ldone}"));
+        b.start(&lrel);
+        b.line("fence acquire");
+        b.line(&format!("{mt_hi} = and i64 {mt_old}, {}", HEADER_RC_MASK as i64));
+        b.line(&format!("{mt_fresh} = or i64 {mt_hi}, {}", block::RC_FRESH));
+        b.line(&format!("store i64 {mt_fresh}, ptr {hp}"));
+        b.line(&format!("br label %{lslow}"));
+    } else {
+        let ltrap = b.label();
+        let mt_old = b.reg();
+        let mt_top = b.reg();
+        let mt_ovf = b.reg();
+        b.line(&format!("{mt_old} = atomicrmw sub ptr {hp}, i64 {one} monotonic, align 8"));
+        b.line(&format!("{mt_top} = shl i64 {mt_old}, {RC_TOP_SHIFT}"));
+        b.line(&format!("{mt_ovf} = icmp sle i64 {mt_top}, {RC_ATOMIC_OVERFLOW_TOP}"));
+        b.line(&format!("br i1 {mt_ovf}, label %{ltrap}, label %{ldone}"));
+        b.start(&ltrap);
+        b.line("call void @llvm.trap()");
+        b.line("unreachable");
     }
     b.start(&ldone);
 }

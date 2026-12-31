@@ -23,6 +23,9 @@ pub const PROFILE_FLAGS: &[&str] = &[
     "--rc-debug",
     "--no-reclaim",
     "--portable-isa",
+    "--latency",
+    "--throughput",
+    "--release",
 ];
 
 pub const TOOLING_TARGETS: &[&str] = &[
