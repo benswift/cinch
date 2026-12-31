@@ -59,6 +59,10 @@ for step in "$@"; do
     package)
       revision=$(git rev-parse HEAD)
       test "${CINCH_REVISION:-$revision}" = "$revision"
+      if [[ "$system" == *-linux && -z ${CINCH_LLD:-} ]]; then
+        lld_dir=$(nix build --accept-flake-config --no-link --print-out-paths .#cinch-lld)
+        export CINCH_LLD="$lld_dir/bin/ld.lld"
+      fi
       cargo run --release --offline --manifest-path tools/cinch-bootstrap/Cargo.toml \
         --bin cinch-nightly -- package --ladder result-ladder \
         --system "$system" --revision "$revision" --out dist
