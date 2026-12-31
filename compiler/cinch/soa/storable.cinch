@@ -497,7 +497,7 @@ pcol-raw-bytes col = case col of
 -- after freezing. Temporary RC references from lowering can outlive
 -- a move, so an RC test here would copy whole columns on every push.
 -- PackedCol remains persistent and still needs copy-on-write.
-data %1 ColBuilder idx a
+data ColBuilder idx a
   | MkColBuilder: Bytes -> U64 -> U64 -> ColBuilder idx a
 
 -- | Immutable `Share`-safe zero-copy flat byte column view (`cap == 0`).

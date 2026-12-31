@@ -647,7 +647,7 @@ is-closure-usage-wrapper head = case head of
 
 -- ANF owns both columns until publication. Keep the builder linear even
 -- across reads so intermediate references cannot cause full-column COW.
-data %1 TypeBuilder
+data TypeBuilder
   | TypeBuilder: ColBuilder TypeId TypeRow -> ColBuilder TypeId U32 -> ExtraPool -> TypeDedup -> TypeBuilder
 
 type-builder-with-capacity: U64 -> TypeBuilder

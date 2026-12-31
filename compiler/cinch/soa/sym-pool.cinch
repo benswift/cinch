@@ -332,7 +332,7 @@ data SymPool = {
 -- During lowering only the forward index is queried. Keep the names in
 -- reverse insertion order until publication, when one dense array suffices
 -- for all readers. A flag row and its name always share the same index.
-data %1 SymBuilder
+data SymBuilder
   | SymBuilder: List String -> HashMap String U64 -> ColBuilder SymId U16 -> SymBuilder
 
 push-symbol: List String -> HashMap String U64 -> (ColBuilder SymId U16) %1 -> String -> (SymBuilder, U32)

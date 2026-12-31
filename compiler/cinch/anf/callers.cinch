@@ -62,7 +62,7 @@ lookup-sym-def sym-to-def sym =
 data CallerIndex
   | CallerIndex: FrozenCol DefId U64 -> FrozenCol U64 U64 -> CallerIndex
 
-data %1 CallerBuilder
+data CallerBuilder
   | CallerBuilder: ColBuilder DefId U64 -> ColBuilder U64 U64 -> CallerBuilder
 
 fill-heads: U32 -> U32 -> (ColBuilder DefId U64) %1 -> ColBuilder DefId U64

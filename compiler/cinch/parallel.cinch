@@ -302,30 +302,32 @@ apply-worker-budget count =
   if count == 0 then ()
   else parWorkers count
 
-foreign import ccall "cinch.runtime.arenaEnterPhase" phase-arena-enter: I64 -> I64
-foreign import ccall "cinch.runtime.arenaExitPhase" phase-arena-exit: I64 -> I64
+foreign import ccall "cinch.runtime.arenaNew" phase-arena-enter: I64 -> I64
+foreign import ccall "cinch.runtime.arenaLeave" phase-arena-exit: I64 -> I64
 
--- Run a pure check returning `Option e` inside a short-lived phase arena.
--- `None` carries no heap pointer, so on the happy path every intermediate
--- block is reclaimed wholesale on exit. On the rare `Some _` error path,
--- the arena is exited first and `f x` is recomputed on the counted heap.
+phase-option-is-none: forall e. Option e -> Bool
+phase-option-is-none opt = case opt of
+  None -> True
+  Some _ -> False
+
+phase-list-is-empty: forall e. list/List e -> Bool
+phase-list-is-empty xs = case xs of
+  [] -> True
+  _ : _ -> False
+
 with-phase-arena-option: forall a e. I64 -> (a -> Option e) -> a -> Option e
 with-phase-arena-option bytes f x =
   case phase-arena-enter bytes of
-    h -> case f x of
-      None -> (case phase-arena-exit h of _ -> None)
-      Some _ -> (case phase-arena-exit h of _ -> f x)
+    h -> case phase-option-is-none (f x) of
+      True -> (case phase-arena-exit h of _ -> None)
+      False -> (case phase-arena-exit h of _ -> f x)
 
--- Run a pure check returning `List e` inside a short-lived phase arena.
--- `[]` carries no heap pointer, so on the happy path every intermediate
--- block is reclaimed wholesale on exit. On the rare non-empty error path,
--- the arena is exited first and `f x` is recomputed on the counted heap.
 with-phase-arena-list: forall a e. I64 -> (a -> list/List e) -> a -> list/List e
 with-phase-arena-list bytes f x =
   case phase-arena-enter bytes of
-    h -> case f x of
-      [] -> (case phase-arena-exit h of _ -> [])
-      _ : _ -> (case phase-arena-exit h of _ -> f x)
+    h -> case phase-list-is-empty (f x) of
+      True -> (case phase-arena-exit h of _ -> [])
+      False -> (case phase-arena-exit h of _ -> f x)
 
 with-phase-arena-chunked-loop: forall a e. I64 -> (list/List a -> list/List e) -> list/List (list/List a) -> list/List (list/List e) -> list/List e
 with-phase-arena-chunked-loop bytes f chunks acc = case chunks of
