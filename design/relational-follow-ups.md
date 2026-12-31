@@ -142,6 +142,8 @@ The [interprocedural fixture](../seed/tests/cinch/safe_bytes/interprocedural_byt
 
 There is no runtime ownership test, pointer-identity assumption or new public way to extract string storage. The [copy-on-write fixture](../seed/tests/cinch/cow_sequences/run_mut_and_bytes_with_mut_are_pure_and_leak_free.cinch) separately checks that editing a shared snapshot preserves its predecessor and returns the previous byte.
 
+[Compiling Cinch Datalog into native compiler analyses](compiled-relational-analyses.md) proposes generating these summaries from rules and compares three native execution plans.
+
 ### How the planner and encoder preserve meaning
 
 A request names a table and a key. The planner distinguishes a whole row from a field and retains the owner and both field names in projection order for pairs. An empty field name no longer stands for membership. The seed also keeps pairs structured through planning. Both compilers require evidence for the hash function from the declared type. The [alias test](../seed/tests/cinch/cinch_datalog/unspecialized_key.cinch) checks that the planner falls back to a scan for both an empty table and a populated one when it cannot resolve the alias. The existing library ABI still accepts textual labels.
