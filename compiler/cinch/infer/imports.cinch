@@ -1252,10 +1252,10 @@ indexable-constructor-pattern pat = case pat of
 bind-constructor-refined: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Pat -> UType -> list/List Nat -> Store -> (list/List CheckedBinding, CorePattern, list/List (Nat, UType), list/List Nat, UType, Store)
 bind-constructor-refined classes kinds families env locals sp ps ty local-ids st = case ps of
   PArgsEnd s -> (env, CPDone s, [], local-ids, ty, st)
-  PArg s p rest -> case normalize st ty of
+  PArg s p rest -> let current = normalize st ty in case arrow-shape current of
     UPi id name domain row result ->
-      let field-pattern = if pi-dependent ty then indexable-constructor-pattern p else p in
-      (case bind-arrow-pattern classes kinds families env locals field-pattern ty st of
+      let field-pattern = if pi-dependent current then indexable-constructor-pattern p else p in
+      (case bind-arrow-pattern classes kinds families env locals field-pattern current st of
         (bound, pattern, effects, out, checked) ->
           let next-ids = pattern-local-id pattern <> local-ids in
           case bind-constructor-refined classes kinds families bound locals sp rest out next-ids (include-effects s effects (URow UEnd) checked) of
@@ -1263,9 +1263,14 @@ bind-constructor-refined classes kinds families env locals sp ps ty local-ids st
     UProofFun predicate row result -> case bind-proof-pattern kinds env locals p predicate (include-effects s row (URow UEnd) st) of
       (bound, pattern, sb) -> case bind-constructor-refined classes kinds families bound locals sp rest result local-ids sb of
         (final, patterns, refs, all-ids, final-res, done) -> (final, CPField s pattern patterns, refs, all-ids, final-res, done)
-    UFun a b -> case bind-pattern-refined classes kinds families env locals p a st of
-      (bound, pattern, r1, sb) -> case bind-constructor-refined classes kinds families bound locals sp rest b local-ids sb of
-        (final, patterns, r2, all-ids, final-res, ss) -> (final, CPField s pattern patterns, r1 <> r2, all-ids, final-res, ss)
+    UFun a b ->
+      if erased-value-arrow current then
+        (case bind-erased-value-pattern kinds env locals p a st of
+          (bound, pattern, sb) -> case bind-constructor-refined classes kinds families bound locals sp rest b local-ids sb of
+            (final, patterns, refs, all-ids, final-res, ss) -> (final, CPField s pattern patterns, refs, all-ids, final-res, ss))
+      else case bind-pattern-refined classes kinds families env locals p a st of
+        (bound, pattern, r1, sb) -> case bind-constructor-refined classes kinds families bound locals sp rest b local-ids sb of
+          (final, patterns, r2, all-ids, final-res, ss) -> (final, CPField s pattern patterns, r1 <> r2, all-ids, final-res, ss)
     other -> (env, CPWild sp UError, [], local-ids, ty, add-error sp "too many constructor pattern arguments" st)
   other -> (env, CPWild sp UError, [], local-ids, ty, add-error sp "malformed constructor pattern spine" st)
 

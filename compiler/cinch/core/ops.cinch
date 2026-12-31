@@ -1,6 +1,7 @@
 import algebra/semigroup
 import cinch/bit-vector-proof
 import cinch/body-contract
+import cinch/builtin (runtime-intrinsic-opaque-write)
 import cinch/bytes-content
 import cinch/core/syntax (
   CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
@@ -75,7 +76,7 @@ export CBWord, CBWorld, CoreByteEquality, CoreBytesLeaf, CoreBytesValue, CoreByt
   CoreClause (..), CoreDefinition (..), index-core-defs, CoreObservationFrame, CoreTypeMapPath,
   ProofScope (..), TotalCoreIndex (..), TotalCoreSources (..), abstract-term,
   alternative-covers-using, body-call-key, body-key-binding
-export bool-type, borrowed-carrier, byte-length-function, bytes-write-intrinsic, call-operand-writes, pair-writes,
+export bool-type, borrowed-carrier, byte-length-function, call-operand-writes, pair-writes,
   clauses-metas, copy-out-type, core-builtin-constructor-value, core-byte-zero-index,
   core-bytes-remove-local, core-definition-has-proof-todo, core-mutable-writes,
   core-observations-without, core-proof-acyclic, core-proof-definition-scope,
@@ -550,31 +551,11 @@ opaque-call-writes sp term = case term of
   CDischarge at ty evidence _ body -> opaque-call-writes sp body
   CLocal at ty id name actuals -> [(sp, None)]
   other -> []
--- Each of these operations writes its first argument. In particular,
--- bytesCopy may read an immutable source but needs a writable destination.
-bytes-write-intrinsic: String -> Bool
-bytes-write-intrinsic name =
-  name == "cinch.runtime.bytesSet"
-  || name == "cinch.runtime.bytesSetU8" || name == "cinch.runtime.bytesSetU8At"
-  || name == "cinch.runtime.bytesStoreLe32" || name == "cinch.runtime.bytesStoreLe32At"
-  || name == "cinch.runtime.bytesStoreLe64" || name == "cinch.runtime.bytesStoreLe64At"
-  || name == "cinch.runtime.bytesStoreU128" || name == "cinch.runtime.bytesStoreU128At"
-  || name == "cinch.runtime.bytesCopy"
-
 opaque-symbol-writes: Span -> String -> String -> list/List (Span, Option UType)
 opaque-symbol-writes sp name role =
   if name == bytes-len-global || name == bytes-get-global then []
   else if role == "foreign" || name == "b.eval"
-    || (role == "intrinsic" && (bytes-write-intrinsic name || name == "cinch.runtime.bytesNew"
-      || name == "cinch.runtime.slotsWrite" || name == "cinch.runtime.slotsTake"
-      || name == "cinch.runtime.slotsMove" || name == "cinch.runtime.slotsClear"
-      || name == "cinch.runtime.slotsNew" || name == "cinch.runtime.slotsEnsureUnique"
-      || name == "cinch.runtime.managedNew" || name == "cinch.runtime.localManagedNew"
-      || name == "cinch.runtime.ownedNew" || name == "cinch.runtime.managedBorrow"
-      || name == "cinch.runtime.localManagedBorrow" || name == "cinch.runtime.ownedBorrow"
-      || name == "cinch.runtime.ownedWithMut" || name == "cinch.runtime.ownedIntoRaw"
-      || name == "cinch.runtime.slotsCopy" || name == "cinch.runtime.arrayEnsureUnique"
-      || name == "cinch.runtime.arrayTakeSlot" || name == "cinch.runtime.arrayPutSlot"))
+    || (role == "intrinsic" && runtime-intrinsic-opaque-write name)
     || name == bytes-set-global
     || name == bytes-copy-range-global
     || name == bytes-new-global then [(sp, None)] else []

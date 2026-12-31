@@ -45,7 +45,7 @@ import cinch/type (
 import cinch/type/subst (kind-equal, refinement-view, type-kind, valid-app-arg-kind, valid-type)
 import cinch/type/syntax (
   KProp, KType, Quant, TypeFamilyRuleSet, UApp, UArg, UBound, UCon, UEnd, UError, UFun, UFunEff,
-  UIndex, UPi, UProofFun, URefine, URequire, URigid, URow, UTuple, UType
+  UIndex, UPi, UProofFun, URefine, URequire, URigid, URow, UTuple, UType, UUsageArrow
 )
 import data/bool as bool
 import data/hash-map (HashMap, empty)
@@ -459,6 +459,7 @@ bind-local id sc locals = case lookup id locals of Some prior -> None; None -> S
 -- their fields can be eliminated.
 constructor-result: UType -> UType
 constructor-result ty = case ty of
+  UUsageArrow _ arrow -> constructor-result arrow
   UFun argument result -> constructor-result result
   UFunEff argument effects result -> constructor-result result
   UProofFun predicate effects result -> constructor-result result

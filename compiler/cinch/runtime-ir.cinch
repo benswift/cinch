@@ -13,8 +13,9 @@ import cinch/elaboration (elaboration-core, elaboration-data, elaboration-effect
 import cinch/object (LssTarget, LssUnitSummary, ResultCprContract, ResultCsrContract, RuntimeObject, llvm-object-symbol)
 import cinch/ad (lower-ad-program, lower-ad-program-with-source)
 import cinch/partial-eval/worker-check (WorkerReplay)
+import cinch/partial-eval/runtime-latch (fold-inactive-runtime-latch)
 import cinch/partial-eval (worker-journal, LssStats, lss-compute-export-summaries, lss-stats-summary, partial-eval-program-with-scope-object-inline-hints-stats-and-source)
-import cinch/lowering-scope (lowering-scope-allows-cross-def)
+import cinch/lowering-scope (LoweringScope, lowering-scope-allows-cross-def)
 import cinch/core/syntax (CApply, CLocal, CPVar, CUse, CoreConstructor, CoreData, CoreGiven, CorePattern, CoreTerm, UnpackedRecord, core-constructor-fields, core-data-constructors, core-data-layout, core-data-name, core-data-params, core-type)
 import cinch/core/ops (CoreClause, CoreDefinition, index-core-defs, opening-value-types)
 import cinch/foreign
@@ -350,8 +351,13 @@ library-default-definitions export-filter definitions w = case definitions of
   [] -> Ok []
   d : rest -> case library-default-definitions export-filter rest w of
     Err message -> Err message
-    Ok more -> if repr-param-count (scheme-params (d.scheme)) > 0 then Ok more else
-      case library-root-shape w d [] of
+    Ok more ->
+      if d.name == "main" then
+        (case library-root-shape w d [] of
+          None -> Ok more
+          Some _ -> Err "library objects cannot contain the process entry")
+      else if bool/not (library-source-name (d.name)) || repr-param-count (scheme-params (d.scheme)) > 0 then Ok more
+      else case library-root-shape w d [] of
         None -> Ok more
         Some _ ->
           (case export-global (d.name) of
@@ -771,6 +777,21 @@ program-worker-journal tuning profile reclaim checked =
     worker-journal inline-hints datas spec-instances opaque-roots (specialize-handlers True handler-info (elaboration-effects typed) ad-definitions)
   else []
 
+foreign-units-matching: list/List String -> list/List CheckedBinding -> list/List String
+foreign-units-matching symbols bindings =
+  filter-map (\b -> case checked-foreign-plan b of
+    Some plan ->
+      let sym = (plan.boundary).symbol in
+      if list/elem sym symbols then Some (checked-name b) else None
+    None -> None) bindings
+
+fold-runtime-latch: LoweringScope -> list/List String -> list/List CheckedBinding -> list/List CoreDefinition -> list/List CoreDefinition
+fold-runtime-latch scope roots bindings defs =
+  let queries = foreign-units-matching ["cinch_runtime_is_active"] bindings
+      activators = foreign-units-matching ["cinch_runtime_activate", "cinch_runtime_push_custom", "cinch_runtime_set_backend"] bindings
+  in case fold-inactive-runtime-latch scope roots queries activators defs of
+    (next, _) -> next
+
 emit-runtime-program-for-caps-cached-with-stats-and-source: Option SourceEmissionRequest -> CompileTuning -> String -> TargetCaps -> Bool -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> Option UnitIrCache -> HashMap String Nat -> Result (list/List Diagnostic) (String, UnitIrCache, Nat, Nat, LssStats, Option SourceEmission)
 emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning header caps inlining debug reclaim checked provider cache dirty-names =
   let wasm = is-wasm-arch (caps.caps-arch) in
@@ -793,7 +814,13 @@ emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning
   let inline-hints = collect-inline-hints checked in
   let reduction = prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed) in
   let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction ad-source) in
-  let (extra-datas, definitions, lss-stats, final-source) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider ad-source datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
+  let export-root-names = list/map (\pair -> case pair of (n, _) -> n) exports in
+  let (_, _, alloc-hook-roots) = resolve-global-alloc-init (checked.surface.modules) ad-definitions "" in
+  let entry-roots = case runtime-entry ad-definitions None of
+        Ok (Some d) -> d.name : (list/map (\pair -> case pair of (n, _) -> n) alloc-hook-roots <> export-root-names)
+        _ -> "main" : (list/map (\pair -> case pair of (n, _) -> n) alloc-hook-roots <> export-root-names) in
+  let latched-defs = fold-runtime-latch scope entry-roots (elaboration-bindings typed) (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
+  let (extra-datas, definitions, lss-stats, final-source) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider ad-source datas spec-instances opaque-roots latched-defs in
   let all-datas = datas <> extra-datas in
   let (bindings, anf-bundle) = index-bindings-and-anf checked definitions in
   let info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances bindings [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction final-source in
@@ -1210,7 +1237,8 @@ emit-runtime-test-harness-for-profile-tuned tuning profile inlining debug reclai
       let inline-hints = collect-inline-hints checked in
       let reduction = prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed) in
       let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None) in
-      let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider None datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
+      let latched-defs = fold-runtime-latch scope (list/map (\x -> x.core-name) tests) (elaboration-bindings typed) (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
+      let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider None datas spec-instances opaque-roots latched-defs in
       let all-datas = datas <> extra-datas
           (bindings, anf-bundle) = index-bindings-and-anf checked definitions
           info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances bindings [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None
@@ -1790,7 +1818,8 @@ emit-runtime-bench-harness-for-profile-tuned tuning profile inlining debug recla
       let inline-hints = collect-inline-hints checked in
       let reduction = prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed) in
       let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None) in
-      let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider None datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
+      let latched-defs = fold-runtime-latch scope (list/map (\x -> x.core-name) benches) (elaboration-bindings typed) (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
+      let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-inline-hints-stats-and-source scope inline-hints spec-depths provider None datas spec-instances opaque-roots latched-defs in
       let all-datas = datas <> extra-datas
           (bindings, anf-bundle) = index-bindings-and-anf checked definitions
           info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances bindings [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None

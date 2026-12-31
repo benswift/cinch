@@ -61,7 +61,7 @@ import cinch/type/subst (kind-equal, type-kind, typed-index-admissible, valid-ty
 import cinch/type/syntax (
   KProp, KRegion, KType, Quant, UApp, UBound, UCon, UEnd, UFun, UFunEff, UIndex, UIndexByteLength,
   UIndexForget, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UPi, UProofFun,
-  URefine, URequire, URow, UType, UUsageArrow, type-free-bound, value-carrier, value-kind
+  URefine, URequire, URow, UType, UUsageArrow, UsageZero, type-free-bound, value-carrier, value-kind
 )
 import cinch/unpack-match (
   lower-unpacked-patterns, lower-unpacked-patterns-with-source, needs-unpacked-patterns
@@ -435,6 +435,11 @@ apply-quant: UType -> Quant -> UType
 apply-quant result q = UApp result (UBound (q.id) (q.name) (q.kind))
 constructor-shape: RuntimeContext -> UType -> UType -> Bool
 constructor-shape context result ty = case ty of
+  UUsageArrow UsageZero arrow -> case arrow of
+    UFun _ more -> constructor-shape context result more
+    UPi _ _ _ (URow UEnd) more -> constructor-shape context result more
+    other -> False
+  UUsageArrow _ arrow -> constructor-shape context result arrow
   UFun domain more -> word-type context domain && constructor-shape context result more
   UPi id name domain (URow UEnd) more -> word-type context domain && constructor-shape context result more
   UProofFun predicate (URow UEnd) more -> valid-type predicate && kind-equal (type-kind predicate) KProp
@@ -473,6 +478,11 @@ same-data-head ty owner = case type-head ty of
   other -> False
 gadt-constructor-shape: RuntimeContext -> String -> UType -> Bool
 gadt-constructor-shape context owner ty = case ty of
+  UUsageArrow UsageZero arrow -> case arrow of
+    UFun _ more -> gadt-constructor-shape context owner more
+    UPi _ _ _ (URow UEnd) more -> gadt-constructor-shape context owner more
+    other -> False
+  UUsageArrow _ arrow -> gadt-constructor-shape context owner arrow
   UFun domain more -> word-type context domain && gadt-constructor-shape context owner more
   UPi id name domain (URow UEnd) more -> word-type context domain && gadt-constructor-shape context owner more
   UProofFun predicate (URow UEnd) more -> valid-type predicate && kind-equal (type-kind predicate) KProp

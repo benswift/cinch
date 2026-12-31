@@ -31,7 +31,7 @@ import cinch/type/syntax (
   UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit,
   UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr,
   UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire,
-  URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, cell, index-of-type,
+  URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, UsageZero, cell, index-of-type,
   number-literal-valid, quants-list, type-all-ids, value-carrier, value-kind
 )
 import data/bool as bool
@@ -335,7 +335,17 @@ core-data-params d = case d of MkCoreData s name k qs constructors -> qs; WithLa
 core-data-constructors: CoreData -> list/List CoreConstructor
 core-data-constructors d = case d of MkCoreData s name k qs constructors -> constructors; WithLayout layout bare -> core-data-constructors bare
 constructor-fields: UType -> list/List UType
-constructor-fields ty = case ty of UPi id name a row b -> a : (constructor-fields b); UFun a b -> a : (constructor-fields b); UProofFun predicate row result -> constructor-fields result; other -> []
+constructor-fields ty = case ty of
+  UUsageArrow UsageZero arrow -> case arrow of
+    UFun _ b -> constructor-fields b
+    UPi _ _ _ _ b -> constructor-fields b
+    UFunEff _ _ b -> constructor-fields b
+    other -> []
+  UUsageArrow _ arrow -> constructor-fields arrow
+  UPi id name a row b -> a : (constructor-fields b)
+  UFun a b -> a : (constructor-fields b)
+  UProofFun predicate row result -> constructor-fields result
+  other -> []
 core-constructor-fields: CoreConstructor -> list/List UType
 core-constructor-fields c = constructor-fields (scheme-body (c.constructor-scheme))
 constructors-closed: list/List CoreConstructor -> Bool
