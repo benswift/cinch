@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, A
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::park::Parker;
+use crate::park::{Parker, WakeBatch};
 
 // Exact constants from `effect/scheduler/kernel.cinch`.
 const TAG_EMPTY: u64 = 0;
@@ -439,7 +439,7 @@ impl Reactor {
         (-1, 38)
     }
 
-    fn on_edge(&self, fd: i64, event_gen: u64, write: bool, to_wake: &mut Vec<Parker>) {
+    fn on_edge(&self, fd: i64, event_gen: u64, write: bool, to_wake: &mut WakeBatch) {
         let Some(pd_ptr) = self.fds.get(fd) else {
             return;
         };
@@ -468,7 +468,7 @@ impl Reactor {
     /// Reap OS readiness events and optional `io_uring` completions.
     /// `timeout_ns == Some(0)` is non-blocking; `None` waits indefinitely.
     pub(crate) fn poll(&self, timeout_ns: Option<i64>) -> usize {
-        let mut to_wake = Vec::new();
+        let mut to_wake = WakeBatch::new();
         #[cfg(target_os = "linux")]
         {
             let mut events = [crate::sys::EpollEvent::default(); 128];
@@ -531,9 +531,7 @@ impl Reactor {
         let _ = timeout_ns;
 
         let woken = to_wake.len();
-        for p in to_wake {
-            p.unpark();
-        }
+        to_wake.wake_all();
         woken
     }
 }
@@ -548,11 +546,9 @@ pub(crate) fn poll_nonblocking() {
     #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         if crate::sched::uring::has_unreaped_cqes() {
-            let mut to_wake = Vec::new();
+            let mut to_wake = WakeBatch::new();
             crate::sched::uring::reap_completions(&mut to_wake);
-            for p in to_wake {
-                p.unpark();
-            }
+            to_wake.wake_all();
         }
     }
     if try_claim_poller() {
@@ -577,11 +573,9 @@ pub(crate) fn poll_blocking(timeout: Option<Duration>) {
     {
         if crate::sched::uring::has_unreaped_cqes() {
             POLLER_SLEEPING.store(false, Ordering::SeqCst);
-            let mut to_wake = Vec::new();
+            let mut to_wake = WakeBatch::new();
             crate::sched::uring::reap_completions(&mut to_wake);
-            for p in to_wake {
-                p.unpark();
-            }
+            to_wake.wake_all();
             return;
         }
     }

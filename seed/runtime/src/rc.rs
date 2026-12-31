@@ -40,35 +40,106 @@
 //! untouched by the release, so a released block still reads its tag and
 //! its map.
 //!
-//! # Counts shared across tasks
+//! # Counts shared across tasks (Reversible Biased Perceus)
 //!
-//! A positive count is single-threaded: only one thread can reach the
-//! block, and its count changes with ordinary loads and stores. A negative
-//! count `-n` is atomic: `n` references, held by any number of threads,
-//! changed only by atomic read-modify-writes ([`cinch_dup_mt`],
-//! [`cinch_drop_mt`]). A block becomes atomic by marking, never the other
-//! way: [`cinch_mark_mt`] negates the count of every mortal block
-//! reachable from a task body before its thread starts (mark on spawn,
-//! section 8), so the marked set is closed under reachability and an
-//! unmarked block is reachable from one thread only. Blocks are immutable
-//! once built, apart from slots their maps do not scan (a memo cell's
-//! value, a knot's value), so a marked block never gains an unmarked
-//! child. A block allocated later is unmarked, and stays thread-local
-//! until a spawn marks it or a join hands it, with its finished task's
-//! whole history, to the joiner.
+//! ## Signed-RC state machine
 //!
-//! The count is the low `RC_BITS` of the header word, in two's
-//! complement. An atomic dup subtracts one from the whole word: the field
-//! of `-n` is `2^RC_BITS - n`, which never borrows from the kind above it.
-//! An atomic drop adds one, which carries into the kind only when it
-//! takes the last reference (`-1` to `0`); the thread that sees that
-//! carry owns the block alone, so it rewrites the header from the value
-//! its read-modify-write returned before anything reads the kind again.
-//! The orderings are `Arc`'s: a dup is relaxed (its caller already holds
-//! a reference, so the count cannot reach zero under it), a drop is a
-//! release, and the drop that takes the last reference is followed by an
-//! acquire fence, so every other thread's use of the block happens before
-//! its release.
+//! Every heap block carries a 35-bit two's-complement reference count in the
+//! low bits of its 64-bit header (`RC_SHIFT == 0`, followed by 5-bit `kind`
+//! and 24-bit `layout`):
+//!
+//! - `rc > 0` (`1 .. RC_FRAME_RELEASED - 1`): **single-threaded (ST)** count,
+//!   owned exclusively by one thread. Mutated with plain non-atomic stores
+//!   after a `load atomic monotonic` header read (which compiles to a single
+//!   ordinary `mov`/`ldr` on x86-64/ARM64 while remaining race-free if the
+//!   block is actually MT).
+//! - `rc == 0` (`RC_IMMORTAL`): **persistent / static / arena** block. Never
+//!   counted and never freed.
+//! - `rc < 0` (`-n`, `RC_MIN .. -1`): **multi-threaded (MT)** atomic count of
+//!   `n` references, shared across threads. `rc == -1` is the **sole-owned MT**
+//!   state (exactly one owning reference remains in the entire process).
+//! - `RC_FRAME` / `RC_FRAME_RELEASED`: stack-allocated frame blocks (see above).
+//!
+//! ## Asymmetric closure invariant (`MT -> ST` forbidden; `ST -> MT` allowed)
+//!
+//! [`cinch_mark_mt`] negates the count of every mortal ST block reachable from
+//! a shared root before another thread can observe it, establishing the
+//! **asymmetric closure invariant**:
+//!
+//! - **Forbidden (`MT -> ST`):** No MT block (`rc < 0`) may ever point to a
+//!   mortal ST block (`rc > 0`). Every mortal child reachable from an MT block
+//!   is itself MT (`rc < 0`).
+//! - **Allowed (`ST -> MT`):** An ST block (`rc > 0`) may freely point to MT
+//!   children (`rc < 0`).
+//!
+//! Because `ST -> MT` is permitted, **lazy O(1) sole-ownership demotion
+//! (`-1 -> +1`) requires zero reverse graph walk**: demoting a sole-owned
+//! parent from `-1` back to `+1` can never create an `MT -> ST` edge (zero
+//! parents point to it!), and any MT children remain `< 0` until they
+//! themselves become sole-owned (`rc == -1`) and heal lazily on contact.
+//!
+//! ## Owned-vs-borrowed soundness boundary
+//!
+//! Lazy `-1 -> +1` demotion is sound **if and only if the caller holds an
+//! owned reference** (1 unit of `|rc|`):
+//!
+//! - **`is_unique` ([`cinch_is_unique`], [`is_unique_or_demote`], and inline
+//!   `@cinch.typed.rc.unique` / `@cinch.rc.unique`)** and **`drop`
+//!   ([`cinch_drop`], [`cinch_drop_mt`], [`release_graph`], inline drop
+//!   helpers)**: the caller holds an *owned* reference. Observing `rc == -1`
+//!   proves `|-1| - 1 = 0` other owning references exist anywhere in the
+//!   universe—no other thread, no parent block, and no shared container holds
+//!   an owning reference, so zero borrowed references can exist on any other
+//!   thread either. Demoting `-1 -> +1` (restoring FBIP in-place reuse in
+//!   `is_unique`, or skipping `atomicrmw add` on final `drop`) is 100%
+//!   data-race-free and preserves `MT -> ST` forbidden.
+//! - **`dup` / `dup.n` ([`cinch_dup`], [`cinch_dup_mt`], inline dup helpers)**:
+//!   MUST NOT demote `-1 -> +2`! A caller may invoke `dup` on a *borrowed*
+//!   projection of a `rc == -1` child owned solely by an MT-shared `rc == -2`
+//!   parent (or inside `RwLock::read`, `MVar::read`, `CustomWaker::wake`, or
+//!   `par_map`). Two threads can concurrently call `dup(child)` while
+//!   `rc(child) == -1`, and the MT parent still points to `child`; demoting
+//!   there would both lose concurrent increments and violate `MT -> ST`
+//!   forbidden. All negative counts in `dup` therefore stay atomic
+//!   (`fetch_sub(1, Relaxed)`).
+//!
+//! ## C11 / RC11 acquire-release proof obligation
+//!
+//! The count occupies the low `RC_BITS` (35 bits) in two's complement. An
+//! atomic dup subtracts 1 (`fetch_sub(1, Relaxed)`), which never borrows from
+//! `kind`. An atomic drop adds 1 (`fetch_add(1, Release)`), which carries into
+//! `kind` only on the `-1 -> 0` transition; the winning thread repairs `kind`
+//! and `layout` from `old`.
+//!
+//! Because *every* mutation of a negative header is an atomic read-modify-write
+//! (`fetch_sub` or `fetch_add`, never a plain store), all negative-RC updates
+//! form a single uninterrupted C++20 `[intro.races]/14` **release sequence**
+//! headed by every prior thread's `Release` drop. Consequently, when a sole
+//! owner observes `rc == -1` via `load atomic monotonic` (`Ordering::Relaxed`)
+//! and executes `fence(Ordering::Acquire)`, C++20 `[atomics.fences]/2`
+//! guarantees that `fence(Acquire)` **synchronizes-with every prior thread's
+//! `Release` decrement** (and any prior spawn/channel/join happens-before).
+//! All prior reads and writes by other threads therefore happen-before the
+//! subsequent plain store `rc = +1`, in-place FBIP mutation, non-atomic ST RC
+//! updates, or deallocation.
+//!
+//! ## O(1) exclusive leaf move transfer ([`cinch_mark_mt_move`])
+//!
+//! When a caller performs an *exclusive move* across a synchronizing handoff
+//! (such as sending on a channel where the sender relinquishes its reference
+//! and the channel never duplicates the stored value), a block with
+//! `rc == +1` AND zero counted pointer children (`is_leaf_block`, `n_ptrs == 0`,
+//! e.g. `Bytes`, `Nat`, `Int`, flat scalar records/closures) can transfer in
+//! O(1) with zero header write and zero graph walk, remaining `rc == +1` (ST)
+//! on the receiving thread.
+//!
+//! **Soundness boundary:**
+//! 1. A `rc == +1` container with counted pointer children (`n_ptrs > 0`) MUST
+//!    NOT skip child walking, because its children may still be aliased
+//!    (`rc >= 2`) on the sending thread.
+//! 2. Non-exclusive [`cinch_mark_mt`] MUST still negate `rc == +1 -> -1` even
+//!    on leaves, because shared containers (`MVar`, `RwLock`, `CustomWaker`,
+//!    `TVar`) may subsequently duplicate the stored leaf concurrently.
 //!
 //! # Release
 //!
@@ -243,8 +314,69 @@ fn check(word: i64, h: u64) {
     }
 }
 
+/// Test whether the caller holds the sole owning reference to the heap block
+/// at `p`, lazily demoting a sole-owned MT block (`rc == -1`) back to
+/// single-threaded (`rc == +1`) in O(1) with zero atomic RMW.
+///
+/// # Safety
+///
+/// `p` is the payload pointer of a live block whose **owned** reference the
+/// caller holds (NEVER a borrowed projection from an MT-shared parent or
+/// container). Because the caller owns 1 reference and `|-1| == 1`, zero other
+/// owners, parents, or borrows can exist anywhere in the process; `fence(Acquire)`
+/// synchronizes with every prior thread's `Release` decrement in the RMW release
+/// sequence before the plain store restores `rc = +1` (preserving `kind` and
+/// `layout`) and before any subsequent FBIP in-place mutation.
+#[inline]
+pub(crate) unsafe fn is_unique_or_demote(p: *mut u8) -> bool {
+    let h = unsafe { block::read_header(p) };
+    match block::rc(h) {
+        block::RC_FRESH => true,
+        -1 => {
+            fence(Ordering::Acquire);
+            let demoted = with_rc(h, block::RC_FRESH);
+            debug_assert_eq!(
+                demoted,
+                block::header(block::RC_FRESH, block::kind(h), block::layout(h))
+            );
+            unsafe { block::write_header(p, demoted) };
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Test whether `word` is a uniquely owned heap block (`rc == +1`, or
+/// sole-owned MT `rc == -1` which is lazily demoted to `+1` in O(1) after an
+/// `Acquire` fence). Returns `1` if unique and `0` otherwise.
+///
+/// # Safety
+///
+/// `word` is 0, an immediate, or a live block word whose **owned** reference
+/// the caller holds (never a borrowed projection of a shared parent).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_is_unique(word: i64) -> i64 {
+    if !is_block_word(word) {
+        return 0;
+    }
+    let raw = untag_block(word);
+    let p = raw as usize as *mut u8;
+    if crate::heap::rc_debug() {
+        let h = unsafe { block::read_header(p) };
+        check(raw, h);
+    }
+    i64::from(unsafe { is_unique_or_demote(p) })
+}
+
 /// Add one reference to the block behind `word`. Immediates, 0 and
 /// immortal blocks are ignored.
+///
+/// All negative counts (including `-1`) take [`dup_atomic`] (`fetch_sub(1,
+/// Relaxed)`): `dup` may be called on a *borrowed* projection of a `rc == -1`
+/// child held inside an MT-shared `rc == -2` parent (or inside `RwLock::read`,
+/// `MVar::read`, `CustomWaker::wake`, or `par_map`), so demoting `-1 -> +2`
+/// here would race with concurrent `dup`s and violate the `MT -> ST` forbidden
+/// closure invariant.
 ///
 /// # Safety
 ///
@@ -272,6 +404,7 @@ pub unsafe extern "C" fn cinch_dup(word: i64) {
             debug_assert_eq!(next, block::header(n + 1, block::kind(h), block::layout(h)));
             unsafe { block::write_header(p, next) };
         }
+        // All MT counts (`<= -1`), including `-1`, MUST stay atomic (see doc above).
         _ => unsafe { dup_atomic(p) },
     }
 }
@@ -280,10 +413,16 @@ pub unsafe extern "C" fn cinch_dup(word: i64) {
 /// only it kept alive) when that was the last. Immediates, 0 and immortal
 /// blocks are ignored.
 ///
+/// When `rc == -1`, the caller consumes the *sole* remaining owning reference
+/// (`|-1| - 1 = 0` other owners, parents, or borrows anywhere). Rather than
+/// issuing an `atomicrmw add`, we pair with prior `Release` decrements via
+/// `fence(Acquire)`, restore `RC_FRESH` (`+1`, preserving `kind` and `layout`),
+/// and enter [`release`] directly with zero atomic RMW.
+///
 /// # Safety
 ///
-/// `word` is 0, an immediate, or a live block word whose reference the
-/// caller owns and does not use again.
+/// `word` is 0, an immediate, or a live block word whose **owned** reference
+/// the caller owns and does not use again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_drop(word: i64) {
     if !is_block_word(word) {
@@ -308,9 +447,22 @@ pub unsafe extern "C" fn cinch_drop(word: i64) {
             debug_assert_eq!(next, block::header(n - 1, block::kind(h), block::layout(h)));
             unsafe { block::write_header(p, next) };
         }
+        // Sole-owned MT block (`rc == -1`): skip `atomicrmw add`, acquire prior
+        // Release drops, restore `+1` preserving kind/layout, and release directly.
+        -1 => {
+            fence(Ordering::Acquire);
+            let restored = with_rc(h, block::RC_FRESH);
+            debug_assert_eq!(
+                restored,
+                block::header(block::RC_FRESH, block::kind(h), block::layout(h))
+            );
+            unsafe { block::write_header(p, restored) };
+            unsafe { release(p, restored, debug) };
+        }
         _ => unsafe { drop_atomic(p, debug) },
     }
 }
+
 
 /// Release the block behind `word`, whose count is one: the reference
 /// being dropped is its last. This is the zero-crossing path of an
@@ -478,21 +630,37 @@ pub unsafe extern "C" fn cinch_dup_mt(word: i64) {
 /// (negative), releasing it when this was the last reference on any
 /// thread. This is the shared path of an inlined drop.
 ///
+/// When `rc == -1`, the caller consumes the sole remaining owning reference
+/// (`|-1| - 1 = 0` other owners anywhere): skip `atomicrmw add`, pair with
+/// prior `Release` drops via `fence(Acquire)`, restore `+1`, and release.
+///
 /// # Safety
 ///
-/// `word` is a live block word with a negative count whose reference the
-/// caller owns and does not use again.
+/// `word` is a live block word with a negative count whose **owned** reference
+/// the caller owns and does not use again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_drop_mt(word: i64) {
     let raw = untag_block(word);
     let p = raw as usize as *mut u8;
     let debug = crate::heap::rc_debug();
+    let h = unsafe { block::read_header(p) };
+    let rc = block::rc(h);
     if debug {
-        let h = unsafe { block::read_header(p) };
         check(raw, h);
-        if block::rc(h) >= 0 {
+        if rc >= 0 {
             corrupt();
         }
+    }
+    if rc == -1 {
+        fence(Ordering::Acquire);
+        let restored = with_rc(h, block::RC_FRESH);
+        debug_assert_eq!(
+            restored,
+            block::header(block::RC_FRESH, block::kind(h), block::layout(h))
+        );
+        unsafe { block::write_header(p, restored) };
+        unsafe { release(p, restored, debug) };
+        return;
     }
     unsafe { drop_atomic(p, debug) }
 }
@@ -593,12 +761,63 @@ unsafe fn take_atomic(p: *mut u8) -> Option<u64> {
     Some(restored)
 }
 
+/// Prepare `word` for an **exclusive cross-thread move transfer** (e.g.,
+/// channel send where the sender relinquishes its reference and the channel
+/// never duplicates the stored value).
+///
+/// # O(1) zero-write, zero-walk fast path for unique leaves
+///
+/// If `word` is a uniquely owned (`rc == +1`) leaf block (`is_leaf_block`,
+/// `n_ptrs == 0` — e.g. `Bytes`, `Nat`, `Int`, flat scalar records/closures),
+/// this function returns immediately in O(1) without negating `rc` or walking
+/// anything: the block remains single-threaded (`rc == +1`) across the
+/// caller's synchronizing handoff (such as a mutex unlock -> lock).
+///
+/// # Soundness boundary
+///
+/// 1. **Aliased leaves (`rc >= 2`):** Another reference still lives on the
+///    sending thread, so we fall through to [`cinch_mark_mt`] (`+n -> -n`).
+/// 2. **Non-leaf containers (`rc == +1`, `n_ptrs > 0`):** Even though the
+///    outer container is uniquely owned, its counted children may still be
+///    aliased (`rc >= 2`) on the sending thread! We MUST fall through to
+///    [`cinch_mark_mt`] so every reachable mortal child is marked atomic.
+/// 3. **Non-exclusive containers (`MVar`, `RwLock`, `CustomWaker`, `TVar`):**
+///    Callers that may later duplicate a stored value from multiple threads
+///    MUST call [`cinch_mark_mt`], NEVER `cinch_mark_mt_move`.
+///
+/// # Safety
+///
+/// `word` is 0, an immediate, or a live block word whose **owned** reference
+/// is being moved exclusively to a single future owner via a synchronizing
+/// handoff, and every unmarked block reachable from it is currently reachable
+/// from this thread only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_mark_mt_move(word: i64) {
+    if !is_block_word(word) {
+        return;
+    }
+    let raw = untag_block(word);
+    let p = raw as usize as *const u8;
+    let h = unsafe { block::read_header(p) };
+    if crate::heap::rc_debug() {
+        check(raw, h);
+    }
+    if block::rc(h) == block::RC_FRESH && unsafe { is_leaf_block(p, h) } {
+        return;
+    }
+    unsafe { cinch_mark_mt(word) };
+}
+
 /// Make every mortal block reachable from `word` atomically counted: the
 /// mark on spawn of design/reclamation.md section 8. The task runtime
 /// calls it on a body closure before the body's thread exists, and the
 /// thread's creation publishes the marks to it. The walk stops at
 /// immortal blocks, which are never counted, and at blocks already
 /// marked, whose reachable blocks are all marked already (module docs).
+///
+/// Unlike [`cinch_mark_mt_move`], this function ALWAYS negates `rc == +1`
+/// leaves to `-1` because callers (`MVar`, `RwLock`, `CustomWaker`, `TVar`,
+/// `view_force`) may subsequently duplicate the stored leaf across threads.
 ///
 /// Uses a fixed 64-entry local stack for the common depth <= 64 case
 /// (zero heap slot mutation and O(1) returns without rescanning), with
@@ -846,12 +1065,14 @@ pub(crate) unsafe fn take_field(word: i64, slot: usize) -> i64 {
     }
     let at = unsafe { p.cast::<i64>().add(slot) };
     let field = unsafe { at.read() };
-    if block::rc(h) == block::RC_FRESH {
-        // Only the caller can reach the block: the slot gives its
+    if unsafe { is_unique_or_demote(p) } {
+        // Only the caller can reach the block (either `rc == +1` or lazily
+        // demoted `-1 -> +1` after `fence(Acquire)`): the slot gives its
         // reference up, and 0 is a word the release skips.
+        let fresh_h = with_rc(h, block::RC_FRESH);
         unsafe {
             at.write(0);
-            release(p, h, crate::heap::rc_debug());
+            release(p, fresh_h, crate::heap::rc_debug());
         }
     } else {
         if unsafe { field_counted(word, slot) } {
@@ -946,6 +1167,14 @@ unsafe fn release_graph(
                         unsafe { block::write_header(c, dec) };
                         None
                     }
+                    // Sole-owned MT child: dying `cur` holds the last ref; skip
+                    // `atomicrmw add`, acquire prior Release drops, restore `+1`.
+                    -1 => {
+                        fence(Ordering::Acquire);
+                        let restored = with_rc(ch, block::RC_FRESH);
+                        unsafe { block::write_header(c, restored) };
+                        Some(restored)
+                    }
                     _ => unsafe { take_atomic(c) },
                 };
                 if let Some(ch) = dying {
@@ -1015,6 +1244,14 @@ unsafe fn release_graph(
                         );
                         unsafe { block::write_header(c, dec) };
                         None
+                    }
+                    // Sole-owned MT child: dying `cur` holds the last ref; skip
+                    // `atomicrmw add`, acquire prior Release drops, restore `+1`.
+                    -1 => {
+                        fence(Ordering::Acquire);
+                        let restored = with_rc(ch, block::RC_FRESH);
+                        unsafe { block::write_header(c, restored) };
+                        Some(restored)
                     }
                     // Shared with other threads: whichever drop takes the last
                     // reference frees it, here or there.
@@ -1929,4 +2166,206 @@ mod tests {
             cinch_drop(pos_w);
         }
     }
+
+    #[test]
+    fn sole_owned_mt_is_unique_demotes_to_st_preserving_kind_and_layout() {
+        crate::block::install_test_layouts();
+        reset_thread_atomic_rc_count();
+        let child = ctor(NIL, &[]);
+        let w = ctor(CONS_O, &[child, immortal_nil()]);
+        let p = w as usize as *const u8;
+        let orig_h = unsafe { read_header(p) };
+        let (orig_kind, orig_layout) = (block::kind(orig_h), block::layout(orig_h));
+
+        // Mark MT (`-1`) then share (`-2`): `cinch_is_unique` must return 0 and NOT demote.
+        unsafe { cinch_mark_mt(w) };
+        assert_eq!((rc_of(w), rc_of(child)), (-1, -1));
+        unsafe { cinch_dup(w) };
+        assert_eq!(rc_of(w), -2);
+        assert_eq!(unsafe { cinch_is_unique(w) }, 0);
+        assert_eq!(rc_of(w), -2);
+
+        // Drop back to sole-owned MT (`-1`): `cinch_is_unique` demotes `-1 -> +1`
+        // in O(1) with zero atomic RMW, preserving exact `kind` and `layout`.
+        unsafe { cinch_drop(w) };
+        assert_eq!(rc_of(w), -1);
+        reset_thread_atomic_rc_count();
+        assert_eq!(unsafe { cinch_is_unique(w) }, 1);
+        assert_eq!(thread_atomic_rc_count(), 0, "demotion must not issue an atomic RMW");
+        let demoted_h = unsafe { read_header(p) };
+        assert_eq!(block::rc(demoted_h), block::RC_FRESH);
+        assert_eq!(
+            (block::kind(demoted_h), block::layout(demoted_h)),
+            (orig_kind, orig_layout),
+            "kind and layout/tag bits must be strictly preserved across -1 -> +1 demotion"
+        );
+        // Asymmetric closure (`ST -> MT` allowed): child stays `-1` without reverse walk.
+        assert_eq!(rc_of(child), -1);
+
+        // Subsequent ST dup/drop on demoted parent use zero atomic RMWs.
+        unsafe {
+            cinch_dup(w);
+            assert_eq!(rc_of(w), 2);
+            cinch_drop(w);
+            assert_eq!(rc_of(w), 1);
+        }
+        assert_eq!(thread_atomic_rc_count(), 0);
+
+        // Re-marking an ST parent pointing to an already-MT child stops at the child.
+        unsafe { cinch_mark_mt(w) };
+        assert_eq!((rc_of(w), rc_of(child)), (-1, -1));
+
+        // Dropping the parent frees parent and child cleanly with 0 atomic RMWs.
+        reset_thread_atomic_rc_count();
+        let freed = freed_by(|| unsafe { cinch_drop(w) });
+        assert_eq!(freed, vec![child as usize, w as usize]);
+        assert_eq!(
+            thread_atomic_rc_count(),
+            0,
+            "dropping sole-owned -1 parent and -1 child must use zero atomic RMWs"
+        );
+    }
+
+    #[test]
+    fn sole_owned_mt_drop_demotes_with_zero_atomic_rmw_and_handles_rc_debug() {
+        crate::block::install_test_layouts();
+        for rc_debug in [false, true] {
+            crate::heap::FORCE_RC_DEBUG.with(|d| d.set(rc_debug));
+            let leaf = ctor(NIL, &[]);
+            let w = ctor(CONS_O, &[leaf, immortal_nil()]);
+            unsafe { cinch_mark_mt(w) };
+            assert_eq!((rc_of(w), rc_of(leaf)), (-1, -1));
+
+            reset_thread_atomic_rc_count();
+            let freed = freed_by(|| unsafe { cinch_drop(w) });
+            assert_eq!(freed, vec![leaf as usize, w as usize]);
+            assert_eq!(thread_atomic_rc_count(), 0);
+            if rc_debug {
+                assert_eq!(block::kind(unsafe { read_header(w as usize as *const u8) }), block::KIND_FREED);
+                assert_eq!(block::kind(unsafe { read_header(leaf as usize as *const u8) }), block::KIND_FREED);
+            }
+
+            // Same through `cinch_drop_mt` directly.
+            let w2 = ctor(NIL, &[]);
+            unsafe { cinch_mark_mt(w2) };
+            assert_eq!(rc_of(w2), -1);
+            reset_thread_atomic_rc_count();
+            let freed2 = freed_by(|| unsafe { cinch_drop_mt(w2) });
+            assert_eq!(freed2, vec![w2 as usize]);
+            assert_eq!(thread_atomic_rc_count(), 0);
+        }
+        crate::heap::FORCE_RC_DEBUG.with(|d| d.set(false));
+    }
+
+    #[test]
+    fn mark_mt_move_skips_unique_leaf_but_marks_aliased_leaf_and_containers() {
+        crate::block::install_test_layouts();
+
+        // 1. Unique leaf (`rc == +1`, `n_ptrs == 0`): stays `+1` (O(1) zero-write move).
+        let bytes = unsafe { crate::abi::cinch_bytes_new(16) };
+        let scalar_ctor = ctor(NIL, &[]);
+        unsafe {
+            cinch_mark_mt_move(bytes);
+            cinch_mark_mt_move(scalar_ctor);
+        }
+        assert_eq!(rc_of(bytes), 1, "unique Bytes leaf must remain ST (+1) on exclusive move");
+        assert_eq!(rc_of(scalar_ctor), 1, "unique scalar ctor leaf must remain ST (+1) on exclusive move");
+
+        // 2. Aliased leaf (`rc == +2`, `n_ptrs == 0`): MUST be marked MT (`-2`)!
+        let aliased_leaf = unsafe { crate::abi::cinch_bytes_new(16) };
+        unsafe {
+            cinch_dup(aliased_leaf);
+            assert_eq!(rc_of(aliased_leaf), 2);
+            cinch_mark_mt_move(aliased_leaf);
+        }
+        assert_eq!(rc_of(aliased_leaf), -2, "aliased leaf must be marked MT (-2)");
+
+        // 3. Unique container (`rc == +1`, `n_ptrs > 0`) holding an aliased child (`rc == +2`):
+        //    MUST walk and mark BOTH container and aliased child!
+        let shared_child = ctor(NIL, &[]);
+        unsafe { cinch_dup(shared_child) }; // sender keeps one ref -> rc = 2
+        let container = ctor(CONS_O, &[shared_child, immortal_nil()]);
+        assert_eq!((rc_of(container), rc_of(shared_child)), (1, 2));
+        unsafe { cinch_mark_mt_move(container) };
+        assert_eq!(rc_of(container), -1, "non-leaf container must be marked MT (-1)");
+        assert_eq!(
+            rc_of(shared_child),
+            -2,
+            "aliased child inside rc == +1 container MUST be marked MT (-2)"
+        );
+
+        // Clean up all allocations.
+        unsafe {
+            cinch_drop(bytes);
+            cinch_drop(scalar_ctor);
+            cinch_drop(aliased_leaf);
+            cinch_drop(aliased_leaf);
+            cinch_drop(container);
+            cinch_drop(shared_child);
+        }
+    }
+
+    #[test]
+    fn concurrent_borrowed_child_dup_and_sole_ownership_demotion_stress() {
+        // Exercises BOTH:
+        // 1. Concurrent borrowed `cinch_dup(child)` while `parent` is `-N` and `child`
+        //    starts at `-1` (proving `cinch_dup` stays race-free and never demotes `-1 -> +2`).
+        // 2. Full join back to sole owner, where `cinch_is_unique` lazily demotes
+        //    `parent` `-1 -> +1` and then `take_field` / `cinch_is_unique` lazily heals
+        //    `child` `-1 -> +1`, followed by clean debug-verified disposal.
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 25_000;
+        let child = ctor(NIL, &[]);
+        let parent = ctor(CONS_O, &[child, immortal_nil()]);
+        unsafe { cinch_mark_mt(parent) };
+        assert_eq!((rc_of(parent), rc_of(child)), (-1, -1));
+
+        for _ in 0..THREADS {
+            unsafe { cinch_dup(parent) };
+        }
+        assert_eq!((rc_of(parent), rc_of(child)), (-(THREADS as i64 + 1), -1));
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    crate::heap::FORCE_RC_DEBUG.with(|d| d.set(true));
+                    barrier.wait();
+                    for _ in 0..ROUNDS {
+                        // Borrow `child` from shared MT `parent` and dup/drop it concurrently
+                        // while `rc(child)` repeatedly crosses `-1 <-> -2..`.
+                        let c = unsafe { (parent as usize as *const i64).read() };
+                        unsafe {
+                            cinch_dup(c);
+                            cinch_drop(c);
+                        }
+                    }
+                    unsafe { cinch_drop(parent) };
+                    crate::heap::FORCE_RC_DEBUG.with(|d| d.set(false));
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("worker thread");
+        }
+
+        // All worker threads have joined; main thread is now sole owner of `parent` (`-1`),
+        // and `child` is still `-1` (`MT`).
+        assert_eq!((rc_of(parent), rc_of(child)), (-1, -1));
+        assert_eq!(unsafe { cinch_is_unique(parent) }, 1);
+        assert_eq!((rc_of(parent), rc_of(child)), (1, -1));
+
+        // Take `child` out of `parent` (freeing `parent`) and lazily heal `child` `-1 -> +1`.
+        crate::heap::FORCE_RC_DEBUG.with(|d| d.set(true));
+        let extracted = unsafe { take_field(parent, 0) };
+        assert_eq!(extracted, child);
+        assert_eq!(rc_of(child), -1);
+        assert_eq!(unsafe { cinch_is_unique(child) }, 1);
+        assert_eq!(rc_of(child), 1);
+        assert_eq!(freed_by(|| unsafe { cinch_drop(child) }), vec![child as usize]);
+        crate::heap::FORCE_RC_DEBUG.with(|d| d.set(false));
+    }
 }
+

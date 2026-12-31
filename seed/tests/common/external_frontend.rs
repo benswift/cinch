@@ -709,7 +709,6 @@ fn drive_request_captured(frontend: &Frontend, mode: Mode, dir: &Path, entry: &s
                 || text.contains("meta insert ")
                 || text.contains("meta rule ")
                 || text.contains("meta lint ")
-                || text.contains("\nmachine ")
         })
         && objects.is_none() && request.flags.is_empty() && request.link.is_none()
         && request.unit_roots.is_empty() && !request.emit_core

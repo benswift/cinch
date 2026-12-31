@@ -351,8 +351,13 @@ library-default-definitions export-filter definitions w = case definitions of
   [] -> Ok []
   d : rest -> case library-default-definitions export-filter rest w of
     Err message -> Err message
-    Ok more -> if repr-param-count (scheme-params (d.scheme)) > 0 then Ok more else
-      case library-root-shape w d [] of
+    Ok more ->
+      if d.name == "main" then
+        (case library-root-shape w d [] of
+          None -> Ok more
+          Some _ -> Err "library objects cannot contain the process entry")
+      else if bool/not (library-source-name (d.name)) || repr-param-count (scheme-params (d.scheme)) > 0 then Ok more
+      else case library-root-shape w d [] of
         None -> Ok more
         Some _ ->
           (case export-global (d.name) of

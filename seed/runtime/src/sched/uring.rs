@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::park::Parker;
+use crate::park::{Parker, WakeBatch};
 
 // Exact constants from `effect/io/uring-slot/kernel.cinch`.
 const SLOT_FREE: u64 = 0;
@@ -199,7 +199,7 @@ pub(crate) fn has_unreaped_cqes() -> bool {
 }
 
 /// Drain completed CQEs into `to_wake` and retire any `DETACHED` slots cleanly.
-pub(crate) fn reap_completions(to_wake: &mut Vec<Parker>) {
+pub(crate) fn reap_completions(to_wake: &mut WakeBatch) {
     let Some(Some(u)) = URING.get() else {
         return;
     };
@@ -318,7 +318,7 @@ impl UringDriver {
         let me = crate::park::current();
         let _waiter_guard = crate::sched::reactor::WaiterGuard::enter();
 
-        let mut drain_wake = Vec::new();
+        let mut drain_wake = WakeBatch::new();
         let alloc_res = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.drain_cqes(&mut drain_wake);
@@ -355,14 +355,12 @@ impl UringDriver {
                 Err(-crate::platform::IO_ERROR)
             }
         };
-        for p in drain_wake {
-            p.unpark();
-        }
+        drain_wake.wake_all();
         let (slot_idx, gen) = alloc_res?;
 
         loop {
             let st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let mut to_wake = Vec::new();
+            let mut to_wake = WakeBatch::new();
             let mut inner = st;
             inner.drain_cqes(&mut to_wake);
             let sw = inner.slots[slot_idx].state.load(Ordering::Acquire);
@@ -375,17 +373,13 @@ impl UringDriver {
                     .state
                     .store(slot_pack(SLOT_FREE, 0, 0, next_gen), Ordering::Release);
                 drop(inner);
-                for p in to_wake {
-                    p.unpark();
-                }
+                to_wake.wake_all();
                 return Ok((res, buf));
             }
             if honor_cancel && crate::task::current_task_canceled() {
                 inner.detach_and_cancel(slot_idx, gen);
                 drop(inner);
-                for p in to_wake {
-                    p.unpark();
-                }
+                to_wake.wake_all();
                 return Err(-9);
             }
             if let Some(dl) = deadline_ns {
@@ -393,21 +387,15 @@ impl UringDriver {
                 if rem <= 0 {
                     inner.detach_and_cancel(slot_idx, gen);
                     drop(inner);
-                    for p in to_wake {
-                        p.unpark();
-                    }
+                    to_wake.wake_all();
                     return Err(-8);
                 }
                 drop(inner);
-                for p in to_wake {
-                    p.unpark();
-                }
+                to_wake.wake_all();
                 crate::park::park_timeout_for("io_uring", Duration::from_nanos(rem as u64));
             } else {
                 drop(inner);
-                for p in to_wake {
-                    p.unpark();
-                }
+                to_wake.wake_all();
                 crate::park::park_for("io_uring");
             }
         }
@@ -472,7 +460,7 @@ impl RingInner {
         }
     }
 
-    fn drain_cqes(&mut self, to_wake: &mut Vec<Parker>) {
+    fn drain_cqes(&mut self, to_wake: &mut WakeBatch) {
         let head_ref =
             unsafe { &*(self.cq_ring_ptr.add(self.cq_head_off) as *const AtomicU32) };
         let tail_ref =

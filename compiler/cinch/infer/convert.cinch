@@ -38,7 +38,7 @@ import cinch/type (
 import cinch/type/subst (normalize, refinement-view, same-shape, unify)
 import cinch/type/syntax (
   KFun, KType, Kind, Quant, Store, UApp, UArg, UBound, UCon, UEnd, UFun, UFunEff, UMeta,
-  UPi, UProofFun, URefine, URequire, URigid, USigma, UTuple, UType, UUsageArrow,
+  UPi, UProofFun, URefine, URequire, URigid, USigma, UTuple, UType, UUsageArrow, UsageZero,
   add-error, store-error-count, type-text
 )
 import data/bool as bool
@@ -432,6 +432,7 @@ collect-env-ctors env acc = case env of
 
 ctor-result-owner: UType -> Option String
 ctor-result-owner ty = case ty of
+  UUsageArrow _ arrow -> ctor-result-owner arrow
   UFun _ r -> ctor-result-owner r
   UFunEff _ _ r -> ctor-result-owner r
   UPi _ _ _ _ r -> ctor-result-owner r
@@ -443,6 +444,12 @@ ctor-result-owner ty = case ty of
 
 ctor-scheme-fields: UType -> list/List UType
 ctor-scheme-fields ty = case ty of
+  UUsageArrow UsageZero arrow -> case arrow of
+    UFun _ r -> ctor-scheme-fields r
+    UFunEff _ _ r -> ctor-scheme-fields r
+    UPi _ _ _ _ r -> ctor-scheme-fields r
+    _ -> []
+  UUsageArrow _ arrow -> ctor-scheme-fields arrow
   UFun d r -> d : ctor-scheme-fields r
   UFunEff d _ r -> d : ctor-scheme-fields r
   UPi _ _ d _ r -> d : ctor-scheme-fields r
