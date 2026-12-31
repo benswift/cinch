@@ -30,6 +30,7 @@ pub const PROTOCOL: i64 = 4;
 pub const RUNTIME_ABIS: &[i64] = &[5, 6, 7, 8, 9, 10];
 pub const DEFAULT_STABLE_SHARDS: usize = 24;
 pub const DEV_SHARDS: usize = 48;
+const LEGACY_TERMINATION_PIN: &str = "7237ff5e06d7a302b7eae4e3134f988bcdb3df22";
 pub const PGO_DEFAULT: bool = true;
 pub const PGO_MISMATCH_WARN_THRESHOLD: u64 = 200;
 
@@ -943,12 +944,17 @@ impl BootstrapContext {
         // Self-hosted training imports the selected provider's interfaces.
         // Its sources must come from the same revision, including on cold CI.
         // Seed training and checkout-built library artifacts use local sources.
+        let mut migration = None;
         let root = if family == "cinch" && self.library_artifact.is_none() && self.provider_hook.is_none() {
-            bootstrap_objects::provider_snapshot(self, &self.library_provider_lock()?)?
+            let pin = self.library_provider_lock()?;
+            if pin.get_str("revision") == Some(LEGACY_TERMINATION_PIN) {
+                migration = Some(self.build.join("pgo-workload"));
+            }
+            bootstrap_objects::provider_snapshot(self, &pin)?
         } else {
             self.root.clone()
         };
-        let (data, workload) = pgo::workload_source(&root)?;
+        let (data, workload) = pgo::training_sources(&root, migration.as_deref())?;
         // A shared cache must never send the trainer into another checkout.
         let manifest_id = sha256::digest(&data);
         let path = self
@@ -1573,7 +1579,7 @@ impl BootstrapContext {
     ) -> Result<BTreeMap<String, Vec<u8>>, String> {
         let mut files = self.compiler_sources(selected)?;
         if stage == 1 && self.override_build_seed.is_none()
-            && self.seed_inputs()?.get_str("revision") == Some("7237ff5e06d7a302b7eae4e3134f988bcdb3df22")
+            && self.seed_inputs()?.get_str("revision") == Some(LEGACY_TERMINATION_PIN)
         {
             seed_declarations(&mut files, include_str!("stage0-7237ff5e.diverges"))?;
         }
