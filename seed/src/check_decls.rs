@@ -97,6 +97,9 @@ fn prim_scheme(op: PrimOp) -> Scheme {
             scheme.ty = managed_prim_scheme_ty(op);
         }
         PrimOp::Alloc { op, .. } => scheme.params = op.params(),
+        PrimOp::Platform(crate::core::PlatformOp::QueryExhausted) => {
+            scheme.params = vec!["a".into()];
+        }
         PrimOp::Platform(crate::core::PlatformOp::ArenaEscapeRun) => {
             scheme.params = vec!["e".into(), "a".into(), "r".into()];
         }
@@ -14666,7 +14669,7 @@ impl Checker {
                 .filter_map(|(pos, n)| n.as_ref().map(|n| (n.clone(), format!("{SLOT}{pos}"))))
                 .collect();
             let eq_refs: Vec<&ast::Equation> = member.eqs.iter().map(|e| e.as_ref()).collect();
-            for candidate in Self::guard_measure_candidates(&eq_refs) {
+            for candidate in self.guard_measure_candidates(&member.module, &eq_refs) {
                 let Some(shape) = rename(&candidate, &to_slot) else { continue };
                 let mut used = Vec::new();
                 slots_of(&shape, &mut used);
@@ -14922,11 +14925,12 @@ impl Checker {
                 scc_of[m] = sid;
             }
         }
+        let (_, runtime_may) = self.invocation_divergence();
         let debug = std::env::var_os("CINCH_DEBUG_REDUNDANT_DIVERGES").is_some();
         if debug {
             eprintln!("cinch.redundant-diverges candidates={}", candidates.len());
         }
-        let mut warned_keys: HashSet<String> = HashSet::new();
+        let mut redundant_keys: HashSet<String> = HashSet::new();
         for (sid, members) in sccs.iter().enumerate() {
             let scc_cands: Vec<&RedundantDivergesCandidate> = members
                 .iter()
@@ -14940,7 +14944,12 @@ impl Checker {
             let calls_external_div = members.iter().any(|&u| {
                 edges[u]
                     .iter()
-                    .any(|&v| scc_of[v] != sid && reaches_any_div[v])
+                    .any(|&v| {
+                        if scc_of[v] == sid || !reaches_any_div[v] { return false; }
+                        let target = fn_id(&names[v].0, &names[v].1);
+                        let caller = fn_id(&names[u].0, &names[u].1);
+                        runtime_may.contains(target.as_str()) && self.invokes(caller.as_str(), target.as_str())
+                    })
             });
             if calls_external_div {
                 if debug {
@@ -14995,64 +15004,18 @@ impl Checker {
                 if debug {
                     eprintln!("cinch.redundant-diverges redundant {}", cand.key);
                 }
-                warned_keys.insert(cand.key.clone());
+                redundant_keys.insert(cand.key.clone());
             }
         }
-        for cand in &candidates {
-            if !warned_keys.contains(&cand.key) {
-                continue;
-            }
-            let mut lint_targets = vec![
-                cand.module.clone(),
-                crate::meta_tables::qualified_meta_symbol(&cand.module, &cand.name),
-                cand.name.clone(),
-            ];
-            if cand.unit_key.0 != cand.module {
-                lint_targets.push(cand.unit_key.0.clone());
-                lint_targets.push(crate::meta_tables::qualified_meta_symbol(
-                    &cand.unit_key.0,
-                    &cand.unit_key.1,
-                ));
-            }
-            let is_allowed = self
-                .meta_state
-                .allow_lints
-                .contains(&("redundant-diverges".into(), None))
-                || lint_targets.iter().any(|lt| {
-                    self.meta_state
-                        .allow_lints
-                        .contains(&("redundant-diverges".into(), Some(lt.clone())))
-                });
-            if is_allowed {
-                continue;
-            }
-            let is_denied = self
-                .meta_state
-                .deny_lints
-                .contains(&("redundant-diverges".into(), None))
-                || lint_targets.iter().any(|lt| {
-                    self.meta_state
-                        .deny_lints
-                        .contains(&("redundant-diverges".into(), Some(lt.clone())))
-                });
-            let msg = format!(
-                "`#[diverges]` on `{}` in `{}` is redundant: `{}` is proved terminating without `#[diverges]`",
-                cand.name, cand.module, cand.name
-            );
-            if is_denied || cand.deny_warnings {
-                return Err(Error::at(
-                    cand.span,
-                    format!(
-                        "{msg} (denied by `#[deny-warnings]`/`warn # error`: a warning in scope is a compile error)"
-                    ),
-                ));
-            }
-            self.diags.push(Diagnostic {
-                code: "redundant-diverges",
-                message: msg,
-                span: cand.span,
-                informational: false,
-            });
+        let mut redundant = candidates.iter().filter(|c| redundant_keys.contains(&c.key));
+        if let Some(first) = redundant.next() {
+            let message = std::iter::once(first).chain(redundant)
+                .map(|cand| format!(
+                    "E-REDUNDANT-DIVERGES: `#[diverges]` on `{}` in `{}` is redundant: remove the annotation because termination is proved",
+                    cand.name, cand.module,
+                ))
+                .collect::<Vec<_>>().join("\n");
+            return Err(Error::at(first.span, message));
         }
         Ok(())
     }
@@ -15109,7 +15072,7 @@ impl Checker {
     fn undeclared_divergence(
         &self,
     ) -> std::collections::BTreeMap<String, ((String, String), std::collections::BTreeSet<String>)> {
-        let (edges, may) = self.may_diverge();
+        let (edges, may) = self.invocation_divergence();
         let mut via = std::collections::BTreeMap::new();
         for (key, caller, callees) in edges {
             if self.diverges_defs.contains(caller.as_str()) || !may.contains(&caller) {
@@ -15930,6 +15893,9 @@ impl Checker {
     }
 
     pub(crate) fn import_iface_assertions(&mut self, iface: &crate::interface::Iface) {
+        if let Some(claims) = crate::native_wire::effects::replay(&iface.exports.extra, &iface.exports.values) {
+            self.imported_invocations.extend(claims);
+        }
         for inst in &iface.exports.instances {
             self.cancel_imported_inst_methods
                 .entry(inst.id.clone())
@@ -16142,7 +16108,7 @@ impl Checker {
     /// it (well-founded and strictly decreasing at each recursive call)
     /// before the definition is accepted, exactly as for a written
     /// `#[decreases(...)]`.
-    fn guard_measure_candidates(eqs: &[&ast::Equation]) -> Vec<ast::Term> {
+    fn guard_measure_candidates(&self, module: &str, eqs: &[&ast::Equation]) -> Vec<ast::Term> {
         fn param_names(eqs: &[&ast::Equation]) -> HashSet<String> {
             let mut out = HashSet::new();
             for eq in eqs {
@@ -16269,8 +16235,25 @@ impl Checker {
             matches!(t, ast::Term::Int(..))
                 || matches!(t, ast::Term::Neg(inner, _) if matches!(inner.as_ref(), ast::Term::Int(..)))
         }
+        fn cursor_gap(buffer: &ast::Term, cursor: &ast::Term, span: ast::Span) -> ast::Term {
+            let len = ast::Term::App(
+                Box::new(ast::Term::Var(ast::VarPath {
+                    quals: Vec::new(),
+                    name: {
+                        let (home, member) = crate::known::split_identity("data/bytes.len");
+                        let len = ast::Name::new(member, span);
+                        len.record_binding(ast::RefKind::Value, home, member);
+                        len
+                    },
+                })),
+                vec![buffer.clone()],
+                span,
+            );
+            sub(&len, cursor, span)
+        }
         #[crate::grows_stack]
         fn visit(
+            ctx: (&Checker, &str),
             t: &ast::Term,
             params: &HashSet<String>,
             let_map: &HashMap<String, ast::Term>,
@@ -16421,12 +16404,16 @@ impl Checker {
             }
             match t {
                 ast::Term::If { cond, then, els, .. } => {
-                    visit(cond, params, let_map, out);
-                    visit(then, params, let_map, out);
-                    visit(els, params, let_map, out);
+                    let (checker, module) = ctx;
+                    if let Some((b, i)) = checker.necessary_cursor(module, cond, params) {
+                        out.push(cursor_gap(b, i, cond.span()));
+                    }
+                    visit(ctx, cond, params, let_map, out);
+                    visit(ctx, then, params, let_map, out);
+                    visit(ctx, els, params, let_map, out);
                 }
                 ast::Term::Case(scrut, alts, _) => {
-                    visit(scrut, params, let_map, out);
+                    visit(ctx, scrut, params, let_map, out);
                     // `case checked-add-i64 e 1 of Some next -> f next`
                     // climbs towards the top of the carrier, and the
                     // checked subtraction falls towards its bottom: the
@@ -16436,26 +16423,23 @@ impl Checker {
                     // What the helper's result type says of the step is a
                     // fact in the arm; the measure it serves is the room
                     // left in the buffer.
-                    if let ast::Term::App(_, args, span) = scrut.as_ref() {
+                    // Follow just the alias spine. Cyclic lets propose
+                    // nothing. These candidates still need the resolved
+                    // branch facts at each call to establish descent.
+                    let mut probe = scrut.as_ref();
+                    let mut seen = HashSet::new();
+                    while let Some(name) = var_name(probe) {
+                        if !seen.insert(name) { break; }
+                        let Some(rhs) = let_map.get(name) else { break };
+                        probe = rhs;
+                    }
+                    if let ast::Term::App(_, args, span) = probe {
                         let handed: Vec<&ast::Term> =
                             args.iter().filter(|a| var_name(a).is_some_and(|n| params.contains(n))).collect();
                         for buffer in &handed {
                             for cursor in &handed {
                                 if var_name(buffer) != var_name(cursor) {
-                                    let len = ast::Term::App(
-                                        Box::new(ast::Term::Var(ast::VarPath {
-                                            quals: Vec::new(),
-                                            name: {
-                                                let (home, member) = crate::known::split_identity("data/bytes.len");
-                                                let len = ast::Name::new(member, *span);
-                                                len.record_binding(ast::RefKind::Value, home, member);
-                                                len
-                                            },
-                                        })),
-                                        vec![(*buffer).clone()],
-                                        *span,
-                                    );
-                                    out.push(sub(&len, cursor, *span));
+                                    out.push(cursor_gap(buffer, cursor, *span));
                                 }
                             }
                         }
@@ -16492,9 +16476,9 @@ impl Checker {
                                 arm_map.remove(&b);
                             }
                             if let Some(g) = &arm.guard {
-                                visit(g, params, &arm_map, out);
+                                visit(ctx, g, params, &arm_map, out);
                             }
-                            visit(&arm.body, params, &arm_map, out);
+                            visit(ctx, &arm.body, params, &arm_map, out);
                         }
                     }
                 }
@@ -16503,7 +16487,7 @@ impl Checker {
                     for d in decls {
                         match d {
                             ast::LocalDecl::Eq { name, pats, body: rhs, .. } => {
-                                visit(rhs, params, &inner_map, out);
+                                visit(ctx, rhs, params, &inner_map, out);
                                 if pats.is_empty() {
                                     inner_map.insert(name.text.clone(), rhs.clone());
                                 } else {
@@ -16512,7 +16496,7 @@ impl Checker {
                             }
                             ast::LocalDecl::Bind { pat, body: rhs, .. }
                             | ast::LocalDecl::Lazy { pat, body: rhs, .. } => {
-                                visit(rhs, params, &inner_map, out);
+                                visit(ctx, rhs, params, &inner_map, out);
                                 if let ast::Pat::Var(vn, _) = pat {
                                     inner_map.insert(vn.text.clone(), rhs.clone());
                                 } else {
@@ -16526,31 +16510,31 @@ impl Checker {
                             ast::LocalDecl::Sig { .. } => {}
                         }
                     }
-                    visit(body, params, &inner_map, out);
+                    visit(ctx, body, params, &inner_map, out);
                 }
                 ast::Term::Infix(terms, _, _) | ast::Term::Tuple(terms, _) => {
                     for x in terms {
-                        visit(x, params, let_map, out);
+                        visit(ctx, x, params, let_map, out);
                     }
                 }
                 ast::Term::App(head, args, _) => {
-                    visit(head, params, let_map, out);
+                    visit(ctx, head, params, let_map, out);
                     for x in args {
-                        visit(x, params, let_map, out);
+                        visit(ctx, x, params, let_map, out);
                     }
                 }
                 ast::Term::Ann(inner, _, _) | ast::Term::Neg(inner, _) => {
-                    visit(inner, params, let_map, out);
+                    visit(ctx, inner, params, let_map, out);
                 }
                 // A loop body under a lexical supply (`with (add =
                 // WrappingAddI64) in ...`) or a representation selection is
                 // still the loop body.
                 ast::Term::With { value, body, .. } => {
-                    visit(value, params, let_map, out);
-                    visit(body, params, let_map, out);
+                    visit(ctx, value, params, let_map, out);
+                    visit(ctx, body, params, let_map, out);
                 }
                 ast::Term::WithRepr { body, .. } => {
-                    visit(body, params, let_map, out);
+                    visit(ctx, body, params, let_map, out);
                 }
                 // A `do` block sequences the same guards: its statements are
                 // read in order, a `let` or a variable bind extending the
@@ -16559,12 +16543,12 @@ impl Checker {
                     let mut inner_map = let_map.clone();
                     for st in stmts {
                         match st {
-                            ast::DoStmt::Expr { term, .. } => visit(term, params, &inner_map, out),
+                            ast::DoStmt::Expr { term, .. } => visit(ctx, term, params, &inner_map, out),
                             ast::DoStmt::Bind { pat, term, .. } | ast::DoStmt::Using { pat, term, .. } => {
                                 if let ast::DoStmt::Using { close: Some(close), .. } = st {
-                                    visit(close, params, &inner_map, out);
+                                    visit(ctx, close, params, &inner_map, out);
                                 }
-                                visit(term, params, &inner_map, out);
+                                visit(ctx, term, params, &inner_map, out);
                                 let mut bound = Vec::new();
                                 collect_pat_vars_shallow(pat, &mut bound);
                                 for b in bound {
@@ -16575,7 +16559,7 @@ impl Checker {
                                 for d in decls {
                                     match d {
                                         ast::LocalDecl::Eq { name, pats, body: rhs, .. } => {
-                                            visit(rhs, params, &inner_map, out);
+                                            visit(ctx, rhs, params, &inner_map, out);
                                             if pats.is_empty() {
                                                 inner_map.insert(name.text.clone(), rhs.clone());
                                             } else {
@@ -16584,7 +16568,7 @@ impl Checker {
                                         }
                                         ast::LocalDecl::Bind { pat, body: rhs, .. }
                                         | ast::LocalDecl::Lazy { pat, body: rhs, .. } => {
-                                            visit(rhs, params, &inner_map, out);
+                                            visit(ctx, rhs, params, &inner_map, out);
                                             if let ast::Pat::Var(vn, _) = pat {
                                                 inner_map.insert(vn.text.clone(), rhs.clone());
                                             } else {
@@ -16606,6 +16590,7 @@ impl Checker {
                 _ => {}
             }
         }
+        let ctx = (self, module);
         let params = param_names(eqs);
         let mut out = Vec::new();
         for eq in eqs {
@@ -16613,20 +16598,20 @@ impl Checker {
             for d in &eq.locals {
                 match d {
                     ast::LocalDecl::Eq { name, pats, body: rhs, .. } if pats.is_empty() => {
-                        visit(rhs, &params, &eq_map, &mut out);
+                        visit(ctx, rhs, &params, &eq_map, &mut out);
                         eq_map.insert(name.text.clone(), rhs.clone());
                     }
                     ast::LocalDecl::Bind { pat: ast::Pat::Var(vn, _), body: rhs, .. } => {
-                        visit(rhs, &params, &eq_map, &mut out);
+                        visit(ctx, rhs, &params, &eq_map, &mut out);
                         eq_map.insert(vn.text.clone(), rhs.clone());
                     }
                     _ => {}
                 }
             }
             if let Some(g) = &eq.guard {
-                visit(g, &params, &eq_map, &mut out);
+                visit(ctx, g, &params, &eq_map, &mut out);
             }
-            visit(&eq.body, &params, &eq_map, &mut out);
+            visit(ctx, &eq.body, &params, &eq_map, &mut out);
         }
         let mut seen = HashSet::new();
         out.retain(|t| seen.insert(format!("{t:?}")));
@@ -16788,12 +16773,29 @@ impl Checker {
                     // bytes-len b`); the range that carrier gives it is a
                     // fact `cond_facts` states beside the guard reading it.
                     if args.len() == 1
-                        && matches!(name, "data/bytes.len" | "data/bytes.len-i64" | "data/list.length" | "data/string.length")
+                        && matches!(name, "data/bytes.len" | "data/bytes.len-i64" | "data/list.length" | "data/list.length-nat" | "data/string.length" | "data/array.length")
                     {
                         return Some(ITerm::App(
                             Box::new(ITerm::Fn("<builtin>.length".into())),
                             vec![term_to_iterm_with(&args[0], sides, steps, rd)?],
                         ));
+                    }
+                    // Reinterpreting a signed value as unsigned preserves it
+                    // only if it is nonnegative. Guards cannot incur a side
+                    // condition. The checked byte count already guarantees it.
+                    if name == "wrapping-i64-to-u64" && args.len() == 1 {
+                        let x = term_to_iterm_with(&args[0], sides, steps, rd)?;
+                        let length = flatten_term_app(&args[0]).is_some_and(|(path, argv)|
+                            argv.len() == 1 && rd.vocab(path) == Some("data/bytes.len-i64"));
+                        if !length {
+                            if !steps { return None; }
+                            sides.push(PTerm::Cmp(
+                                IdxCmp::Le,
+                                Box::new(ITerm::Num("0".into())),
+                                Box::new(x.clone()),
+                            ));
+                        }
+                        return Some(x);
                     }
                     // The value-preserving conversions are the identity on
                     // their operand: `nat-from-i64 x` is `x` under its own
@@ -17324,6 +17326,32 @@ impl Checker {
             relation_prop(name, arg_to_iterm(lhs, sides, rd)?, arg_to_iterm(rhs, sides, rd)?)
         }
 
+        // A successful lookup relates the original operands, independently
+        // of the returned element. A let stores the conditional proposition
+        // without asserting it. Only a matching Some arm can use it.
+        fn lookup_success(term: &ast::Term, rd: Rd<'_>, env: &DecEnv) -> Option<PTerm> {
+            if let ast::Term::Var(path) = term {
+                return if path.quals.is_empty() { env.lookup_bounds.get(&path.name.text).cloned() } else { None };
+            }
+            let (head, args) = flatten_term_app(term)?;
+            let [array, index] = args.as_slice() else { return None };
+            if rd.vocab(head)? != "data/array.get" { return None; }
+            let length = ITerm::App(
+                Box::new(ITerm::Fn("<builtin>.length".into())),
+                vec![term_to_iterm(array, rd)?],
+            );
+            Some(PTerm::Cmp(IdxCmp::Lt, Box::new(term_to_iterm(index, rd)?), Box::new(length)))
+        }
+
+        fn lookup_arm_fact(scrut: &ast::Term, pat: &ast::Pat, rd: Rd<'_>, env: &DecEnv) -> Option<PTerm> {
+            let ast::Pat::Con(con, subs, _) = pat else { return None };
+            if con.parts().last().copied() != Some("Some") { return None; }
+            let fact = lookup_success(scrut, rd, env)?;
+            let mut bound = Vec::new();
+            collect_pat_bound_vars(pat, &mut bound);
+            (subs.len() == 1 && !bound.iter().any(|name| pterm_mentions(&fact, name))).then_some(fact)
+        }
+
         /// `case checked-add-i64 a b of Some r -> ...`: in the `Some` arm
         /// the base library's checked step did not overflow, so `r` is the
         /// exact sum (or difference) of its operands. The operands are read
@@ -17623,6 +17651,15 @@ impl Checker {
                         push_pterm_hyps(&if holds { p } else { PTerm::Not(Box::new(p)) }, out);
                         return;
                     }
+                    if holds {
+                        if let Some((b, i)) = rd.checker.necessary_cursor(rd.module, t, rd.locals) {
+                            if let (Some(buffer), Some(cursor)) = (term_to_iterm(b, rd), term_to_iterm(i, rd)) {
+                                let length = ITerm::App(Box::new(ITerm::Fn("<builtin>.length".into())), vec![buffer]);
+                                out.push(PTerm::Cmp(IdxCmp::Lt, Box::new(cursor), Box::new(length)));
+                                return;
+                            }
+                        }
+                    }
                     // A comparison against a truncating or wrapping form
                     // (`16 <= n && i <= wrapping-sub-i64 n 16`) is the
                     // comparison against the exact value wherever the form
@@ -17847,6 +17884,7 @@ impl Checker {
             /// `let`-bound arithmetic aliases, innermost last: the step a
             /// bounded loop passes to its recursive call.
             local_eqs: Vec<(String, ITerm)>,
+            lookup_bounds: HashMap<String, PTerm>,
             /// The exactness conditions an alias's own reading assumes
             /// (`let j = wrapping-sub-u64 i 1` is `i - 1` only under
             /// `1 <= i`). They are obligations at the point the alias is used
@@ -17911,6 +17949,8 @@ impl Checker {
                 let seq = *shadow_seq;
                 *shadow_seq += 1;
                 let fresh = format!("$dec_outer#{name}#{seq}");
+                // Drop pending facts if the result or an operand changes scope.
+                self.lookup_bounds.retain(|key, fact| key != name && !pterm_mentions(fact, name));
                 if !self.mentions(name) {
                     return fresh;
                 }
@@ -18404,6 +18444,7 @@ impl Checker {
                 shadow_seq: &mut usize,
             ) -> Option<String> {
                 let rd = Rd { checker, module, locals: &env.bound_names, measure: false };
+                let lookup = lookup_success(rhs, rd, env);
                 let mut alias_sides = Vec::new();
                 let mut rhs_it = local_binding_iterm_sided(rd, rhs, &mut alias_sides);
                 let mut if_branch_info = if let ast::Term::If { cond, then, els, .. } = rhs {
@@ -18462,6 +18503,9 @@ impl Checker {
                     }
                 };
                 let fresh = env.shadow_var(bound_name, shadow_seq);
+                if let Some(fact) = lookup.filter(|fact| !pterm_mentions(fact, bound_name)) {
+                    env.lookup_bounds.insert(bound_name.to_owned(), fact);
+                }
                 let fresh_it = ITerm::Var(fresh.clone().into());
                 if let Some(it) = &mut rhs_it {
                     *it = it.subst(bound_name, &fresh_it);
@@ -19062,11 +19106,10 @@ impl Checker {
                             if let Some(sty) = &scrut_ty {
                                 record_pat_types(checker, module, &arm.pat, sty, &[], &mut alt_env);
                             }
-                            if let Some(exact) = checked_step_fact(
-                                scrut,
-                                &arm.pat,
-                                Rd { checker, module, locals: &env.bound_names, measure: false },
-                            ) {
+                            let rd = Rd { checker, module, locals: &env.bound_names, measure: false };
+                            if let Some(exact) = lookup_arm_fact(scrut, &arm.pat, rd, &env)
+                                .or_else(|| checked_step_fact(scrut, &arm.pat, rd))
+                            {
                                 alt_env.hyps.push(exact);
                             }
                             if let (Some(sn), None) = (scrut_name, &arm.guard) {
@@ -19626,6 +19669,7 @@ impl Checker {
                 measure_struct_vars: clause_struct_vars,
                 measure_iterms: clause_measure_iterms,
                 local_eqs: Vec::new(),
+                lookup_bounds: HashMap::new(),
                 alias_sides: Vec::new(),
                 // Every variable the head patterns bind is a local name: a
                 // helper call whose head is one of them is the *local* function
@@ -21504,6 +21548,7 @@ impl Checker {
         let outer_recent_field_call_heads = std::mem::take(&mut self.recent_field_call_heads);
         let outer_formal_reads = std::mem::take(&mut *self.ev_formal_reads.borrow_mut());
         let outer_def_edges = std::mem::take(&mut self.cur_def_formal_edges);
+        let outer_tasks = std::mem::take(&mut self.cur_forwarded_tasks);
         let outer_diverges_span = std::mem::replace(
             &mut self.cur_def_diverges_span,
             self.safety_attrs.get(id.as_str()).and_then(|s| s.diverges),
@@ -21608,6 +21653,7 @@ impl Checker {
         self.recent_field_call_heads = outer_recent_field_call_heads;
         let my_formal_reads = std::mem::replace(&mut *self.ev_formal_reads.borrow_mut(), outer_formal_reads);
         let my_def_edges = std::mem::replace(&mut self.cur_def_formal_edges, outer_def_edges);
+        let forwarded = std::mem::replace(&mut self.cur_forwarded_tasks, outer_tasks);
         self.cur_def_diverges_span = outer_diverges_span;
         self.cur_scc_peers = outer_scc_peers;
         self.param_facts = outer_facts;
@@ -21849,6 +21895,16 @@ impl Checker {
                     self.reaches_uncancellable_diverges.insert(id.to_string());
                 }
             }
+            if !logical {
+                let effects = self.effect_body(&param_ids, &body, &local_rec_members, forwarded);
+                self.effect_bodies.insert(id.to_string(), effects);
+            }
+            self.list_contracts.remove(id);
+            if !logical && !is_diverges {
+                if let Some(contract) = self.list_summary(id, &param_ids, &doms_safety, &body) {
+                    self.list_contracts.insert(id.clone(), (param_ids.len(), contract));
+                }
+            }
             self.verify_definition_safety(
                 &id.symbol(),
                 &module,
@@ -21925,9 +21981,10 @@ impl Checker {
                                     Err(_) => {
                                         let facts = collect_termination_facts(&module, name, eqs, &|quals, head, site| self.termination_vocab(&module, quals, head, Some(site)));
                                         let display = format!("{module}.{name}");
-                                        let fallback_ok = structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
+                                        let fallback_ok = self.list_descent(id, &term_params, &doms_safety, term_body)
+                                            || structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
                                             || sct_termination_proof_for(eqs, &doms_safety, &facts, &display).is_ok()
-                                            || Self::guard_measure_candidates(eqs).iter().any(|m| {
+                                            || self.guard_measure_candidates(&module, eqs).iter().any(|m| {
                                                 self.verify_decreases_attribute(
                                                     &module,
                                                     name,
@@ -21959,7 +22016,6 @@ impl Checker {
                                 module: module.clone(),
                                 name: name.to_string(),
                                 span: div_span,
-                                deny_warnings: self.deny_live(),
                                 self_ok,
                                 arity: term_params.len(),
                                 calls: probe_calls,
@@ -22015,9 +22071,10 @@ impl Checker {
                             Err(err) => {
                                 let facts = collect_termination_facts(&module, name, eqs, &|quals, head, site| self.termination_vocab(&module, quals, head, Some(site)));
                                 let display = format!("{module}.{name}");
-                                let fallback_ok = structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
+                                let fallback_ok = self.list_descent(id, &term_params, &doms_safety, term_body)
+                                    || structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
                                     || sct_termination_proof_for(eqs, &doms_safety, &facts, &display).is_ok()
-                                    || Self::guard_measure_candidates(eqs).iter().any(|m| {
+                                    || self.guard_measure_candidates(&module, eqs).iter().any(|m| {
                                         self.verify_decreases_attribute(
                                             &module,
                                             name,
@@ -23850,12 +23907,45 @@ impl Checker {
         type Origins = HashMap<LocalId, Vec<(usize, SizeRel)>>;
         type Aliases = HashMap<LocalId, LocalId>;
         type PositiveVars = HashSet<LocalId>;
-        type CtorPattern = (usize, Vec<LocalId>, Vec<(usize, SizeRel)>);
+        type CtorPattern = (Option<LocalId>, usize, Vec<LocalId>, Vec<(usize, SizeRel)>);
         type InlineCtorInfo = (Option<usize>, Vec<(Option<LocalId>, Vec<(usize, SizeRel)>)>);
         #[derive(Clone, Default)]
         struct CtorCtx {
             destructured: Vec<CtorPattern>,
             constructed: HashMap<LocalId, InlineCtorInfo>,
+            terminal: Vec<(usize, usize)>,
+        }
+
+        // A self argument built with Cons fixes this formal's type to List.
+        // Match the popped binder and the remaining tail by identity. Every
+        // new element must be an actual field of that particular binder.
+        fn pending_descent(checker: &Checker, arg: &ECore, param: LocalId, ctors: &CtorCtx) -> bool {
+            ctors.destructured.iter().any(|(root, _, fields, _)| {
+                let [popped, tail] = fields.as_slice() else { return false };
+                if *root != Some(param) { return false }
+                let mut cursor = arg;
+                loop {
+                    let (head, args) = result_head(cursor);
+                    match (head, args.as_slice()) {
+                        (ECore::Ctor(gid, _), [x, xs]) if gid.symbol() == "data/core.Cons" => {
+                            let Some(child) = result_var(x) else { return false };
+                            if !ctors.destructured.iter().any(|(node, _, children, _)|
+                                *node == Some(*popped) && children.contains(&child)) { return false }
+                            cursor = xs;
+                        }
+                        (ECore::Global(id, _), [items, xs]) if id.as_str() == "data/list.append" => {
+                            let Some((ResultFacts::Elements(Some((col, true))), actuals)) =
+                                checker.result_application(items) else { return false };
+                            if actuals.get(*col).and_then(|arg| result_var(arg)) != Some(*popped) {
+                                return false;
+                            }
+                            cursor = xs;
+                        }
+                        (ECore::Var(v), []) => return v == tail,
+                        _ => return false,
+                    }
+                }
+            })
         }
 
         fn merge_origin_vec(dst: &mut Vec<(usize, SizeRel)>, col: usize, rel: SizeRel) {
@@ -24038,11 +24128,13 @@ impl Checker {
             let rhs = value_args[value_args.len() - 1];
             match head {
                 ECore::Prim(PrimOp::Nat(NatOp::Sub)) => Some(("-", lhs, rhs)),
-                ECore::Prim(PrimOp::Nat(NatOp::Div)) => Some(("/", lhs, rhs)),
+                ECore::Prim(PrimOp::Nat(NatOp::Div)) | ECore::Prim(PrimOp::Int(IntOp::Div)) => Some(("/", lhs, rhs)),
                 ECore::Prim(PrimOp::Nat(NatOp::Rem)) => Some(("%", lhs, rhs)),
                 ECore::Global(gid, _) => match gid.as_str() {
                     "data/nat.sub" => Some(("-", lhs, rhs)),
-                    "data/nat.div" => Some(("/", lhs, rhs)),
+                    "data/nat.saturating-sub" => Some(("saturating-sub", lhs, rhs)),
+                    // Truncation toward zero makes absolute value a natural rank.
+                    "data/nat.div" | "data/int.div" => Some(("/", lhs, rhs)),
                     "data/nat.rem" => Some(("%", lhs, rhs)),
                     _ => None,
                 },
@@ -24102,7 +24194,9 @@ impl Checker {
                 }
                 ECore::DictProj(dict, slot, _, _) => {
                     let unit = selected_concrete_method_unit(checker, dict, *slot)?;
-                    if !is_canonical_nat_method(unit.as_str()) {
+                    if !is_canonical_nat_method(unit.as_str())
+                        && !matches!(unit.as_str(), "data/int.Eq_Int.==" | "data/int.Eq_Int./=")
+                    {
                         return None;
                     }
                     let (method, _) = dict_proj_info(checker, dict, *slot)?;
@@ -24229,6 +24323,12 @@ impl Checker {
                     let (cur, flat) = flatten_app(e);
                     if let Some((op, lhs, rhs)) = nat_arith_op(checker, cur, &flat) {
                         match op {
+                            "saturating-sub" => {
+                                let base = term_origins(checker, lhs, origins, aliases, ctors, positive_vars, depth + 1);
+                                let positive = |x| ecore_int_literal(checker, x).is_some_and(|k| k > 0)
+                                    || ecore_var_root(x, aliases).is_some_and(|v| positive_vars.contains(&v));
+                                return if positive(lhs) && positive(rhs) { strictify_origins(&base) } else { base };
+                            }
                             "-" => {
                                 // `Data.Nat.nat-sub :: using (b <= a) => (a :: Nat) -> (b :: Nat) -> Nat`
                                 // Cinch's refinement checker already proves `b <= a`, so `a - b < a`
@@ -24290,11 +24390,11 @@ impl Checker {
                             Vec::new()
                         }
                         ECore::Ctor(gid, _) => {
-                            ctor_reconstruction_origins(checker, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
+                            ctor_reconstruction_origins(checker, None, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         ECore::Global(gid, _) if gid.symbol() == "data/list.:" => {
                             let cons_gid = GlobalId::new("data/core.Cons");
-                            ctor_reconstruction_origins(checker, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
+                            ctor_reconstruction_origins(checker, None, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         _ => Vec::new(),
                     }
@@ -24321,18 +24421,20 @@ impl Checker {
                 ECore::Var(v) => resolve_alias(*v, aliases) == resolve_alias(field, aliases),
                 ECore::App(_, _) => {
                     let (cur, flat) = flatten_app(arg);
-                    let field_origins = origins.get(&field).map(|v| v.as_slice()).unwrap_or(&[]);
+                    // A nested reconstruction must be of this exact field.
+                    // Siblings can carry identical size relations.
+                    let root = Some(resolve_alias(field, aliases));
                     let reconstructed = match cur {
                         ECore::Ctor(gid, _) => {
-                            ctor_reconstruction_origins(checker, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
+                            ctor_reconstruction_origins(checker, root, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         ECore::Global(gid, _) if gid.symbol() == "data/list.:" => {
                             let cons_gid = GlobalId::new("data/core.Cons");
-                            ctor_reconstruction_origins(checker, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
+                            ctor_reconstruction_origins(checker, root, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         _ => return false,
                     };
-                    !field_origins.is_empty() && reconstructed == field_origins
+                    !reconstructed.is_empty()
                 }
                 _ => false,
             }
@@ -24341,6 +24443,7 @@ impl Checker {
         #[crate::grows_stack]
         fn ctor_reconstruction_origins(
             checker: &Checker,
+            expected_root: Option<LocalId>,
             gid: &GlobalId,
             args: &[&ECore],
             origins: &Origins,
@@ -24362,8 +24465,9 @@ impl Checker {
                 return Vec::new();
             }
             let mut best = Vec::new();
-            for (pat_tag, pat_fields, pat_origins) in &ctors.destructured {
-                if pat_tag == tag
+            for (root, pat_tag, pat_fields, pat_origins) in &ctors.destructured {
+                if (expected_root.is_none() || expected_root == *root)
+                    && pat_tag == tag
                     && pat_fields.len() == args.len()
                     && args
                         .iter()
@@ -24376,6 +24480,45 @@ impl Checker {
                 }
             }
             best
+        }
+
+        fn instantiate_field(
+            field: FieldOrigin,
+            args: &[&ECore],
+            origins: &Origins,
+        ) -> Vec<(usize, SizeRel)> {
+            let Some((i, strict)) = field else { return Vec::new() };
+            let Some(actual) = args.get(i).and_then(|arg| result_var(arg)).and_then(|id| origins.get(&id))
+                else { return Vec::new() };
+            if strict { strictify_origins(actual) } else { actual.clone() }
+        }
+
+        fn fresh_elements(checker: &Checker, term: &ECore, origins: &Origins) -> Vec<(usize, SizeRel)> {
+            if let Some((ResultFacts::Elements(element), args)) = checker.result_application(term) {
+                return instantiate_field(*element, &args, origins);
+            }
+            let mut cursor = term;
+            let mut common: Option<Vec<(usize, SizeRel)>> = None;
+            loop {
+                let (head, args) = result_head(cursor);
+                match (head, args.as_slice()) {
+                    (method, [raw]) if checker.list_identity(method) => cursor = raw,
+                    (ECore::Ctor(gid, _), [.., x, xs]) if gid.symbol() == "data/core.Cons" => {
+                        let Some(os) = result_var(x).and_then(|id| origins.get(&id)) else { return Vec::new() };
+                        match &mut common {
+                            None => common = Some(os.clone()),
+                            Some(prev) => prev.retain_mut(|(i, rel)| {
+                                let Some((_, other)) = os.iter().find(|(col, _)| col == i) else { return false };
+                                if *other != SizeRel::Lt { *rel = SizeRel::Le; }
+                                true
+                            }),
+                        }
+                        cursor = xs;
+                    }
+                    (ECore::Ctor(gid, _), _) if gid.symbol() == "data/core.Nil" => return common.unwrap_or_default(),
+                    _ => return Vec::new(),
+                }
+            }
         }
 
         #[crate::grows_stack]
@@ -24391,13 +24534,7 @@ impl Checker {
             if depth > 32 {
                 return None;
             }
-            let mut cur = e;
-            loop {
-                match cur {
-                    ECore::WithRepr { body, .. } | ECore::LitFold { body, .. } | ECore::At(_, body) => cur = body,
-                    _ => break,
-                }
-            }
+            let cur = result_term(e);
             match cur {
                 ECore::Var(l) => {
                     let root = resolve_alias(*l, aliases);
@@ -24408,6 +24545,10 @@ impl Checker {
                         .cloned()
                 }
                 ECore::App(_, _) => {
+                    if let Some((ResultFacts::Fields(tag, fields), args)) = checker.result_application(cur) {
+                        let components = fields.iter().map(|field| (None, instantiate_field(*field, &args, origins)));
+                        return Some((Some(*tag), components.collect()));
+                    }
                     let (head, flat) = flatten_app(cur);
                     let ECore::Ctor(gid, _) = head else {
                         return None;
@@ -24525,36 +24666,6 @@ impl Checker {
             }
         }
 
-        fn selected_concrete_method_unit(checker: &Checker, dict: &ECore, slot: usize) -> Option<GlobalId> {
-            let instance = match identity_let_value(dict) {
-                ECore::InstDict(id, ..) => id.clone(),
-                ECore::Var(local) => checker.supplied_dicts.get(local)?.instance()?.clone(),
-                ECore::Hole(want_id) => {
-                    let want = checker.wants.iter().find(|w| w.id == *want_id)?.clone();
-                    if let Some(DictExpr::Binder(local)) = &want.solved {
-                        return checker
-                            .supplied_dicts
-                            .get(local)
-                            .and_then(|a| a.instance())
-                            .and_then(|inst| {
-                                let info = checker.instance_header(inst)?;
-                                let class = info.target.class.rsplit_once('.')?;
-                                let sig = checker.qualified_sigs.get(&(class.0.to_string(), class.1.to_string()))?;
-                                let (method, _) = sig.methods.get(slot)?;
-                                Some(GlobalId::from_interned(format!("{}.{}.{method}", info.module, info.name).into()))
-                            });
-                    }
-                    checker.live_dispatch(&want)?.base_id.clone()
-                }
-                _ => return None,
-            };
-            let info = checker.instance_header(&instance)?;
-            let class = info.target.class.rsplit_once('.')?;
-            let sig = checker.qualified_sigs.get(&(class.0.to_string(), class.1.to_string()))?;
-            let (method, _) = sig.methods.get(slot)?;
-            Some(GlobalId::from_interned(format!("{}.{}.{method}", info.module, info.name).into()))
-        }
-
         fn selected_method_unit(checker: &Checker, dict: &ECore, slot: usize) -> Option<GlobalId> {
             selected_method_unit_with(checker, dict, slot, None)
         }
@@ -24660,6 +24771,7 @@ impl Checker {
                     | "data/option.Foldable_Option.foldr" => Some("foldr"),
                     "data/list.foldl"
                     | "data/array.foldl"
+                    | "data/list.Foldable_List.fold-until"
                     | "data/list.Foldable_List.foldl"
                     | "data/array.Foldable_Array.foldl" => Some("foldl"),
                     _ => None,
@@ -24823,8 +24935,12 @@ impl Checker {
                         };
                         if let (Some(func_arg), Some(xs_arg)) = (func_arg, xs_arg) {
                             let xs_origins = term_origins(checker, xs_arg, origins, aliases, ctors, positive_vars, 0);
-                            if !xs_origins.is_empty() {
-                                let elem_origins = strictify_origins(&xs_origins);
+                            let elem_origins = if xs_origins.is_empty() {
+                                fresh_elements(checker, xs_arg, origins)
+                            } else {
+                                strictify_origins(&xs_origins)
+                            };
+                            if !elem_origins.is_empty() {
                                 if let Some((lam_origins, lam_body)) = bind_lam_element(func_arg, elem_pos, &elem_origins, origins) {
                                     for a in extra_args {
                                         walk(checker, a, id, origins, aliases, ctors, positive_vars, params, group, offset, None, in_cancel_scope, self_graphs, peer_calls, bad);
@@ -24907,13 +25023,28 @@ impl Checker {
                             } else {
                                 let mut graph = SizeGraph::new(0, 0, offset + params.len(), offset + params.len());
                                 for (dst_col, argument) in value_args[..params.len()].iter().enumerate() {
+                                    if matches!(result_term(argument), ECore::App(..))
+                                        && pending_descent(checker, argument, params[dst_col], ctors)
+                                    {
+                                        graph.add_edge(offset + dst_col, offset + dst_col, SizeRel::Lt);
+                                    }
                                     for (src_col, rel) in
                                         term_origins(checker, argument, origins, aliases, ctors, positive_vars, 0)
                                     {
                                         graph.add_edge(src_col, offset + dst_col, rel);
                                     }
                                 }
-                                self_graphs.push(graph);
+                                // The argument walk below remains mandatory even for a
+                                // constructor that dispatches directly to a base arm.
+                                let terminal = ctors.terminal.iter().any(|&(col, tag)| {
+                                    let (head, args) = result_head(value_args[col]);
+                                    let ECore::Ctor(gid, _) = head else { return false };
+                                    let Some((m, n)) = gid.parts() else { return false };
+                                    let Some(value) = checker.qualified.get(&(m.to_owned(), n.to_owned())) else { return false };
+                                    matches!(&value.kind, ValueKind::Ctor { tag: t, runtime_arity, .. }
+                                        if *t == tag && *runtime_arity == args.len())
+                                });
+                                if !terminal { self_graphs.push(graph); }
                             }
                             for argument in arguments {
                                 walk(checker, argument, id, origins, aliases, ctors, positive_vars, params, group, offset, None, in_cancel_scope, self_graphs, peer_calls, bad);
@@ -25180,7 +25311,7 @@ impl Checker {
                                     for field in fields {
                                         nested_origins.insert(*field, strict_origins.clone());
                                     }
-                                    nested_ctors.destructured.push((*tag, fields.to_vec(), scrut_origins.clone()));
+                                    nested_ctors.destructured.push((scrut_root, *tag, fields.to_vec(), scrut_origins.clone()));
                                 } else if let Some((known_tag, comps)) = &scrut_inline {
                                     if known_tag.is_none_or(|kt| kt == *tag) && fields.len() == comps.len() {
                                         for (field, (opt_root, comp_o)) in fields.iter().zip(comps) {
@@ -25218,6 +25349,30 @@ impl Checker {
         for (col, &param) in params.iter().enumerate() {
             init_origins.insert(param, vec![(offset + col, SizeRel::Le)]);
         }
+        let mut context = CtorCtx::default();
+        let mut dispatch = result_term(body);
+        let mut aliases = Aliases::new();
+        while let ECore::Let(local, rhs, rest) = dispatch {
+            let Some(v) = result_var(rhs) else { break };
+            aliases.insert(*local, resolve_alias(v, &aliases));
+            dispatch = result_term(rest);
+        }
+        if let ECore::Case { scrut, alts } = dispatch {
+            if let Some(col) = result_var(scrut).and_then(|v| params.iter().position(|&x| x == resolve_alias(v, &aliases))) {
+                let mut seen = HashSet::new();
+                for arm in alts {
+                    let CPat::Con { tag, .. } = arm.pat else { break };
+                    if !seen.insert(tag) { continue }
+                    let mut recursive = false;
+                    ecore_walk(&arm.body, &mut |node| {
+                        if matches!(node, ESeen::Node(ECore::Global(..) | ECore::DictProj(..) | ECore::MkClos { .. } | ECore::Jump { .. })) {
+                            recursive = true;
+                        }
+                    });
+                    if !recursive { context.terminal.push((col, tag)) }
+                }
+            }
+        }
         let init_pos = PositiveVars::new();
         let mut self_graphs = Vec::new();
         let mut peer_calls = Vec::new();
@@ -25227,7 +25382,7 @@ impl Checker {
             graph_key,
             &init_origins,
             &Aliases::new(),
-            &CtorCtx::default(),
+            &context,
             &init_pos,
             params,
             group,
@@ -25520,7 +25675,15 @@ impl Checker {
             || self.self_instance.is_some()
             || self.current_logical.is_some()
             || self.interface_total_bodies.contains_key(id.as_str());
+        self.structural_results.remove(&id);
         if !is_diverges && prim.is_none() && ctor.is_none() && meta.pure && !meta.prim_body {
+            if hoisted.is_empty() && !param_ids.is_empty() {
+                if let Some(summary @ (ResultFacts::Fields(..) | ResultFacts::Elements(Some(_)))) =
+                    self.infer_result(&id, &param_ids, &body)
+                {
+                    self.structural_results.insert(id.clone(), (param_ids.len(), summary));
+                }
+            }
             self.note_released_byte_free(&id, param_ids.len(), &body);
         }
         if !is_diverges && prim.is_none() && ctor.is_none() && meta.pure && !meta.prim_body && retain_erasure {
@@ -44715,7 +44878,7 @@ pub(crate) fn check_program_with_interface_hashes(
         module_preludes,
     )?;
     for d in &diags {
-        if matches!(d.code, "proof-todo" | "redundant-diverges" | "redundant-pattern" | "convert-cycle" | "convert-diamond") || (d.informational && d.code == "meta-wrap") {
+        if matches!(d.code, "proof-todo" | "redundant-pattern" | "convert-cycle" | "convert-diamond") || (d.informational && d.code == "meta-wrap") {
             eprintln!("warning: {}", d.message);
         }
     }
@@ -44752,7 +44915,7 @@ pub(crate) fn check_program_with_interface_hashes_owned(
     finalize_global_allocator(&mut program, &safety_records, &mut report.safety)?;
     contract_facts(&safety_records, &mut program);
     for d in &diags {
-        if matches!(d.code, "proof-todo" | "redundant-diverges" | "redundant-pattern" | "convert-cycle" | "convert-diamond") || (d.informational && d.code == "meta-wrap") {
+        if matches!(d.code, "proof-todo" | "redundant-pattern" | "convert-cycle" | "convert-diamond") || (d.informational && d.code == "meta-wrap") {
             eprintln!("warning: {}", d.message);
         }
     }
@@ -44776,7 +44939,7 @@ pub(crate) fn check_program_with_interface_hashes_source(
             scx, wit, profile, None, None, module_preludes, true)?;
     let checked = finish_prepared_source(prepared, &interfaces.interfaces, &mut report)?;
     for diagnostic in diagnostics {
-        if matches!(diagnostic.code, "proof-todo" | "redundant-diverges" | "redundant-pattern" | "convert-cycle" | "convert-diamond") {
+        if matches!(diagnostic.code, "proof-todo" | "redundant-pattern" | "convert-cycle" | "convert-diamond") {
             eprintln!("warning: {}", diagnostic.message);
         }
     }
@@ -46404,6 +46567,7 @@ fn check_program_multi_full_prepared_core(
     c.check_logical_cycles()?;
     c.emit_unit_wrappers()?;
     c.propagate_uncancellable_diverges()?;
+    c.check_task_shutdown()?;
     c.check_undeclared_diverges()?;
     c.check_redundant_diverges()?;
     c.validate_scheme_and_type_opacity()?;
@@ -46799,6 +46963,9 @@ fn check_program_multi_full_prepared_core(
                     "checked module {module} has no canonical native source table"
                 ))
             })?;
+            if let Some(claims) = crate::native_wire::effects::section(&native_table, &iface.exports.values) {
+                iface.exports.extra.insert("effect_refinements".into(), claims);
+            }
             iface.exports.extra.insert("native_module".into(), native_table);
             if let Some(inputs) = frozen_meta_inputs.remove(module) {
                 iface.exports.extra.insert("meta_snapshots".into(), crate::interface::JsonValue::Obj(inputs));

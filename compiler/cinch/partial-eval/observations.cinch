@@ -131,7 +131,6 @@ freshen-obs-pat nid env pat = case pat of
 
 -- Substitute closed factory slots into an observation body while freshening
 -- local CLet and CAlternative binders so multiple observations never collide.
-#[diverges]
 instantiate: HashMap Nat CoreTerm -> Nat -> CoreTerm -> Option (CoreTerm, Nat)
 instantiate env nid term = case term of
   CLocal _ _ id _ [] ->
@@ -204,7 +203,6 @@ instantiate env nid term = case term of
   CUnit _ _ -> Some (term, nid)
   _ -> None
 
-#[diverges]
 instantiate-args: HashMap Nat CoreTerm -> Nat -> CoreTerm -> Option (CoreTerm, Nat)
 instantiate-args env nid args = case args of
   CArgumentsEnd _ -> Some (args, nid)
@@ -216,7 +214,6 @@ instantiate-args env nid args = case args of
       None -> None
   _ -> None
 
-#[diverges]
 instantiate-alts: HashMap Nat CoreTerm -> Nat -> CoreTerm -> Option (CoreTerm, Nat)
 instantiate-alts env nid alts = case alts of
   CAlternativesEnd _ -> Some (alts, nid)
@@ -329,7 +326,6 @@ advance p nid term = case term of
 
 -- Check that local remainder alias `rem-id` is ONLY passed as argument `p.index`
 -- of saturated recursive `p.driver` calls (never escaping as a codata value).
-#[diverges]
 only-used-as-remainder: Plan -> Nat -> CoreTerm -> Bool
 only-used-as-remainder p rem-id term =
   if not (term-uses-id rem-id term) then True
@@ -499,7 +495,6 @@ lower p nid term =
             None -> None
         _ -> None
 
-#[diverges]
 has-escaping-rem-alias: Plan -> CoreTerm -> Bool
 has-escaping-rem-alias p term = case term of
   CLocal _ _ id _ _ ->

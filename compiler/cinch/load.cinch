@@ -13,6 +13,7 @@ import algebra/semigroup
 import cinch/ast (TypeExpr)
 import cinch/ast/codec (portable-law-syntax)
 import cinch/document
+import cinch/effect-contract (valid-effects)
 import cinch/interface (
   contract-document, fnv-source-hash, iface-hash, iface-parse, iface-schema-supported,
   iface-schema-version
@@ -884,8 +885,7 @@ value-row-valid bodies v =
   && nat-p (field "arity" v)
 
 ref-row-valid: Json -> Bool
-ref-row-valid r =
-  length (text (field "iface_hash" r)) > 0
+ref-row-valid r = length (text (field "iface_hash" r)) > 0
 
 fixity-row-valid: Json -> Bool
 fixity-row-valid f =
@@ -938,7 +938,7 @@ envelope-valid bodies doc =
   && objects-p (field "assertions" doc) && objects-p (field "contracts" doc)
   && objects-p (field "laws" doc)
   && (not (has-field "upgrades" doc) || objects-p (field "upgrades" doc))
-  && native-module-valid doc
+  && native-module-valid doc && valid-effects (field "exports" doc)
   && core-value-foreign-valid (text (field "module" doc)) (field "foreign" (field "exports" doc))
   && (not (has-field "must_use" doc) || strings-p (field "must_use" doc))
   && (let assumptions = field "assumptions" doc in object-p assumptions

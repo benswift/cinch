@@ -1,5 +1,5 @@
 -- expect: run 0
-import category/foldable (to-list)
+import category/foldable (Halt, fold-until, foldl, foldr, to-list)
 import data/finite (Finite)
 import data/list as list
 import data/query as query
@@ -75,6 +75,9 @@ main =
       burst-admin = (lookup-total (Admin, True) tier-limits).limit
       steady-guest = (lookup-total (Guest, False) tier-limits).limit
       folded-n = list/length-nat (to-list role-policies)
+      closed-sum = foldl (\n p -> n + p.quota) 0 closed-policies
+      total-sum = foldr (\p n -> p.quota + n) 0 role-policies
+      first-quota = fold-until (\_ p -> Halt p.quota) 0 role-policies
       closed-writers = query/count (query/by (.can-write) True closed-policies)
   in if admin-p.quota == 100
         && admin-p.can-write
@@ -86,6 +89,9 @@ main =
         && total-size role-policies == 3
         && total-size tier-limits == 6
         && folded-n == 3
+        && closed-sum == 130
+        && total-sum == closed-sum
+        && first-quota == 5
         && query/count writable-quotas == 2
         && closed-writers == 2
      then 0

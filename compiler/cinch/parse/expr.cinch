@@ -671,7 +671,6 @@ section raw = case raw of
     ([], _) -> raw
     (args, body) -> ELam (expr-span raw) (reverse args) body
 
-#[diverges]
 section-body: List Pat -> Expr -> (List Pat, Expr)
 section-body args e = case e of
   EVar sp "_" ->
@@ -688,7 +687,6 @@ section-body args e = case e of
     (ps, tail) -> (ps, ERecordInit sp path None tail)
   _ -> (args, e)
 
-#[diverges]
 section-pair: List Pat -> (Expr -> Expr -> Expr) -> Expr -> Expr -> (List Pat, Expr)
 section-pair args build a b = case section-body args a of
   (next, x) -> case section-body next b of (ps, y) -> (ps, build x y)

@@ -80,7 +80,7 @@ export elaboration-declarations, elaboration-effects, elaboration-instances,
 export elaboration-law-observations, elaboration-mutation-copyable
 export elaboration-mutation-globals, elaboration-mutation-laws, elaboration-native-core
 export elaboration-promoted-ctors, elaboration-promoted-fns, elaboration-divergence,
-  elaboration-proof-todos, elaboration-redundant-diverges, elaboration-redundant-patterns
+  elaboration-proof-todos, elaboration-redundant-patterns
 export elaboration-repr-assumptions, elaboration-repr-sites, elaboration-rewrite-assumptions
 export elaboration-type-families, env-body-context
 export env-guarded-bindings, family-ctors, function-clauses, guarded-members, has-definition
@@ -428,20 +428,16 @@ elaboration-repr-sites: Elaboration -> list/List (String, String)
 elaboration-repr-sites e = case e.errors of [] -> extract-repr-sites (e.proof-todos); other -> []
 elaboration-repr-assumptions: Elaboration -> list/List (String, String)
 elaboration-repr-assumptions e = case e.errors of [] -> extract-repr-assumps (e.proof-todos); other -> []
-elaboration-redundant-diverges: Elaboration -> list/List (String, String)
-elaboration-redundant-diverges e = case e.errors of [] -> extract-redundant-diverges (e.proof-todos); other -> []
 elaboration-redundant-patterns: Elaboration -> list/List (String, String)
 elaboration-redundant-patterns e = case e.errors of [] -> extract-redundant-patterns (e.proof-todos); other -> []
 filter-non-repr-sites: list/List (String, String) -> list/List (String, String)
-filter-non-repr-sites xs = filter (\(k, v) -> bool/not (string-starts-with "#repr-site:" k || string-starts-with "#repr-assump:" k || string-starts-with "#redundant-diverges:" k || string-starts-with "#may-diverge:" k || string-starts-with "#redundant-pattern:" k)) xs
+filter-non-repr-sites xs = filter (\(k, v) -> bool/not (string-starts-with "#repr-site:" k || string-starts-with "#repr-assump:" k || string-starts-with "#may-diverge:" k || string-starts-with "#redundant-pattern:" k)) xs
 -- | Each definition that says it may diverge or reaches one that does,
 -- by `module.name`, with the assertion fact its interface records.
 elaboration-divergence: Elaboration -> list/List (String, String)
 elaboration-divergence e = case e.errors of
   [] -> filter-map (\(k, v) -> if string-starts-with "#may-diverge:" k then Some (string-drop 13 k, v) else None) (e.proof-todos)
   other -> []
-extract-redundant-diverges: list/List (String, String) -> list/List (String, String)
-extract-redundant-diverges xs = filter-map (\(k, v) -> if string-starts-with "#redundant-diverges:" k then Some (string-drop 20 k, v) else None) xs
 extract-redundant-patterns: list/List (String, String) -> list/List (String, String)
 extract-redundant-patterns xs = filter-map (\(k, v) -> if string-starts-with "#redundant-pattern:" k then Some (string-drop 19 k, v) else None) xs
 extract-repr-sites: list/List (String, String) -> list/List (String, String)

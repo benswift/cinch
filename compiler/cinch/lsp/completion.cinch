@@ -272,7 +272,6 @@ data DotContext = {
   dc-partial: String,
 }
 
-#[diverges]
 scan-chain-left: String -> Nat -> Nat
 scan-chain-left s idx =
   if idx == 0 then 0
@@ -421,7 +420,6 @@ optic-hover-md members schemes text line col =
                     Some (concat-all ["```cinch\n.", ctx.dc-partial, ": ", okind, " ", owner, " ", focus-ty, "\n```"])
                   None -> None
 
-#[diverges]
 scan-seg-right: String -> Nat -> Nat -> Nat
 scan-seg-right s idx len =
   if idx >= len then len
@@ -469,7 +467,6 @@ prefix-before-pos text line col =
           start = scan-prefix-left line-str clamped
       in if clamped > start then string-take (nat-to-u64-clamped (saturating-sub clamped start)) (string-drop (nat-to-u64-clamped start) line-str) else ""
 
-#[diverges]
 scan-prefix-left: String -> Nat -> Nat
 scan-prefix-left s idx =
   if idx == 0 then 0

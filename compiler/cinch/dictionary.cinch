@@ -202,7 +202,6 @@ intern-meta-slot id pairs = case lookup-meta-slot id pairs of
   Some slot -> (slot, pairs)
   None -> let slot = length-nat pairs in (slot, (id, slot) : pairs)
 
-#[diverges]
 alpha-canon-json: list/List (Int, Nat) -> Json -> (Json, list/List (Int, Nat))
 alpha-canon-json metas doc = case doc of
   JArr (JStr "meta") (JArr (JNum id) JArrEnd) ->

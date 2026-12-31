@@ -37,7 +37,6 @@ is-i64-type ty = case ty of
   UCon name _ -> name == "I64" || name == "data/machine.I64"
   other -> False
 
-#[diverges]
 unwrap-query-head: HashMap String Bool -> list/List Nat -> CoreTerm -> Bool
 unwrap-query-head query-set local-ids term = case term of
   CUse _ _ (GlobalSymbol name) _ _ -> hash-map/lookup name query-set == Some True
@@ -64,7 +63,6 @@ index-names names acc = case names of
   [] -> acc
   n : rest -> index-names rest (hash-map/insert n True acc)
 
-#[diverges]
 term-uses-activator: HashMap String Bool -> CoreTerm -> Bool
 term-uses-activator act-set term = case term of
   CScope _ _ _ _ _ -> True
@@ -111,7 +109,6 @@ def-uses-activator: HashMap String Bool -> CoreDefinition -> Bool
 def-uses-activator act-set def =
   any (\cl -> case cl of CoreClause _ _ body -> term-uses-activator act-set body) (def.clauses)
 
-#[diverges]
 rewrite-term: HashMap String Bool -> list/List Nat -> CoreTerm -> (CoreTerm, Bool)
 rewrite-term query-set local-ids term = case term of
   CUse sp ty (GlobalSymbol name) _ _ ->
@@ -274,7 +271,6 @@ index-defs defs acc = case defs of
   [] -> acc
   d : rest -> index-defs rest (hash-map/insert (d.name) d acc)
 
-#[diverges]
 collect-term-refs: CoreTerm -> list/List String -> list/List String
 collect-term-refs term acc = case term of
   CUse _ _ (GlobalSymbol name) _ _ -> name : acc

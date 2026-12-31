@@ -38,7 +38,7 @@ export scalar-operation-scheme, scalar-intrinsic
 export primitive-type-names
 export ArrayIntrinsic (..), IntrinsicParam (..), LowerExtra (..), LowerResult (..),
   SlotOp (..), IntrinsicLowering (..), array-intrinsic, array-param-borrow-mask,
-  array-param-classes, array-param-drop-classes, runtime-intrinsic-opaque-write
+  array-param-classes, array-param-drop-classes, bytes-write-intrinsic, runtime-intrinsic-opaque-write
 
 -- | Retain a closed pure scalar operation from the compiler's intrinsic vocabulary.
 data ScalarOperation = {
@@ -273,6 +273,7 @@ platform-intrinsic symbol = case symbol of
   "cinch.runtime.randomBytes" -> Some ("Nat -> Bytes", "cinch_random_bytes", [2], 0)
   "cinch.runtime.fsMkdir" -> Some ("Bytes -> Bool -> I64", "cinch_fs_mkdir", [1, 0], 0)
   "cinch.runtime.fsRemove" -> Some ("Bytes -> Bool -> I64", "cinch_fs_remove", [1, 0], 0)
+  "cinch.runtime.queryExhausted" -> Some ("forall a. Unit -> List a", "cinch_query_exhausted", [3], 0)
   "cinch.runtime.fsTempDir" -> Some ("Unit -> Bytes", "cinch_fs_temp_dir", [3], 0)
   "cinch.runtime.envGet" -> Some ("Bytes -> Result I64 Bytes", "cinch_env_get", [1], 4)
   "cinch.runtime.envSet" -> Some ("Bytes -> Bytes -> Result I64 Unit", "cinch_env_set", [1, 1], 5)
@@ -860,14 +861,19 @@ array-param-borrow-mask desc =
 runtime-intrinsic-opaque-write: String -> Bool
 runtime-intrinsic-opaque-write symbol = case array-intrinsic symbol of
   Some desc -> desc.opaque-write
-  None -> symbol == "cinch.runtime.bytesNew"
-    || symbol == "cinch.runtime.bytesCopy"
-    || case fast-bytes-intrinsic symbol of
-      Some (_, op) -> op == "set" || op == "setU8" || op == "setU8At"
-        || op == "storeLe32" || op == "storeLe32At"
-        || op == "storeLe64" || op == "storeLe64At"
-        || op == "storeU128" || op == "storeU128At"
-      None -> False
+  None -> symbol == "cinch.runtime.bytesNew" || bytes-write-intrinsic symbol
+
+-- Each of these operations writes its first argument. In particular,
+-- bytesCopy may read an immutable source but needs a writable destination.
+bytes-write-intrinsic: String -> Bool
+bytes-write-intrinsic symbol =
+  symbol == "cinch.runtime.bytesCopy"
+  || case fast-bytes-intrinsic symbol of
+    Some (_, op) -> op == "set" || op == "setU8" || op == "setU8At"
+      || op == "storeLe32" || op == "storeLe32At"
+      || op == "storeLe64" || op == "storeLe64At"
+      || op == "storeU128" || op == "storeU128At"
+    None -> False
 
 -- | Unified lookup across all ABI >= 6 array, slot, finalized-resource, STM, compute, and device intrinsics.
 array-intrinsic: String -> Option ArrayIntrinsic

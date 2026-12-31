@@ -9,6 +9,7 @@ use crate::lexer::Span;
 use std::collections::{BTreeMap, BTreeSet};
 
 mod bodies;
+pub(crate) mod effects;
 pub(crate) use bodies::{equations as body_equations, instance_methods};
 mod headers;
 mod meta;

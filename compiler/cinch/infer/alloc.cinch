@@ -723,7 +723,6 @@ elaborate-prim-body-uses classes kinds bodies st = case bodies of
     case elaborate-prim-uses classes kinds uses st of
       (checked-one, s1) -> case elaborate-prim-body-uses classes kinds rest s1 of
         (more, s2) -> (checked-one : more, s2)
-#[diverges]
 storage-observation-body: Nat -> UType -> Option UType
 storage-observation-body remaining ty = if remaining == 0 then Some ty else
   (case ty of
@@ -766,7 +765,7 @@ register-intrinsic word-bits is-jpl decls sp direction abi symbol name syntax cl
   else case mvar-plan symbol of
     Some (operation, expected) -> register-mvar-intrinsic sp name symbol syntax expected classes kinds env st
     None -> case array-or-ad-canonical symbol of
-      Some expected -> register-array-intrinsic sp name symbol syntax expected classes kinds env st
+      Some expected -> register-polymorphic-intrinsic sp name symbol syntax expected classes kinds env st
       None -> register-monomorphic-intrinsic word-bits is-jpl decls sp symbol name syntax classes kinds env st
 register-monomorphic-intrinsic: Nat -> Bool -> list/List Decl -> Span -> String -> String -> TypeExpr -> list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, Store)
 register-monomorphic-intrinsic word-bits is-jpl decls sp symbol name syntax classes kinds env st = case scalar-intrinsic symbol of
@@ -786,7 +785,8 @@ register-monomorphic-intrinsic word-bits is-jpl decls sp symbol name syntax clas
 register-other-monomorphic-intrinsic: Nat -> Bool -> list/List Decl -> Span -> String -> String -> TypeExpr -> list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, Store)
 register-other-monomorphic-intrinsic word-bits is-jpl decls sp symbol name syntax classes kinds env st = case intrinsic-contract symbol of
     None -> register-foreign word-bits is-jpl decls sp symbol name syntax classes kinds env st
-    Some (text, external) -> case make-scheme False classes kinds [] syntax st of
+    Some (text, external) -> if symbol == "cinch.runtime.queryExhausted" then
+      register-polymorphic-intrinsic sp name symbol syntax text classes kinds env st else case make-scheme False classes kinds [] syntax st of
       (sc, checked) -> case (scheme-params sc, scheme-requirements sc) of
         ([], []) -> case parse-scheme symbol (to-bytes text) of
           Parsed expected [] ->
@@ -995,8 +995,8 @@ checked-export-declarations word-bits datas all-decls declarations classes kinds
       other -> ([], add-error site "a foreign export wraps a defined function" st))
   other : rest -> checked-export-declarations word-bits datas all-decls rest classes kinds core st
 
-register-array-intrinsic: Span -> String -> String -> TypeExpr -> String -> list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, Store)
-register-array-intrinsic sp name symbol syntax canonical classes kinds env st = case make-scheme False classes kinds [] syntax st of
+register-polymorphic-intrinsic: Span -> String -> String -> TypeExpr -> String -> list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, Store)
+register-polymorphic-intrinsic sp name symbol syntax canonical classes kinds env st = case make-scheme False classes kinds [] syntax st of
   (actual, checked) -> case parse-scheme symbol (to-bytes canonical) of
     Parsed expected [] -> (case make-scheme False classes kinds [] (kernel-canonical-type expected) checked of
       (wanted, ready) -> if bool/not (array-quantifiers-match (scheme-params actual) (scheme-params wanted)) || length-nat (scheme-requirements actual) /= 0 then

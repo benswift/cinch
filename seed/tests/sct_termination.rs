@@ -176,3 +176,22 @@ fn only_unreachable_calls_can_skip_the_decrease_check() {
         "decreases",
     );
 }
+
+#[test]
+fn structural_evidence_belongs_to_the_selected_branch_and_parameter() {
+    check_sources(
+        common::cinch_corpus::source("sct_termination", "fold_elements"),
+        "sct-test.cinch",
+    )
+    .expect("a left fold visits children in its second callback argument");
+    refuses(
+        "fold accumulator can be the parent",
+        common::cinch_corpus::source("sct_termination", "fold_accumulator"),
+        "terminat",
+    );
+    refuses(
+        "a guarded zero can fall through",
+        common::cinch_corpus::source("sct_termination", "guarded_zero_fallthrough"),
+        "decreases",
+    );
+}

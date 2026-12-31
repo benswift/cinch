@@ -29,7 +29,7 @@ import cinch/ownership (term-uses-id)
 import cinch/report
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
-import cinch/runtime-ir/byte-access (bytes-fast-path)
+import cinch/runtime-ir/byte-access (bytes-fast-path-with-storage)
 import cinch/runtime-ir/family-spec (type-is-closed)
 import cinch/runtime-ir/intrinsics (fast-bytes-builtin)
 import cinch/runtime-ir/llvm (
@@ -89,7 +89,7 @@ export TrmcStep (..), all-clause-patterns-irrefutable, all-i64-types, allocate-k
   allocate-trmc-slots, allocate-typed-loop-args, any-val-term, args-have-frame-borrowed,
   array-binder-field, array-drop-arguments, array-element-class, array-list-abi,
   atomic-runtime-extern, borrowed-parameter-roots, builtin-inline-attr, builtin-result-attr,
-  bytes-access-worker, bytes-access-worker-ex, call-fastcc, capture-pairs, capture-roots,
+  bytes-access-worker, bytes-access-worker-ex, bytes-access-with-storage, call-fastcc, capture-pairs, capture-roots,
   capture-types, capture-values, captured-bindings, class-llvm, class-method-slots, clear-knots,
   copy-closure-bytes, copy-givens, count-call, cpr-agg-type, cpr-borrow-mask, cpr-emit-insert,
   cpr-plan, csr-borrow-mask, def-isa-mask, default-own, definition-has-non-word, analyze-worker,
@@ -566,7 +566,9 @@ nat-from-i64-fast w value small-only =
 bytes-access-worker: Writer -> String -> (Writer, String)
 bytes-access-worker w op = bytes-access-worker-ex w op True
 bytes-access-worker-ex: Writer -> String -> Bool -> (Writer, String)
-bytes-access-worker-ex w op drop-buf =
+bytes-access-worker-ex w op drop-buf = bytes-access-with-storage False w op drop-buf
+bytes-access-with-storage: Bool -> Writer -> String -> Bool -> (Writer, String)
+bytes-access-with-storage writable w op drop-buf =
   let is-len = op == "len" || op == "lenI64" in
   let is-write = (op == "set" || op == "setU8" || op == "setU8At"
     || op == "storeLe32" || op == "storeLe32At"
@@ -584,7 +586,7 @@ bytes-access-worker-ex w op drop-buf =
   let (w0, idx-word) = if is-len then (w, "") else if nat-idx then nat-to-i64-fast w "%arg1" else (w, "%arg1") in
   let (w1, val-word) = if op == "set" then nat-to-i64-fast w0 "%arg2" else (w0, "%arg2") in
   let (w2, slow-l) = fresh w1 "bslow" in
-  let (w9, result) = bytes-fast-path w2 op "%arg0" idx-word val-word slow-l in
+  let (w9, result) = bytes-fast-path-with-storage writable w2 op "%arg0" idx-word val-word slow-l in
   let (w10, done-l) = fresh w9 "bdone" in
   let (w11, slow-r) = fresh w10 "%v" in
   let slow-call = (if is-len then cat ["  ", slow-r, " = call i64 @cinch_bytes_len(i64 %arg0) cold"]
@@ -691,7 +693,6 @@ class-llvm code =
     if size > 16 || val-class-align code > 16 then "ptr"
     else if size > 8 then "{ i64, i64 }" else "i64"
   else if code == 3 then "i128" else "i64"
-#[diverges]
 repeat-word-types: Nat -> list/List String
 repeat-word-types n = if n == 0 then [] else "i64" : (repeat-word-types (n - 1))
 value-types: list/List (Nat, UType) -> list/List UType
@@ -782,7 +783,6 @@ factory-bindings requirements index = case requirements of [] -> []; first : res
 store-one: Writer -> String -> Nat -> String -> Writer
 store-one w pointer index value = let (ready, slot) = fresh w "%ptr" in
   insn4 (insn6 ready "  " slot " = getelementptr i64, ptr " pointer ", i64 " (nat-to-string index)) "  store i64 " value ", ptr " slot
-#[diverges]
 zeros: Nat -> list/List String
 zeros count = if count == 0 then [] else "0" : (zeros (count - 1))
 static-method: Writer -> CoreDefinition -> list/List Nat -> Option (list/List Nat, Nat)
@@ -925,7 +925,6 @@ saved-dups classes index filled merged w = case classes of
 -- the filled count, the matching argv word otherwise. The argv address is
 -- a non-inbounds byte GEP: a slot that selects a saved word still computes
 -- the pointer it does not load.
-#[diverges]
 merged-arguments: Writer -> list/List Nat -> Nat -> String -> String -> (Writer, list/List String)
 merged-arguments w classes index filled saved-bytes = case classes of
   [] -> (w, [])

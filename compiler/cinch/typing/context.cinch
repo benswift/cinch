@@ -60,7 +60,7 @@ import cinch/type/syntax (
   cell, has-forall, integer-carrier, quants-of, value-kind, wide-carrier
 )
 import cinch/typing/mult (
-  annotate-usage-restriction-certificate, contains-closure, declared-nominal-mult, structural-type-is-restricted,
+  MultiplicityIndex, prepare-multiplicities, annotate-usage-restriction-certificate, contains-closure, declared-nominal-mult, structural-type-is-restricted,
   structural-type-is-unique-resource, structural-type-mult, usage-has-type-mults
 )
 import cinch/usage (
@@ -114,6 +114,7 @@ data TypingContext = {
   datas: list/List CoreData,
   forwarders: list/List String,
   usage: HashMap String UsageShape,
+  multiplicities: MultiplicityIndex,
   copies: list/List UType,
   type-families: list/List TypeFamilyRuleSet,
   promoted: list/List PromotedFn,
@@ -183,9 +184,9 @@ context-has-type-mults context = case context.param-usage of
   [] -> usage-has-type-mults (context.usage)
   _ -> True
 context-type-mult: TypingContext -> UType -> ArrowUsage
-context-type-mult context ty = structural-type-mult (context.data-map) (context.usage) (context.param-usage) 64 ty
+context-type-mult context ty = structural-type-mult context.multiplicities (context.param-usage) ty
 context-type-is-restricted: TypingContext -> UType -> Bool
-context-type-is-restricted context ty = structural-type-is-restricted (context.data-map) (context.usage) (context.param-usage) ty
+context-type-is-restricted context ty = structural-type-is-restricted context.multiplicities (context.param-usage) ty
 context-type-is-unique: TypingContext -> UType -> Bool
 context-type-is-unique context ty = structural-type-is-unique-resource (context.data-map) (context.usage) ty
 -- Only checked nominal Copy dictionaries introduce an assumption. Keep it
@@ -416,8 +417,11 @@ close-typing-context-using kinds declarations effects datas definitions usage re
     (case index-checked-usage all usage empty of
       Some owners | usage-schemes-closed usage declarations datas -> (case close () of
         Some globals ->
-          let certified-owners = annotate-usage-restriction-certificate datas usage owners in
-          Some (TypingContext all globals effects datas (task-forwarder-names definitions) certified-owners [] [] [] [] (build-data-map datas) (build-signature-owners (globals.declarations) empty)
+          let certified-owners = annotate-usage-restriction-certificate datas usage owners
+              data-map = build-data-map datas
+              multiplicities = prepare-multiplicities data-map certified-owners definitions
+          in
+          Some (TypingContext all globals effects datas (task-forwarder-names definitions) certified-owners multiplicities [] [] [] [] data-map (build-signature-owners (globals.declarations) empty)
             (foldl add-equation-arity empty definitions) [] [] [] (global-proof-scope globals) (prepare-reduction [] []))
         None -> None)
       other -> None)
@@ -1170,7 +1174,6 @@ context-of-interruptions policy = case policy of
   ResumingContext context _ -> Some context
   CountingPlace _ _ inner -> context-of-interruptions inner
   other -> None
-#[diverges]
 flatten-use-call: CoreTerm -> list/List CoreTerm -> (CoreTerm, list/List CoreTerm)
 flatten-use-call term args = case term of
   CApply _ _ f x -> flatten-use-call f (x : args)
@@ -1185,7 +1188,6 @@ flatten-use-call term args = case term of
   CForget _ _ f -> flatten-use-call f args
   CCast _ _ f -> flatten-use-call f args
   other -> (term, args)
-#[diverges]
 scheme-one-shot-arg-flags: UType -> list/List Bool
 scheme-one-shot-arg-flags ty = case ty of
   UProofFun _ _ rest -> scheme-one-shot-arg-flags rest
@@ -1246,7 +1248,6 @@ is-external-concurrent-global g = case g of
   GlobalBody inner _ -> is-external-concurrent-global inner
   GlobalGuardedBody inner _ -> is-external-concurrent-global inner
   other -> False
-#[diverges]
 verified-one-shot-arg-flags: String -> list/List String -> Nat -> UType -> list/List Bool
 verified-one-shot-arg-flags callee forwarders pos ty = case ty of
   UProofFun _ _ rest -> verified-one-shot-arg-flags callee forwarders pos rest

@@ -16,6 +16,7 @@
 import data/array as array
 import data/bool (not, (&&))
 import data/char as char
+import data/convert/container (FromK, from-k, FromK_Option_List, FromK_List_Array, FromK_Array_List)
 import data/core (Err, List, None, Ok, Option, Result, Some)
 import data/list as list
 import data/nat as nat
@@ -186,10 +187,6 @@ try-into x = try-from x
 try-into-err: forall e t s. (c: TryFrom s t, map-e: As (TryError s t) e) => s -> Result e t
 try-into-err x = result/map-err into (try-from x)
 
--- Higher-kinded natural transformation between `Type -> Type` type constructors.
-signature FromK (f: Type -> Type) (g: Type -> Type)
-  from-k: forall a. f a -> g a
-
 -- Reflexive closure of `FromK` (`f a -> g a`, admitting `f ~ g`).
 signature AsK (f: Type -> Type) (g: Type -> Type)
   as-k: forall a. f a -> g a
@@ -310,7 +307,7 @@ signature FromCommutes a b c
     (p: Proxy3 a b c) -> (x: a) -> Eq (commutes-direct p x) (commutes-composed p x)
 
 -- ---------------------------------------------------------------------------
--- 4. Structural container liftings & `FromK` natural transformations
+-- 4. Structural container liftings
 -- ---------------------------------------------------------------------------
 
 instance From_Option a b: (f: From a b) => From (Option a) (Option b)
@@ -324,17 +321,6 @@ instance From_Array a b: (f: From a b) => From (Array a) (Array b)
 
 instance From_Result e a b: (f: From a b) => From (Result e a) (Result e b)
   from r = result/map from r
-
-instance FromK_Option_List: FromK Option List
-  from-k opt = case opt of
-    Some x -> [x]
-    None -> []
-
-instance FromK_List_Array: FromK List Array
-  from-k xs = array/from-list xs
-
-instance FromK_Array_List: FromK Array List
-  from-k xs = array/to-list xs
 
 -- ---------------------------------------------------------------------------
 -- 5. Lossless fixed-width machine integer widenings (`From`)

@@ -437,7 +437,6 @@ fnv-offset = 14695981039346656037
 fnv-mix-u64: U64 -> U64 -> U64
 fnv-mix-u64 h w = wrapping-mul-u64 (bit-xor-u64 h w) fnv-prime
 
-#[diverges]
 hash-nodes-loop: AstArena -> U64 -> U64 -> U64 -> U64
 hash-nodes-loop a i n h =
   if lt-u64 i n then
@@ -450,7 +449,6 @@ hash-nodes-loop a i n h =
     in hash-nodes-loop a (wrapping-add-u64 i 1) n h3
   else h
 
-#[diverges]
 hash-extra-loop: ExtraPool -> U64 -> U64 -> U64 -> U64
 hash-extra-loop pool i n h =
   if lt-u64 i n then
@@ -458,7 +456,6 @@ hash-extra-loop pool i n h =
     in hash-extra-loop pool (wrapping-add-u64 i 1) n (fnv-mix-u64 h w)
   else h
 
-#[diverges]
 hash-strings-loop: InternPool -> U64 -> U64 -> U64 -> U64
 hash-strings-loop pool i n h =
   if lt-u64 i n then

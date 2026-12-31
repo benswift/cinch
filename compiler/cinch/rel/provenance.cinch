@@ -272,7 +272,6 @@ entry-effective-span e = case extract-val-span e.rpe-fact of
         col = u64-to-nat-clamped (span-col e.rpe-rule-span)
     in if ln > 0 then Some (ln, col) else None
 
-#[diverges]
 collect-prov-ancestor-ids:
   Nat -> List Nat -> HashMap Nat RelProvEntry -> HashMap Nat Bool -> HashMap Nat Bool
 collect-prov-ancestor-ids fuel frontier entries visited =
@@ -286,7 +285,7 @@ collect-prov-ancestor-ids fuel frontier entries visited =
               Some e -> e.rpe-premise-ids
               None -> []
             seen = hash-map/insert fid True visited
-        in collect-prov-ancestor-ids (saturating-sub fuel 1) (prems <> rest) entries seen
+        in collect-prov-ancestor-ids (fuel - 1) (prems <> rest) entries seen
 
 lineage-entries-for-pids: List Nat -> RelProvenanceStore -> List RelProvEntry
 lineage-entries-for-pids pids prov =

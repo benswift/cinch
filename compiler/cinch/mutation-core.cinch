@@ -431,7 +431,6 @@ parameter-pairs qs args = case (qs, args) of
   ([], []) -> Some []
   (q : rest, ty : more) -> (case parameter-pairs rest more of Some tail -> Some ((q.id, ty) : tail); None -> None)
   other -> None
-#[diverges]
 integer-domain: Int -> Int -> list/List McValue
 integer-domain lo hi = if lo > hi then [] else McInt lo : integer-domain (lo + 1) hi
 #[diverges]
