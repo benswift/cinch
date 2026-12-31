@@ -31,10 +31,16 @@ impl ResultFacts {
 }
 
 fn result_term(mut term: &ECore) -> &ECore {
-    while let ECore::At(_, inner) | ECore::WithRepr { body: inner, .. } | ECore::LitFold { body: inner, .. } = term {
-        term = inner;
+    loop {
+        term = match term {
+            ECore::At(_, inner) | ECore::WithRepr { body: inner, .. } | ECore::LitFold { body: inner, .. } => inner,
+            // Elaboration can name an application result even in an argument
+            // or scrutinee. Only the exact identity let preserves that result.
+            // Keep the entire RHS, including any calls that need checking.
+            ECore::Let(id, rhs, body) if matches!(&**body, ECore::Var(v) if v == id) => rhs,
+            _ => return term,
+        };
     }
-    term
 }
 
 fn result_var(term: &ECore) -> Option<LocalId> {

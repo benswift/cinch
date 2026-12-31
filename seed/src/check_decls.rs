@@ -24534,13 +24534,7 @@ impl Checker {
             if depth > 32 {
                 return None;
             }
-            let mut cur = e;
-            loop {
-                match cur {
-                    ECore::WithRepr { body, .. } | ECore::LitFold { body, .. } | ECore::At(_, body) => cur = body,
-                    _ => break,
-                }
-            }
+            let cur = result_term(e);
             match cur {
                 ECore::Var(l) => {
                     let root = resolve_alias(*l, aliases);

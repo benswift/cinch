@@ -42,15 +42,19 @@ fn closed_task_value(t: &ECore) -> bool {
     }
 }
 
-fn task_completion(t: &ECore) -> TaskCompletion {
-    let t = match action_term(t) {
+fn task_closure(t: &ECore) -> &ECore {
+    match action_term(t) {
         ECore::App(f, args)
             if matches!(action_term(f), ECore::Prim(PrimOp::Delay)) && args.len() == 1 =>
         {
             action_term(&args[0])
         }
         other => other,
-    };
+    }
+}
+
+fn task_completion(t: &ECore) -> TaskCompletion {
+    let t = task_closure(t);
     let ECore::Lam { body, .. } = t else {
         return TaskCompletion::Unknown;
     };
@@ -168,6 +172,15 @@ impl Progress<'_> {
                 };
                 !join_completes(args, path, *n)
             }
+            // On cancellation the runtime abandons this detached worker
+            // without joining it. Only skip the body of a literal thunk.
+            // Computing an arbitrary thunk can still block the caller.
+            ECore::App(f, args)
+                if matches!(action_term(f), ECore::Prim(PrimOp::Conc(ConcOp::RunBlockingOrAbandon)))
+                    && matches!(args.as_slice(), [work] if matches!(task_closure(work), ECore::Lam { .. })) =>
+            {
+                false
+            }
             // The blocking hook and the work run on dedicated threads.
             // Neither can rely on a poll of the waiting caller's request.
             ECore::App(f, args)
@@ -261,10 +274,34 @@ impl Progress<'_> {
     }
 }
 
+// Elaboration names each spawn, its result and its scope separately.
+// Follow only local identity aliases. A nested let returns its last body,
+// while the regular walk still visits all intermediate computations.
+fn returned_local(mut term: &ECore) -> Option<LocalId> {
+    loop {
+        term = match term {
+            ECore::Var(id) => return Some(*id),
+            ECore::Let(_, _, body) | ECore::At(_, body) | ECore::EffCheck(body, _) => body,
+            _ => return None,
+        };
+    }
+}
+
 // A finite scope may wait for tasks it just created. Each of those
 // children has its own shutdown check. A borrowed or opaque handle
 // provides no such evidence and could introduce a dependency cycle.
-fn joins_children(t: &ECore, children: &HashMap<LocalId, LocalId>) -> bool {
+fn joins_children(
+    t: &ECore,
+    children: &HashMap<LocalId, LocalId>,
+    aliases: &HashMap<LocalId, LocalId>,
+) -> bool {
+    // Let bindings are nonrecursive and LocalIds are unique within the term.
+    let origin = |mut id| {
+        while let Some(&next) = aliases.get(&id) {
+            id = next;
+        }
+        id
+    };
     let ECore::App(f, args) = t else { return false };
     let ECore::Prim(PrimOp::Conc(crate::core::ConcOp::JoinN(n))) = action_term(f) else {
         return false;
@@ -276,7 +313,7 @@ fn joins_children(t: &ECore, children: &HashMap<LocalId, LocalId>) -> bool {
         return false;
     };
     handles.len() == *n && handles.iter().all(|arg| {
-        matches!(action_term(arg), ECore::Var(handle) if children.get(handle) == Some(scope))
+        matches!(action_term(arg), ECore::Var(handle) if children.get(&origin(*handle)).is_some_and(|&owner| origin(owner) == origin(*scope)))
     })
 }
 
@@ -299,6 +336,7 @@ impl Checker {
             }
             for term in std::iter::once(&d.term).chain(d.members.iter().map(|(_, t)| t)) {
                 let mut children = HashMap::new();
+                let mut aliases = HashMap::new();
                 let mut joins = 0usize;
                 let mut verified = 0usize;
                 ecore_walk(term, &mut |node| {
@@ -308,6 +346,8 @@ impl Checker {
                             let (head, _) = result_head(action_term(rhs));
                             if let Some((scope, _)) = spawned_child(rhs) {
                                 children.insert(*id, scope);
+                            } else if let Some(other) = returned_local(rhs) {
+                                aliases.insert(*id, other);
                             }
                             // A closure created before the launch executes
                             // in the child. Never carry the parent's poll
@@ -328,7 +368,7 @@ impl Checker {
                             }
                         }
                         ECore::Prim(PrimOp::Conc(ConcOp::JoinN(_))) => joins += 1,
-                        ECore::App(..) if joins_children(t, &children) => verified += 1,
+                        ECore::App(..) if joins_children(t, &children, &aliases) => verified += 1,
                         ECore::Foreign(_) | ECore::Prim(PrimOp::Conc(ConcOp::RunBlocking)) => {
                             progress.waits.insert(name.clone());
                         }
