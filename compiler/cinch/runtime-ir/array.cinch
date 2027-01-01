@@ -789,8 +789,8 @@ definition-self-values: CoreDefinition -> list/List Local -> Writer -> (Writer, 
 definition-self-values d locals w = case field-owner (d.name) ((writer-program w).instances) of
   Some owner -> copy-self-values (owner.name) (definition-value-dependencies w d) locals w
   None -> (w, [])
-strict-fields: Writer -> CoreInstance -> list/List CoreDictionaryField -> list/List CoreDictionaryField
-strict-fields w owner fields = filter (strict-value-field w owner) fields
+strict-fields: CoreInstance -> list/List CoreDictionaryField -> list/List CoreDictionaryField
+strict-fields owner fields = filter (strict-value-field owner) fields
 values-ready: String -> list/List CoreDictionaryField -> list/List Local -> Bool
 values-ready owner fields locals = all (\first -> is-some (self-value-word owner (first.field-slot) locals)) fields
 ready-value: Writer -> CoreInstance -> list/List Local -> list/List CoreDictionaryField -> list/List CoreDictionaryField -> Option (CoreDictionaryField, list/List CoreDictionaryField)
@@ -815,7 +815,7 @@ dictionary-map owner fields w = case fields of
   (MethodSlot logical physical own-codes) : rest -> case field-at logical (owner.fields) of
     Some field -> let d = field.field-definition in
       (case dictionary-map owner rest w of
-        Some more -> if strict-value-field w owner field then
+        Some more -> if strict-value-field owner field then
           if length-nat own-codes > 0 then None else (case word-class (w.context) (scheme-body (d.scheme)) of Some code -> Some (code : more); None -> None)
           else Some (1 : more)
         None -> None)

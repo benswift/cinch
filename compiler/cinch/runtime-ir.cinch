@@ -432,7 +432,7 @@ library-default-instance-roots w instances = case instances of
   [] -> []
   inst : rest ->
     let more = library-default-instance-roots w rest in
-    if library-source-name (inst.name) && repr-param-count (scheme-params (inst.scheme)) == 0 && list-null (scheme-requirements (inst.scheme)) && bool/not (has-strict-values w inst (inst.fields)) then
+    if library-source-name (inst.name) && repr-param-count (scheme-params (inst.scheme)) == 0 && list-null (scheme-requirements (inst.scheme)) && bool/not (has-strict-values inst (inst.fields)) then
       case (export-global (inst.name), class-owner (scheme-body (inst.scheme))) of
         (Ok identity, Some owner) -> case find-class owner ((writer-program w).classes) of
           Some description -> library-default-instance-fields w identity (description.methods) (inst.fields) more

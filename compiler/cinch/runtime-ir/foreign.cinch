@@ -215,7 +215,7 @@ static-with-instance: Writer -> CoreTerm -> Option (Span, UType, String, list/Li
 static-with-instance w value = case value of
   CUse sp vty (GlobalSymbol factory) role actuals | role == "instance" || role == "implicit-instance" ->
     (case instance-named factory ((writer-program w).instances) of
-      Some inst -> if list-null (scheme-requirements (inst.scheme)) && not (has-strict-values w inst (inst.fields)) then Some (sp, vty, factory, actuals) else None
+      Some inst -> if list-null (scheme-requirements (inst.scheme)) && not (has-strict-values inst (inst.fields)) then Some (sp, vty, factory, actuals) else None
       None -> case instance-binding factory (writer-program w) of
         Some binding -> if list-null (scheme-requirements (checked-scheme binding)) then Some (sp, vty, factory, actuals) else None
         None -> None)
@@ -692,7 +692,7 @@ static-instance-method-at w name owner slot actuals factory factory-actuals =
         (case class-owner (scheme-body (candidate.scheme)) of
           Some actual -> if owner /= actual then None else
             (case field-at slot (candidate.fields) of
-              Some field -> if strict-value-field w candidate field then None else
+              Some field -> if strict-value-field candidate field then None else
                 (case find-class owner ((writer-program w).classes) of
                   Some description -> case method-at slot (class-methods-of owner w) of
                     Some member -> case method-own-classes w member actuals of

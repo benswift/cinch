@@ -1044,8 +1044,8 @@ final-result ty = case arrow-shape (base ty) of
 -- continuation closure.
 instance-named: String -> list/List CoreInstance -> Option CoreInstance
 instance-named name instances = find (\first -> name == first.name) instances
-has-strict-values: Writer -> CoreInstance -> list/List CoreDictionaryField -> Bool
-has-strict-values w owner fields = any (strict-value-field w owner) fields
+has-strict-values: CoreInstance -> list/List CoreDictionaryField -> Bool
+has-strict-values owner fields = any (strict-value-field owner) fields
 instance-binding: String -> ProgramInfo -> Option CheckedBinding
 instance-binding name info = case program-callable-bindings info of
   CallableBindings methods externals instances bodies natives -> hash-map/lookup name instances
@@ -1070,11 +1070,11 @@ static-instance-method-call w name owner slot actuals evidence = case evidence o
     (case instance-named factory ((writer-program w).instances) of
       Some candidate ->
         let req-count = length-nat (scheme-requirements (candidate.scheme)) in
-        if evidence-args-length subdicts /= req-count || has-strict-values w candidate (candidate.fields) then None else
+        if evidence-args-length subdicts /= req-count || has-strict-values candidate (candidate.fields) then None else
         (case class-owner (scheme-body (candidate.scheme)) of
           Some actual | owner == actual ->
             (case field-at slot (candidate.fields) of
-              Some field | not (strict-value-field w candidate field) ->
+              Some field | not (strict-value-field candidate field) ->
                 (case method-at slot (class-methods-of owner w) of
                   Some member -> case method-own-classes w member actuals of
                     Some own-codes -> case scheme-classes (w.context) (scheme-params (candidate.scheme)) factory-actuals of
@@ -1270,8 +1270,11 @@ is-source-dict-name: String -> Bool
 is-source-dict-name name =
   let bs = to-bytes name in
   len bs > 2 && get bs 0 == 109 && get bs 1 == 46
-instance-field-dict-supported: RuntimeContext -> CoreDictionaryField -> Bool
-instance-field-dict-supported ctx field =
+-- Match dictionary-map. Only strict fields store their result in the slot.
+-- A method, including one taking only evidence, stores a closure instead.
+instance-field-dict-supported: RuntimeContext -> CoreInstance -> CoreDictionaryField -> Bool
+instance-field-dict-supported ctx owner field =
+  if not (strict-value-field owner field) then True else
   let ty = scheme-body (field.field-definition.scheme) in
   not (wide-type ctx (final-result ty))
     && not (wide-type ctx ty)
@@ -1282,7 +1285,7 @@ library-monomorphic-instance info inst =
     && repr-param-count (scheme-params (inst.scheme)) == 0
     && list-null (scheme-requirements (inst.scheme))
     && (let ctx = RuntimeContext info [] [] empty-queue NoInline in
-        all (instance-field-dict-supported ctx) (inst.fields))
+        all (instance-field-dict-supported ctx inst) (inst.fields))
 is-published-monomorphic-dict: ProgramInfo -> String -> list/List Nat -> Bool
 is-published-monomorphic-dict info name classes = case classes of
   [] -> (case instance-named name (info.instances) of

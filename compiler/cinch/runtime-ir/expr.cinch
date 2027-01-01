@@ -424,7 +424,7 @@ self-method-call definitions locals w sp name owner slot actuals evidence args =
       (Some description, Some factory) ->
         if not (method-reference name owner slot (writer-program w)) then None
         else case (class-owner (scheme-body (factory.scheme)), method-at slot (description.methods), field-at slot (factory.fields)) of
-          (Some actual-owner, Some member, Some field) | owner == actual-owner && not (strict-value-field w factory field) ->
+          (Some actual-owner, Some member, Some field) | owner == actual-owner && not (strict-value-field factory field) ->
             (case method-own-classes w member actuals of
               Some own-codes ->
                 let noted = note-version owner slot own-codes w in
@@ -1347,7 +1347,7 @@ evidence-value definitions locals w evidence = case evidence of
   CEProperty sp ty -> (w, "0")
   CEGiven sp ty symbol -> (case known-self symbol locals of
     Some (KnownSelf name owner classes context) -> case instance-named owner ((writer-program w).instances) of
-      Some factory -> if has-strict-values w factory (factory.fields) then unsupported w sp "materializing self evidence with strict value fields needs initialization dependencies" else
+      Some factory -> if has-strict-values factory (factory.fields) then unsupported w sp "materializing self evidence with strict value fields needs initialization dependencies" else
         (case copy-givens context locals w of (ready, values) -> call (request-demand (DictionaryDemand owner classes) ready) (symbol-for-dictionary owner classes) values)
       None -> unsupported w sp "self evidence has no checked factory factory"
     other -> case given-word symbol locals of
@@ -1439,7 +1439,7 @@ self-method: list/List CoreDefinition -> list/List Local -> Writer -> Span -> UT
 self-method definitions locals w sp ty name owner slot classes own-codes factory context extra = case instance-named factory ((writer-program w).instances) of
   Some factory -> if (case class-owner (scheme-body (factory.scheme)) of Some actual -> owner == actual; None -> False) then
     (case field-at slot (factory.fields) of
-      Some field -> if strict-value-field w factory field then
+      Some field -> if strict-value-field factory field then
         if length-nat own-codes > 0 then unsupported w sp "polymorphic strict self values need representation-indexed initialization" else
         (case self-value-word (factory.name) slot locals of
           Some (actual, word) -> if list-null extra then (count-op True actual word w, word) else unsupported w sp "a strict value field cannot consume extra method evidence"
@@ -1467,7 +1467,7 @@ dictionary-fields: list/List CoreDefinition -> CoreInstance -> list/List Nat -> 
 dictionary-fields definitions owner classes context locals pointer fields w = case fields of
   [] -> w
   (MethodSlot logical physical own-codes) : rest -> case field-at logical (owner.fields) of
-    Some field -> if strict-value-field w owner field then dictionary-fields definitions owner classes context locals pointer rest w else
+    Some field -> if strict-value-field owner field then dictionary-fields definitions owner classes context locals pointer rest w else
       let d = field.field-definition in
       (case copy-givens context locals w of
         (copied, values) -> case function-call definitions locals copied (Span 0 0 1 1) d [] (classes <> own-codes) values [] of
@@ -1491,7 +1491,7 @@ dictionary-worker-planned definitions factory classes plans w = case class-bindi
         Some fields -> case request-dictionary-shape (Span 0 0 1 1) fields scoped of
           (planned, descriptor) ->
             let count = length-nat fields
-                fixed = if list-null context && not (has-strict-values planned factory (factory.fields)) then static-dictionary-fields factory classes count plans planned else None
+                fixed = if list-null context && not (has-strict-values factory (factory.fields)) then static-dictionary-fields factory classes count plans planned else None
             in case fixed of
               Some (ready, words) ->
                 let started = line (line ready (cat ["define ", worker-linkage ready (dictionary-name (factory.name) classes), "i64 ", symbol-for-dictionary (factory.name) classes, "(", join (argument-words (value-parameters (length-nat context) 0)), ") nounwind willreturn memory(none)", worker-open w])) "entry:" in
@@ -1506,7 +1506,7 @@ dictionary-worker-planned definitions factory classes plans w = case class-bindi
                 let (one, pointer) = fresh started "%ptr" in
                 let allocated = shaped-allocation one pointer (nat-to-string (8 * (1 + count))) 3 descriptor
                     initialized = store-fields allocated pointer 0 ((nat-to-string count) : (zeros count))
-                in case initialize-values definitions factory classes context (given-bindings context 0) pointer (strict-fields initialized factory (factory.fields)) initialized of
+                in case initialize-values definitions factory classes context (given-bindings context 0) pointer (strict-fields factory (factory.fields)) initialized of
                   (values, locals) -> let filled = dictionary-fields definitions factory classes context locals pointer plans values in
                     let (done, result) = fresh (drop-locals (given-roots context 0) filled) "%v" in
                     line (insn2 (insn5 done "  " result " = ptrtoint ptr " pointer " to i64") "  ret i64 " result) "}"
