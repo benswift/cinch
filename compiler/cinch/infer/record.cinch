@@ -614,6 +614,7 @@ expr-to-index subst expr st = case expr of
     (None, s1) -> (None, s1)
   EAnn _ body _ -> expr-to-index subst body st
   EForget _ _ body -> expr-to-index subst body st
+  EAttr _ _ body -> expr-to-index subst body st
   ELetScope _ body -> expr-to-index subst body st
   ELet _ (EBinding _ name rhs (EArgsEnd _)) body -> case expr-to-index subst rhs st of
     (Some rv, s1) -> expr-to-index ((name, rv) : subst) body s1
@@ -812,6 +813,7 @@ bisim-delay-body expr = case expr of
       other -> None)
   EAnn _ inner _ -> bisim-delay-body inner
   EForget _ _ inner -> bisim-delay-body inner
+  EAttr _ _ inner -> bisim-delay-body inner
   other -> None
 
 lookup-written-field: String -> list/List (String, Expr) -> Option Expr

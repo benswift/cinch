@@ -1,8 +1,8 @@
 import algebra/semigroup
 import cinch/body-contract (ForeignParameter)
 import cinch/builtin (
-  SlotClear, SlotCopy, SlotEnsureUnique, SlotLen, SlotMove, SlotNew, SlotOp, SlotPrefetch,
-  SlotRead, SlotTake, SlotWrite, mvar-consumes
+  SlotClear, SlotCopy, SlotEnsureUnique, SlotGrow, SlotLen, SlotMove, SlotNew, SlotNewLike,
+  SlotOp, SlotPrefetch, SlotRead, SlotTake, SlotWrite, mvar-consumes
 )
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/core/ops (
@@ -36,7 +36,7 @@ import cinch/runtime-ir/llvm (
   StaticAddress, StaticBits, StaticWord, all-i64-llvms, class-vector, constructor-tag, count-op,
   description-escaped, description-field, descriptor-symbol, final-result, id-present, load-word,
   local-in-recursive-functions, machine-integer-builtin, method-own-quants, nat-arithmetic-builtin,
-  niche-ctor-lookup, pattern-binds, program-concurrent, regular-constructor, repr-param-count,
+  niche-ctor-lookup, pattern-binds, program-concurrent, program-ptr-bytes, regular-constructor, repr-param-count,
   runtime-source-pair-captures, runtime-type-equal, shape-description, store-fields, term-uses,
   unsupported, val-code, wide-code, with-descriptor
 )
@@ -44,8 +44,8 @@ import cinch/runtime-ir/ownership (
   apply-words, clause-pattern-irrefutable,
   constructor-call-context, count-line, erased-constructor-call,
   foreign-marshal-one, foreign-null-message, knot-local, knot-pointer,
-  knot-read, lookup-hints, name-listed, term-fields, term-types, typed-arguments, unwrap-let-var,
-  val-refusal, wide-refusal
+  knot-read, lookup-hints, name-listed, term-fields, term-types, typed-arguments, typed-call,
+  unwrap-let-var, val-refusal, wide-refusal
 )
 import cinch/runtime-ir/plan (
   BindingIndex, ForeignBindings, GlobalOutput, InlinePlan, NoInline, ProgramInfo, RuntimeContext,
@@ -116,7 +116,7 @@ export TrmcStep (..), all-clause-patterns-irrefutable, all-i64-types, allocate-k
   value-types, wide-knot, worker-open-isa, worker-uses-arena, wrapping-word-worker, ww-bind-params,
   ww-param-llvms, zeros
 
-export value-signature, same-planned-class-slots
+export value-signature, same-planned-class-slots, to-usize-arg, call-ret-usize
 
 program-consumed-params: ProgramInfo -> HashMap String (list/List Bool)
 program-consumed-params info = (program-ownership info).consumed
@@ -402,6 +402,22 @@ array-list-abi w = case (data-declaration (global-data-core-list) (writer-progra
       [element, UApp (UCon owner (KFun KType KType)) tail] -> owner == nil-owner && array-binder-field d element && array-binder-field d tail
       other -> False)
   other -> False
+to-usize-arg: Writer -> String -> (Writer, String, String)
+to-usize-arg w word =
+  if program-ptr-bytes (writer-program w) == 4 then
+    let (w1, u32v) = fresh w "%u32" in
+    (insn-parts w1 ["  ", u32v, " = trunc i64 ", word, " to i32"], "i32", u32v)
+  else (w, "i64", word)
+
+call-ret-usize: Writer -> String -> list/List (String, String) -> (Writer, String)
+call-ret-usize w fn-sym args =
+  if program-ptr-bytes (writer-program w) == 4 then
+    case typed-call w "i32" fn-sym args of
+      (w1, u32v) ->
+        let (w2, res) = fresh w1 "%u64" in
+        (insn-parts w2 ["  ", res, " = zext i32 ", u32v, " to i64"], res)
+  else typed-call w "i64" fn-sym args
+
 array-drop-arguments: list/List Nat -> Nat -> Writer -> Writer
 array-drop-arguments classes index w = case classes of
   [] -> w
@@ -415,6 +431,12 @@ slot-lower w operation element = case operation of
   SlotPrefetch -> slot-prefetch w
   SlotEnsureUnique -> slot-ensure-unique w
   SlotCopy -> call w "@cinch_slots_copy" ["%arg0", "%arg1", "%arg2", "%arg3", "%arg4"]
+  SlotGrow ->
+    let (w1, uty, cap) = to-usize-arg w "%arg1" in
+    typed-call w1 "i64" "@cinch_slots_grow" [("i64", "%arg0"), (uty, cap)]
+  SlotNewLike ->
+    let (w1, uty, cap) = to-usize-arg w "%arg1" in
+    typed-call w1 "i64" "@cinch_slots_new_like" [("i64", "%arg0"), (uty, cap)]
   SlotRead -> case slot-address w of
     (ready, address) -> case slot-load ready address element of
       (loaded, value) -> (if element == 0 then loaded else line loaded (count-call True value), value)
@@ -424,8 +446,25 @@ slot-lower w operation element = case operation of
   SlotWrite -> case slot-address w of
     (ready, address) ->
       let (one, old) = fresh ready "%v" in
-      let stored = insn3 (insn5 one "  " old " = load i64, ptr " address ", align 8") "  store i64 %arg2, ptr " address ", align 8" in
-      (if element == 0 then stored else line stored (count-call False old), "0")
+      if element == 0 then
+        (insn3 (insn5 one "  " old " = load i64, ptr " address ", align 8") "  store i64 %arg2, ptr " address ", align 8", "0")
+      else
+        let (w2, scoped) = fresh one "%scoped"
+            (w3, wb-slow) = fresh w2 "slotwb"
+            (w4, wb-join) = fresh w3 "slotstore"
+            (w5, promoted) = fresh w4 "%wbv"
+            (w6, val-phi) = fresh w5 "%wval"
+            w7 = insn5 w6 "  " old " = load i64, ptr " address ", align 8"
+            w8 = insn-parts w7 ["  ", scoped, " = call i1 @cinch.typed.scoped.heaps.active()"]
+            w9 = insn-parts w8 ["  br i1 ", scoped, ", label %", wb-slow, ", label %", wb-join, ", !prof !7"]
+            pred-fast = w9.block
+            w10 = line-label w9 wb-slow
+            w11 = insn-parts w10 ["  ", promoted, " = call i64 @cinch_slots_write_barrier(i64 %arg0, i64 %arg2)"]
+            w12 = insn2 w11 "  br label %" wb-join
+            w13 = line-label w12 wb-join
+            w14 = insn-parts w13 ["  ", val-phi, " = phi i64 [ %arg2, %", pred-fast, " ], [ ", promoted, ", %", wb-slow, " ]"]
+            w15 = insn-parts w14 ["  store i64 ", val-phi, ", ptr ", address, ", align 8"]
+        in (line w15 (count-call False old), "0")
 slot-length: Writer -> (Writer, String)
 slot-length w =
   let (one, base) = fresh w "%v" in let (two, at) = fresh one "%v" in let (three, count) = fresh two "%v" in
@@ -1111,7 +1150,9 @@ memo-worker w = global-parts w [
   "define internal i64 @cinch.typed.memo.demand(i64 %cell, i64 %counted)", worker-open w, "\nentry:\n",
   "  %p = inttoptr i64 %cell to ptr\n  %owned = getelementptr i64, ptr %p, i64 1\n  %cache = getelementptr i64, ptr %p, i64 2\n",
   "  %state = load i64, ptr %p\n  switch i64 %state, label %bad [ i64 0, label %eval i64 2, label %done ]\n",
-  "eval:\n  %thunk = load i64, ptr %owned\n  %empty = icmp eq i64 %thunk, 0\n  br i1 %empty, label %bad, label %force\n",
+  "eval:\n  %scoped = call i1 @cinch.typed.scoped.heaps.active()\n  br i1 %scoped, label %scoped_force, label %eval_local, !prof !7\n",
+  "scoped_force:\n  %sval = call i64 @cinch_memo_force(i64 %cell, i64 %counted)\n  ret i64 %sval\n",
+  "eval_local:\n  %thunk = load i64, ptr %owned\n  %empty = icmp eq i64 %thunk, 0\n  br i1 %empty, label %bad, label %force\n",
   "force:\n  store i64 1, ptr %p\n  store i64 0, ptr %owned\n  %argv = alloca i64\n  store i64 0, ptr %argv\n",
   "  %value = call i64 @__apply(i64 %thunk, i64 1, ptr %argv)\n",
   "  %tag = and i64 %value, 1\n  %even = icmp eq i64 %tag, 0\n  %heap = icmp ne i64 %counted, 0\n",

@@ -970,6 +970,7 @@ fn emit_module_cow(
         crate::slots::DECLARES[5],
         crate::slots::DECLARES[6],
         crate::slots::DECLARES[7],
+        crate::slots::DECLARES[8],
         crate::managed::DECLARES[0],
         crate::managed::DECLARES[1],
         crate::managed::DECLARES[2],
@@ -1128,26 +1129,10 @@ fn emit_module_cow(
         // glue runs the program on a reserved stack larger than the
         // platform's main-thread default.
         "declare i64 @cinch_run_main(ptr)",
-        // Process-wide global allocator policy & proven-bound startup pool.
-        "declare void @cinch_global_allocator_set_system()",
-        "declare void @cinch_global_allocator_install(ptr, ptr, ptr)",
-        "declare void @cinch_startup_pool_configure(i64)",
-        // Scoped explicit allocator capabilities (`Effect.Allocator`).
-        "declare i64 @cinch_alloc_with_global(i64, i64)",
-        "declare i64 @cinch_alloc_with_bump(i64, i64, i64)",
-        "declare i64 @cinch_alloc_with_fixed_buffer(i64, i64, i64, i64, i64, i64)",
-        "declare i64 @cinch_alloc_with_pool(i64, i64, i64, i64, i64, i64)",
-        "declare i64 @cinch_alloc_with_budget(i64, i64, i64, i64, i64)",
-        "declare i64 @cinch_alloc_with_custom(i64, i64, i64, i64, i64)",
-        "declare i64 @cinch_alloc_cap_bytes(i64, i64)",
-        "declare i64 @cinch_alloc_cap_raw(i64, i64, i64)",
-        "declare i64 @cinch_alloc_cap_free_raw(i64, i64, i64, i64)",
-        "declare i64 @cinch_alloc_cap_used(i64)",
-        "declare i64 @cinch_alloc_cap_peak(i64)",
-        "declare i64 @cinch_alloc_cap_count(i64)",
-        "declare i64 @cinch_alloc_cap_reset(i64)",
-        "declare i64 @cinch_alloc_cap_in(i64, i64)",
-        "declare i64 @cinch_alloc_cap_evacuate(i64, i64, i64)",
+        // `KIND_MEMO` birth-heap forcing when scoped heaps are active.
+        "declare i64 @cinch_memo_force(i64, i64)",
+        // `#[global-heap]` startup installation.
+        "declare void @cinch_heap_install_global(i64)",
         // The live piped child (the piped section of
         // `seed/runtime/src/platform.rs`): separately readable
         // stdout and stderr, writable stdin.
@@ -1219,6 +1204,50 @@ fn emit_module_cow(
         out.push_str(f);
         out.push('\n');
     }
+    let ptr_align = reg.pointer_bytes;
+    out.push_str(&format!(
+        "@CINCH_SCOPED_HEAPS_ACTIVE = weak global {size_ty} 0, align {ptr_align}\n\
+         declare ptr @cinch_alloc_ctor_in({size_ty}, {size_ty}, i32)\n\
+         declare ptr @cinch_alloc_ctor_desc_in({size_ty}, {size_ty}, ptr)\n\
+         declare i64 @cinch_rc_unique_in_heap(i64, {size_ty})\n\
+         declare i64 @cinch_heap_promote_in({size_ty}, i64, i64)\n\
+         declare i64 @cinch_slots_grow(i64, {size_ty})\n\
+         declare i64 @cinch_slots_try_grow(i64, {size_ty})\n\
+         declare i64 @cinch_slots_new_like(i64, {size_ty})\n\
+         declare i64 @cinch_bytes_grow(i64, {size_ty}, {size_ty})\n\
+         declare i64 @cinch_bytes_new_aligned({size_ty}, {size_ty})\n\
+         declare i64 @cinch_bytes_try_new({size_ty})\n\
+         declare i64 @cinch_bytes_try_new_aligned({size_ty}, {size_ty})\n\
+         declare {size_ty} @cinch_heap_cache_line_bytes()\n\
+         declare {size_ty} @cinch_heap_global_handle()\n\
+         declare i64 @cinch_slab_from_static(ptr, {size_ty})\n\
+         declare i64 @cinch_slab_from_range(ptr, {size_ty})\n\
+         declare i64 @cinch_slab_from_range_uncached(ptr, {size_ty})\n\
+         declare {size_ty} @cinch_slab_capacity(i64)\n\
+         declare {size_ty} @cinch_slab_load_usize(i64, {size_ty})\n\
+         declare i64 @cinch_slab_store_usize(i64, {size_ty}, {size_ty})\n\
+         declare i64 @cinch_heap_spec_default()\n\
+         declare i64 @cinch_heap_spec_system()\n\
+         declare i64 @cinch_heap_spec_bump_over(i64)\n\
+         declare i64 @cinch_heap_spec_fixed({size_ty})\n\
+         declare i64 @cinch_heap_spec_fixed_on(i64)\n\
+         declare i64 @cinch_heap_spec_pool({size_ty})\n\
+         declare i64 @cinch_heap_spec_pool_on(i64)\n\
+         declare i64 @cinch_heap_spec_limit({size_ty}, i64)\n\
+         declare i64 @cinch_heap_spec_synchronized(i64)\n\
+         declare i64 @cinch_heap_spec_zero_on_free(i64)\n\
+         declare i64 @cinch_heap_spec_from_slab({size_ty}, i64, i64, i64, i64, i64)\n\
+         declare i64 @cinch_heap_spec_from_slab_on(i64, i64, i64, i64, i64, i64)\n\
+         declare i64 @cinch_heap_spec_from_raw(i64, i64, i64, i64)\n\
+         declare i64 @cinch_heap_with(i64, i64, i64)\n\
+         declare i64 @cinch_heap_try_with(i64, i64, i64, i64, i64)\n\
+         declare i64 @cinch_heap_measure(i64, i64, i64, i64)\n\
+         declare i64 @cinch_heap_open(i64, i64, i64, i64)\n\
+         declare i64 @cinch_heap_create(i64)\n\
+         declare i64 @cinch_heap_use(i64, i64, i64, i64)\n\
+         declare i64 @cinch_heap_in({size_ty}, i64, i64)\n\
+         declare i64 @cinch_heap_loop(i64, i64, i64, i64, i64)\n"
+    ));
     out.push_str(&bytes_eq_helper_ir(size_ty));
     if reg.native_typed_alloc {
         out.push_str(&typed_alloc_ctor_helpers_ir(&reg));
@@ -1992,7 +2021,7 @@ fn emit_module_cow(
         // Reversible Biased Perceus: always emit `load atomic monotonic` and the
         // cold `%mt:` branch in generic RC helpers (zero runtime overhead on ST
         // blocks; eliminates brittle compile-time concurrency whitelists).
-        Some(rc_helpers(frame, reg.has_view_proxies, helper_haystack))
+        Some(rc_helpers(frame, reg.has_view_proxies, reg.pointer_bytes, helper_haystack))
     } else {
         None
     };
@@ -2019,29 +2048,16 @@ fn emit_module_cow(
 
     if let Some(main_exit) = main_exit {
         let main_unit = &main_exit.symbol();
-        let alloc_init = match &program.global_allocator {
-            crate::core::GlobalAllocatorPlan::Default => String::new(),
-            crate::core::GlobalAllocatorPlan::System => {
-                "  call void @cinch_global_allocator_set_system()\n".to_string()
-            }
-            crate::core::GlobalAllocatorPlan::StartupPool { bytes, .. } => {
-                format!("  call void @cinch_startup_pool_configure(i64 {bytes})\n")
-            }
-            crate::core::GlobalAllocatorPlan::Custom { alloc_fn, free_fn, realloc_fn } => {
-                let realloc_arg = match realloc_fn {
-                    Some(rf) => format!("ptr @{}", quote(rf)),
-                    None => "ptr null".to_string(),
-                };
-                format!(
-                    "  call void @cinch_global_allocator_install(ptr @{}, ptr @{}, {realloc_arg})\n",
-                    quote(alloc_fn),
-                    quote(free_fn)
-                )
-            }
+        let alloc_init = match &program.global_heap {
+            None => String::new(),
+            Some(gh) => format!(
+                "  %gh_spec = call i64 @{}()\n  call void @cinch_heap_install_global(i64 %gh_spec)\n  call void @cinch_drop(i64 %gh_spec)\n",
+                quote(&gh.unit),
+            ),
         };
         if cx.native {
             // The native process entry keeps the C signature, installs any
-            // `#[global-allocator]` hook or startup pool first, and hands
+            // `#[global-heap]` binding first, and hands
             // the process's own command line to the runtime BEFORE the
             // program's code runs (`cinch_argv_init`), so a program can
             // read its own arguments through the prelude's `process-args`
@@ -2066,14 +2082,7 @@ fn emit_module_cow(
             // (`__cinch_reclaim_init`). A host that does call
             // `__wasm_call_ctors` enables it twice, which is idempotent.
             let init = if reg.reclaim { "  call void @__cinch_reclaim_init()\n" } else { "" };
-            let run_line = if matches!(
-                program.global_allocator,
-                crate::core::GlobalAllocatorPlan::StartupPool { .. }
-            ) {
-                format!("  %r = call i64 @cinch_run_main(ptr @{})\n", quote(main_unit))
-            } else {
-                format!("  %r = call i64 @{}()\n", quote(main_unit))
-            };
+            let run_line = format!("  %r = call i64 @{}()\n", quote(main_unit));
             out.push_str(&format!(
                 "define i32 @main() {{\nentry:\n{init}{alloc_init}{run_line}  %x = call i64 @cinch_exit_check(i64 %r)\n  %c = trunc i64 %x to i32\n  ret i32 %c\n}}\n",
             ));
@@ -3682,7 +3691,7 @@ pub(crate) fn prim_result_class(op: PrimOp) -> Option<Class> {
         PrimOp::Channel { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Slots { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Managed { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
-        PrimOp::Alloc { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
+        PrimOp::Heap { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Ev { op, class } => Some(match op {
             crate::core::EvOp::VtableSlot
             | crate::core::EvOp::IdClosure
@@ -3694,6 +3703,8 @@ pub(crate) fn prim_result_class(op: PrimOp) -> Option<Class> {
         PrimOp::ViewProxyNew { .. } => Some(Class::Obj),
         PrimOp::ViewProxyIs => Some(Class::Raw),
         PrimOp::ViewProxyCarrier { carrier_class } => Some(carrier_class),
+        PrimOp::HeapCtorIn { .. } => Some(Class::Obj),
+        PrimOp::HeapPromoteIn { class } => Some(class),
         PrimOp::Bytes(BytesOp::Get) => Some(Class::Raw),
         PrimOp::WordOp { op: crate::core::WordOp::TagOr } => Some(Class::TObj),
         PrimOp::WordOp { op: crate::core::WordOp::Untag } => Some(Class::Obj),
@@ -3752,7 +3763,7 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
                 .map(|t| crate::repr::repr_of(t, &params, &SigTypes, &mut |_| {}).subst(&classes))
                 .collect()
         }
-        PrimOp::Alloc { op, classes } => {
+        PrimOp::Heap { op, classes } => {
             let params = op.params();
             op.sig()
                 .0
@@ -3817,6 +3828,8 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
         PrimOp::ViewProxyNew { carrier_class } => vec![carrier_class, Class::Raw],
         PrimOp::ViewProxyIs => vec![Class::Obj, Class::Raw],
         PrimOp::ViewProxyCarrier { .. } => vec![Class::Obj],
+        PrimOp::HeapCtorIn { arity } => vec![Class::Raw; arity + 2],
+        PrimOp::HeapPromoteIn { class } => vec![Class::Raw, class],
         PrimOp::Conc(operation) => (0..operation.arity()).map(|index| operation.parameter_class(index)).collect(),
         PrimOp::Bytes(BytesOp::Set) => vec![Class::Obj, Class::TObj, Class::Raw],
         PrimOp::WordOp { op: crate::core::WordOp::TagOr } => vec![Class::Obj, Class::Raw],
@@ -3856,10 +3869,13 @@ pub(crate) fn prim_consumes(op: PrimOp, i: usize) -> bool {
             ..
         } => i == 0,
         PrimOp::Platform(crate::core::PlatformOp::BytesEnsureUnique) => i == 0,
+        PrimOp::Bytes(BytesOp::Grow) => i == 0,
         PrimOp::Conc(operation) => operation.consumes(i),
         PrimOp::Ev { op: crate::core::EvOp::Abort | crate::core::EvOp::Capture, .. } => i == 2,
         PrimOp::Ev { op: crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace | crate::core::EvOp::Attach | crate::core::EvOp::EnterCause, .. } => i == 0,
         PrimOp::ViewProxyNew { .. } => i == 0,
+        PrimOp::HeapCtorIn { .. } => i >= 2,
+        PrimOp::HeapPromoteIn { .. } => i == 1,
         PrimOp::WordOp { op: crate::core::WordOp::TagOr | crate::core::WordOp::Untag } => true,
         _ => false,
     }
@@ -3892,7 +3908,7 @@ fn prim_payload_classes(op: PrimOp) -> Vec<Class> {
     if let PrimOp::Channel { op, classes } = op {
         return if op.returns_option() { vec![classes[0]] } else { vec![] };
     }
-    if matches!(op, PrimOp::Stm { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. }) {
+    if matches!(op, PrimOp::Stm { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Heap { .. }) {
         return vec![];
     }
     if op == PrimOp::Conc(ConcOp::IoRead) {
@@ -4371,6 +4387,31 @@ fn ctor_alloc_call(reg: &Registry, dst: &str, bytes: impl std::fmt::Display, des
 
 fn ctor_alloc_call_reg(reg: &Registry, dst: &str, bytes: impl std::fmt::Display, desc: u64) -> String {
     ctor_alloc_call(reg, dst, bytes, desc)
+}
+
+/// Allocate a constructor block directly into an explicit heap handle `handle_word`
+/// via `@cinch_alloc_ctor_in` / `@cinch_alloc_ctor_desc_in`, bypassing `@CINCH_FAST_SOLE_HEAP_V2`.
+fn ctor_alloc_call_in(
+    b: &mut Builder,
+    reg: &Registry,
+    dst: &str,
+    handle_word: &str,
+    bytes: usize,
+    desc: u64,
+) {
+    let h = usize_arg(b, handle_word);
+    let sz_ty = b.size_ty();
+    if desc_escaped(desc) {
+        let sym = desc_symbol_for(&reg.descs.borrow(), desc);
+        b.line(&format!(
+            "{dst} = call ptr @cinch_alloc_ctor_desc_in({h}, {sz_ty} {bytes}, ptr {sym})"
+        ));
+    } else {
+        b.line(&format!(
+            "{dst} = call ptr @cinch_alloc_ctor_in({h}, {sz_ty} {bytes}, i32 {})",
+            desc_field(desc)
+        ));
+    }
 }
 
 /// Allocate a constructor block with descriptor `desc` holding the words
@@ -4967,6 +5008,8 @@ fn classify_callee(sym: &str, units: &HashSet<String>, extra: Option<&str>) -> C
         | "cinch_alloc_ctor_8"
         | "cinch_alloc_ctor_16"
         | "cinch_alloc_ctor_24"
+        | "cinch_alloc_ctor_in"
+        | "cinch_alloc_ctor_desc_in"
         | "cinch_alloc_shaped"
         | "cinch.typed.alloc.ctor"
         | "cinch.typed.alloc.closure"
@@ -4977,13 +5020,13 @@ fn classify_callee(sym: &str, units: &HashSet<String>, extra: Option<&str>) -> C
         "memcpy" => Callee::Copy,
         // A dup writes a header (design/reclamation.md section 11, item 9);
         // the uniqueness test reads one, and its unit also frees.
-        "cinch_dup" | "cinch_dup_mt" | "cinch.rc.dup.obj" | "cinch.rc.dup.tobj" | RC_UNIQUE => Callee::Copy,
+        "cinch_dup" | "cinch_dup_mt" | "cinch.rc.dup.obj" | "cinch.rc.dup.tobj" | RC_UNIQUE | "cinch_rc_unique_in_heap" => Callee::Copy,
         // A drop may free what the caller passed or allocated before the
         // call, and so does the raw release of a unique closure, and the
         // frame release, which drops the block's counted children.
         "cinch_drop" | "cinch_drop_slow" | "cinch_drop_mt" | "cinch_free" | "cinch_frame_release" | "cinch.rc.drop.obj"
         | "cinch.rc.drop.tobj" => Callee::Free,
-        "__apply" | "__cinch_demand" => Callee::Indirect,
+        "__apply" | "__cinch_demand" | "cinch_memo_force" => Callee::Indirect,
         "exit" | "cinch_panic" | "__cinch_blackhole" => Callee::Fault,
         "cinch_scope_close"
         | "cinch_coop_scope_close"
@@ -5640,14 +5683,8 @@ fn reachable_units<'a>(
     if let Some(main) = main {
         roots.push(main);
     }
-    if let crate::core::GlobalAllocatorPlan::Custom { alloc_fn, free_fn, realloc_fn } =
-        &program.global_allocator
-    {
-        roots.push(alloc_fn.as_str());
-        roots.push(free_fn.as_str());
-        if let Some(rf) = realloc_fn {
-            roots.push(rf.as_str());
-        }
+    if let Some(gh) = &program.global_heap {
+        roots.push(gh.unit.as_str());
     }
     for plan in reg.foreigns.values() {
         if plan.export {
@@ -6778,7 +6815,7 @@ fn build_unit(
     };
     match &body {
         UnitBody::Prim(op) => {
-            if matches!(op, PrimOp::MVar { .. } | PrimOp::Atomic(_) | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Select(_) | PrimOp::Ev { .. }) { lang.pure = false; }
+            if matches!(op, PrimOp::MVar { .. } | PrimOp::Atomic(_) | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Select(_) | PrimOp::Ev { .. } | PrimOp::Heap { .. } | PrimOp::HeapCtorIn { .. } | PrimOp::HeapPromoteIn { .. }) { lang.pure = false; }
             // Always inline pure single-instruction scalar/wide/float/bit/cmp/
             // conversion primitives and direct Bytes/Nat fast paths so LLVM
             // never hits its inline budget inside large crypto/math kernels.
@@ -9103,13 +9140,19 @@ fn wide_prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op:
         return Ok(());
     }
     if let Slots { op: slot_op, classes } = op {
-        slots_codegen::emit(b, reg, slot_op, classes);
+        slots_codegen::emit(b, reg, name, slot_op, classes);
         return Ok(());
     }
     if let Managed { op: managed_op, .. } = op {
         return err(format!(
             "`{}` cannot hold an `I128`/`U128` value (design/wide-scalars.md section 10)",
             managed_op.name()
+        ));
+    }
+    if let Heap { op: heap_op, .. } = op {
+        return err(format!(
+            "`{}` cannot directly carry an `I128`/`U128` value across the runtime word boundary",
+            heap_op.name()
         ));
     }
     if let Array { op: array_op, classes, packed: None } = op {
@@ -9582,6 +9625,58 @@ fn rt_call(b: &mut Builder, f: &str, args: &[String]) -> String {
     let r = b.reg();
     b.line(&format!("{r} = call i64 @{f}({})", args.join(", ")));
     r
+}
+
+fn rt_call_ty(b: &mut Builder, ret_ty: &str, f: &str, args: &[String]) -> String {
+    let r = b.reg();
+    b.line(&format!("{r} = call {ret_ty} @{f}({})", args.join(", ")));
+    r
+}
+
+fn usize_arg(b: &mut Builder, word: &str) -> String {
+    if b.pointer_bytes == 4 {
+        let t = b.reg();
+        b.line(&format!("{t} = trunc i64 {word} to i32"));
+        format!("i32 {t}")
+    } else {
+        format!("i64 {word}")
+    }
+}
+
+fn usize_to_word(b: &mut Builder, val: &str) -> String {
+    if b.pointer_bytes == 4 {
+        let w = b.reg();
+        b.line(&format!("{w} = zext i32 {val} to i64"));
+        w
+    } else {
+        val.to_string()
+    }
+}
+
+/// Unwrap a Cinch `Option a` word into `0` (`None`, tag 0) or its payload word
+/// (`Some x`, tag 1, word 0), matching the nullable-closure FFI convention in `#6`.
+fn unwrap_option_word(b: &mut Builder, opt_word: &str) -> String {
+    let p = b.reg();
+    b.line(&format!("{p} = inttoptr i64 {opt_word} to ptr"));
+    let hp = b.gep_dyn(&p, "-8");
+    let h = header_load(b, &hp);
+    let l = b.reg();
+    b.line(&format!("{l} = lshr i64 {h}, {}", block::LAYOUT_SHIFT));
+    let tag = b.reg();
+    b.line(&format!("{tag} = and i64 {l}, {}", block::SHAPE_TAG_MASK));
+    let is_some = b.reg();
+    b.line(&format!("{is_some} = icmp ne i64 {tag}, 0"));
+    let (lsome, lnone, ljoin) = (b.label(), b.label(), b.label());
+    b.line(&format!("br i1 {is_some}, label %{lsome}, label %{lnone}"));
+    b.start(&lsome);
+    let payload = b.load_at(&p, 0);
+    b.line(&format!("br label %{ljoin}"));
+    b.start(&lnone);
+    b.line(&format!("br label %{ljoin}"));
+    b.start(&ljoin);
+    let out = b.reg();
+    b.line(&format!("{out} = phi i64 [ {payload}, %{lsome} ], [ 0, %{lnone} ]"));
+    out
 }
 
 fn nat_to_i64_word(b: &mut Builder, word: &str) -> String {
@@ -10134,49 +10229,55 @@ fn typed_alloc_ctor_helpers_ir(reg: &Registry) -> String {
     use std::fmt::Write;
     let prof_likely = reg.prof_likely();
     let tbaa_hdr = reg.tbaa_hdr();
+    let ptr_bytes = reg.pointer_bytes;
+    let credit_off = 68 * ptr_bytes;
+    let bump_off = ptr_bytes;
+    let end_off = 2 * ptr_bytes;
+    let used_off = 3 * ptr_bytes;
     let mut out = String::from(
         "@CINCH_FAST_SOLE_HEAP_V2 = weak global ptr null\n\
          @CINCH_FAST_SOLE_DISABLED = weak global i8 0, align 1\n",
     );
-    for &(bytes, pg_off, total) in &[(8usize, 8usize, 16usize), (16, 16, 24), (24, 24, 32)] {
+    for &(bytes, total) in &[(8usize, 16usize), (16, 24), (24, 32)] {
+        let pg_off = (bytes / 8) * ptr_bytes;
         let _ = write!(
             out,
             "define internal noalias nonnull align 8 dereferenceable({bytes}) ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline nounwind {{\n\
 entry:\n\
-  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align 8\n\
+  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align {ptr_bytes}\n\
   %hok = icmp ne ptr %h, null\n\
   br i1 %hok, label %has_heap, label %slow, !prof {prof_likely}\n\
 has_heap:\n\
-  %cp = getelementptr inbounds i8, ptr %h, i64 544\n\
+  %cp = getelementptr inbounds i8, ptr %h, i64 {credit_off}\n\
   %cr = load i64, ptr %cp, align 8\n\
   %cok = icmp uge i64 %cr, {total}\n\
   br i1 %cok, label %has_credit, label %slow, !prof {prof_likely}\n\
 has_credit:\n\
   %pgp = getelementptr inbounds i8, ptr %h, i64 {pg_off}\n\
-  %pg = load ptr, ptr %pgp, align 8\n\
-  %blk = load ptr, ptr %pg, align 8\n\
+  %pg = load ptr, ptr %pgp, align {ptr_bytes}\n\
+  %blk = load ptr, ptr %pg, align {ptr_bytes}\n\
   %bok = icmp ne ptr %blk, null\n\
   br i1 %bok, label %pop, label %try_bump\n\
 pop:\n\
-  %nxt = load ptr, ptr %blk, align 8\n\
-  store ptr %nxt, ptr %pg, align 8\n\
+  %nxt = load ptr, ptr %blk, align {ptr_bytes}\n\
+  store ptr %nxt, ptr %pg, align {ptr_bytes}\n\
   br label %commit\n\
 try_bump:\n\
-  %bp = getelementptr inbounds i8, ptr %pg, i64 8\n\
-  %b = load ptr, ptr %bp, align 8\n\
-  %ep = getelementptr inbounds i8, ptr %pg, i64 16\n\
-  %e = load ptr, ptr %ep, align 8\n\
+  %bp = getelementptr inbounds i8, ptr %pg, i64 {bump_off}\n\
+  %b = load ptr, ptr %bp, align {ptr_bytes}\n\
+  %ep = getelementptr inbounds i8, ptr %pg, i64 {end_off}\n\
+  %e = load ptr, ptr %ep, align {ptr_bytes}\n\
   %can_bump = icmp ult ptr %b, %e\n\
   br i1 %can_bump, label %bump, label %slow, !prof {prof_likely}\n\
 bump:\n\
   %bnxt = getelementptr inbounds i8, ptr %b, i64 {total}\n\
-  store ptr %bnxt, ptr %bp, align 8\n\
+  store ptr %bnxt, ptr %bp, align {ptr_bytes}\n\
   br label %commit\n\
 commit:\n\
   %blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]\n\
   %cr1 = sub i64 %cr, {total}\n\
   store i64 %cr1, ptr %cp, align 8\n\
-  %up = getelementptr inbounds i8, ptr %pg, i64 24\n\
+  %up = getelementptr inbounds i8, ptr %pg, i64 {used_off}\n\
   %u = load i32, ptr %up, align 4\n\
   %u1 = add i32 %u, 1\n\
   store i32 %u1, ptr %up, align 4\n\
@@ -10191,6 +10292,11 @@ slow:\n\
 }}\n"
         );
     }
+    let pg_index_ir = if ptr_bytes == 4 {
+        "  %pg_off = lshr i64 %bytes, 1\n  %pgp = getelementptr inbounds i8, ptr %h, i64 %pg_off\n"
+    } else {
+        "  %pgp = getelementptr inbounds i8, ptr %h, i64 %bytes\n"
+    };
     for &(suffix, hdr_base, fallback) in &[
         ("ctor", 34359738369u64, "@cinch_alloc_ctor(i64 %bytes, i64 %shape)"),
         ("closure", 68719476737u64, "@cinch_alloc_shaped(i64 %bytes, i64 2, i64 %shape)"),
@@ -10200,7 +10306,7 @@ slow:\n\
             out,
             "define internal noalias nonnull align 8 ptr @cinch.typed.alloc.{suffix}(i64 %bytes, i64 %shape) noinline nounwind {{\n\
 entry:\n\
-  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align 8\n\
+  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align {ptr_bytes}\n\
   %hok = icmp ne ptr %h, null\n\
   %b_sub = add i64 %bytes, -8\n\
   %in_range = icmp ult i64 %b_sub, 504\n\
@@ -10211,36 +10317,36 @@ entry:\n\
   br i1 %ok1, label %has_heap, label %slow, !prof {prof_likely}\n\
 has_heap:\n\
   %tot = add nuw nsw i64 %bytes, 8\n\
-  %cp = getelementptr inbounds i8, ptr %h, i64 544\n\
+  %cp = getelementptr inbounds i8, ptr %h, i64 {credit_off}\n\
   %cr = load i64, ptr %cp, align 8\n\
   %cok = icmp uge i64 %cr, %tot\n\
   br i1 %cok, label %has_credit, label %slow, !prof {prof_likely}\n\
 has_credit:\n\
-  %pgp = getelementptr inbounds i8, ptr %h, i64 %bytes\n\
-  %pg = load ptr, ptr %pgp, align 8\n\
-  %blk = load ptr, ptr %pg, align 8\n\
+{pg_index_ir}\
+  %pg = load ptr, ptr %pgp, align {ptr_bytes}\n\
+  %blk = load ptr, ptr %pg, align {ptr_bytes}\n\
   %bok = icmp ne ptr %blk, null\n\
   br i1 %bok, label %pop, label %try_bump\n\
 pop:\n\
-  %nxt = load ptr, ptr %blk, align 8\n\
-  store ptr %nxt, ptr %pg, align 8\n\
+  %nxt = load ptr, ptr %blk, align {ptr_bytes}\n\
+  store ptr %nxt, ptr %pg, align {ptr_bytes}\n\
   br label %commit\n\
 try_bump:\n\
-  %bp = getelementptr inbounds i8, ptr %pg, i64 8\n\
-  %b = load ptr, ptr %bp, align 8\n\
-  %ep = getelementptr inbounds i8, ptr %pg, i64 16\n\
-  %e = load ptr, ptr %ep, align 8\n\
+  %bp = getelementptr inbounds i8, ptr %pg, i64 {bump_off}\n\
+  %b = load ptr, ptr %bp, align {ptr_bytes}\n\
+  %ep = getelementptr inbounds i8, ptr %pg, i64 {end_off}\n\
+  %e = load ptr, ptr %ep, align {ptr_bytes}\n\
   %can_bump = icmp ult ptr %b, %e\n\
   br i1 %can_bump, label %bump, label %slow, !prof {prof_likely}\n\
 bump:\n\
   %bnxt = getelementptr inbounds i8, ptr %b, i64 %tot\n\
-  store ptr %bnxt, ptr %bp, align 8\n\
+  store ptr %bnxt, ptr %bp, align {ptr_bytes}\n\
   br label %commit\n\
 commit:\n\
   %blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]\n\
   %cr1 = sub i64 %cr, %tot\n\
   store i64 %cr1, ptr %cp, align 8\n\
-  %up = getelementptr inbounds i8, ptr %pg, i64 24\n\
+  %up = getelementptr inbounds i8, ptr %pg, i64 {used_off}\n\
   %u = load i32, ptr %up, align 4\n\
   %u1 = add i32 %u, 1\n\
   store i32 %u1, ptr %up, align 4\n\
@@ -10269,7 +10375,14 @@ fn bytes_access_word(b: &mut Builder, cx: &LowerCx, reg: &Registry, op: BytesOp)
         BytesOp::LoadU128 | BytesOp::LoadU128At | BytesOp::StoreU128 | BytesOp::StoreU128At => 16,
         BytesOp::Get | BytesOp::Set | BytesOp::GetU8 | BytesOp::SetU8 | BytesOp::GetU8At | BytesOp::SetU8At => 1,
         BytesOp::Len | BytesOp::LenI64 | BytesOp::Data => 0,
-        BytesOp::New | BytesOp::Copy | BytesOp::Compare | BytesOp::Eq => unreachable!(),
+        BytesOp::New
+        | BytesOp::Copy
+        | BytesOp::Compare
+        | BytesOp::Eq
+        | BytesOp::Grow
+        | BytesOp::NewAligned
+        | BytesOp::TryNew
+        | BytesOp::TryNewAligned => unreachable!(),
     };
     let is_write = matches!(
         op,
@@ -10694,7 +10807,12 @@ fn rc_helper_name(drop: bool, class: Class) -> &'static str {
 ///     parent (or `RwLock::read`/`MVar::read`/`CustomWaker::wake`).
 /// - **No concurrency whitelists:** generic helpers unconditionally emit
 ///   `load atomic monotonic` and the cold `%mt:` branch.
-fn rc_helpers(frame: bool, has_view_proxies: bool, units: &str) -> String {
+fn rc_helpers(
+    frame: bool,
+    has_view_proxies: bool,
+    pointer_bytes: usize,
+    units: &str,
+) -> String {
     let mut out = String::new();
     for class in [Class::Obj, Class::TObj] {
         for drop in [false, true] {
@@ -10712,20 +10830,53 @@ fn rc_helpers(frame: bool, has_view_proxies: bool, units: &str) -> String {
         }
     }
     // A drop specialisation's uniqueness test (`Core::Release`): caller holds
-    // an OWNED reference to `%w`. Fast path tests `rc == +1`; cold path lazily
-    // demotes sole-owned MT `rc == -1` -> `+1` after `fence acquire` (preserving
-    // `kind` and `layout`) so Perceus FBIP in-place reuse recovers after
-    // cross-thread sharing ends. Lazy view proxies (`VIEW_PROXY_TAG = 254`) are
-    // never reported unique.
+    // an OWNED reference to `%w`. Whenever any scoped heap is active, dispatch
+    // to `@cinch_rc_unique_in_heap(w, usize::MAX)` to require ambient heap
+    // ownership as well as uniqueness (with `-1 -> +1` demotion). Otherwise,
+    // fast path tests `rc == +1`; cold path lazily demotes sole-owned MT
+    // `rc == -1` -> `+1` after `fence acquire` (preserving `kind` and `layout`)
+    // so Perceus FBIP in-place reuse recovers after cross-thread sharing ends.
+    // Lazy view proxies (`VIEW_PROXY_TAG = 254`) are never reported unique.
     if !units.contains(&format!("@{RC_UNIQUE}(")) {
         return out;
     }
     let mut b = Builder::new();
-    let (lblock, lcheck_mt, ldemote, lyes, lno) =
-        (b.label(), b.label(), b.label(), b.label(), b.label());
+    let active_ty = if pointer_bytes == 4 { "i32" } else { "i64" };
+    let (lblock, lscoped, lfast, lcheck_mt, ldemote, lyes, lno) = (
+        b.label(),
+        b.label(),
+        b.label(),
+        b.label(),
+        b.label(),
+        b.label(),
+        b.label(),
+    );
     b.line("%z = icmp eq i64 %w, 0");
     b.line(&format!("br i1 %z, label %{lno}, label %{lblock}"));
     b.start(&lblock);
+    b.line(&format!(
+        "%act = load atomic {active_ty}, ptr @CINCH_SCOPED_HEAPS_ACTIVE monotonic, align {pointer_bytes}"
+    ));
+    b.line(&format!("%has_scoped = icmp ne {active_ty} %act, 0"));
+    b.line(&format!("br i1 %has_scoped, label %{lscoped}, label %{lfast}"));
+    b.start(&lscoped);
+    b.line(&format!(
+        "%sc_ok = call i64 @cinch_rc_unique_in_heap(i64 %w, {active_ty} -1)"
+    ));
+    b.line("%sc_u = icmp ne i64 %sc_ok, 0");
+    if has_view_proxies {
+        b.line("%sp = inttoptr i64 %w to ptr");
+        b.line("%shp = getelementptr inbounds i8, ptr %sp, i64 -8");
+        let sh = header_load(&mut b, "%shp");
+        b.line(&format!("%sl = lshr i64 {sh}, {}", block::LAYOUT_SHIFT));
+        b.line(&format!("%st = and i64 %sl, {}", block::SHAPE_TAG_MASK));
+        b.line(&format!("%snotvp = icmp ne i64 %st, {VIEW_PROXY_TAG}"));
+        b.line("%su = and i1 %sc_u, %snotvp");
+        b.line("ret i1 %su");
+    } else {
+        b.line("ret i1 %sc_u");
+    }
+    b.start(&lfast);
     b.line("%p = inttoptr i64 %w to ptr");
     b.line("%hp = getelementptr inbounds i8, ptr %p, i64 -8");
     let h = header_load(&mut b, "%hp");
@@ -11197,90 +11348,190 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
         ArrayCompute { op: compute_op, .. } => {
             arrays_codegen::emit_compute(b, reg, name, op, compute_op)
         }
-        Slots { op: slot_op, classes } => slots_codegen::emit(b, reg, slot_op, classes),
+        Slots { op: slot_op, classes } => slots_codegen::emit(b, reg, name, slot_op, classes),
         Managed { op: managed_op, classes } => managed_codegen::emit(b, reg, managed_op, classes),
-        Alloc { op: alloc_op, classes } => {
-            use crate::core::AllocOp::*;
-            let ret_code = scan_code(classes[0]);
-            let r = match alloc_op {
-                WithGlobal => rt_call(
-                    b,
-                    alloc_op.extern_name(),
-                    &["i64 %p0".to_string(), "i64 %p1".to_string()],
-                ),
-                WithBump => rt_call(
-                    b,
-                    alloc_op.extern_name(),
-                    &[format!("i64 {ret_code}"), "i64 %p0".to_string(), "i64 %p1".to_string()],
-                ),
-                WithFixedBuffer | WithPool => rt_call(
-                    b,
-                    alloc_op.extern_name(),
-                    &[
-                        "i64 %p0".to_string(),
-                        format!("i64 {ret_code}"),
-                        "i64 %p1".to_string(),
-                        "i64 %p2".to_string(),
-                        "i64 %p3".to_string(),
-                        "i64 %p4".to_string(),
-                    ],
-                ),
-                WithBudget => rt_call(
-                    b,
-                    alloc_op.extern_name(),
-                    &[
-                        "i64 %p0".to_string(),
-                        "i64 %p1".to_string(),
-                        "i64 %p2".to_string(),
-                        "i64 %p3".to_string(),
-                        "i64 %p4".to_string(),
-                    ],
-                ),
-                WithCustom => rt_call(
-                    b,
-                    alloc_op.extern_name(),
-                    &[
-                        format!("i64 {ret_code}"),
-                        "i64 %p0".to_string(),
-                        "i64 %p1".to_string(),
-                        "i64 %p2".to_string(),
-                        "i64 %p3".to_string(),
-                    ],
-                ),
-                CapBytes | CapIn => rt_call(
-                    b,
-                    alloc_op.extern_name(),
-                    &["i64 %p0".to_string(), "i64 %p1".to_string()],
-                ),
-                CapRaw => rt_call(
-                    b,
-                    alloc_op.extern_name(),
-                    &["i64 %p0".to_string(), "i64 %p1".to_string(), "i64 %p2".to_string()],
-                ),
-                CapFreeRaw => rt_call(
-                    b,
-                    alloc_op.extern_name(),
-                    &[
-                        "i64 %p0".to_string(),
-                        "i64 %p1".to_string(),
-                        "i64 %p2".to_string(),
-                        "i64 %p3".to_string(),
-                    ],
-                ),
-                CapUsed | CapPeak | CapCount | CapReset => {
-                    rt_call(b, alloc_op.extern_name(), &["i64 %p0".to_string()])
+        Heap { op: heap_op, classes } => {
+            use crate::core::HeapOp::*;
+            let c0 = scan_code(frame_class(classes[0]));
+            let c1 = scan_code(frame_class(classes[1]));
+            match heap_op {
+                CacheLineBytes | GlobalHandle => {
+                    let r = rt_call_ty(b, b.size_ty(), heap_op.extern_name(), &[]);
+                    let w = usize_to_word(b, &r);
+                    ret(b, &w);
                 }
-                CapEvacuate => rt_call(
-                    b,
-                    alloc_op.extern_name(),
-                    &[
-                        "i64 %p0".to_string(),
-                        "i64 %p1".to_string(),
-                        format!("i64 {ret_code}"),
-                    ],
-                ),
-            };
-            ret(b, &r);
+                SlabFromStatic | SlabFromRange | SlabFromRangeUncached => {
+                    let p0 = b.reg();
+                    b.line(&format!("{p0} = inttoptr i64 %p0 to ptr"));
+                    let len = usize_arg(b, "%p1");
+                    let r = rt_call(b, heap_op.extern_name(), &[format!("ptr {p0}"), len]);
+                    ret(b, &r);
+                }
+                SlabCapacity => {
+                    let r = rt_call_ty(
+                        b,
+                        b.size_ty(),
+                        heap_op.extern_name(),
+                        &["i64 %p0".to_string()],
+                    );
+                    let w = usize_to_word(b, &r);
+                    ret(b, &w);
+                }
+                SlabLoadUsize => {
+                    let off = usize_arg(b, "%p1");
+                    let r = rt_call_ty(
+                        b,
+                        b.size_ty(),
+                        heap_op.extern_name(),
+                        &["i64 %p0".to_string(), off],
+                    );
+                    let w = usize_to_word(b, &r);
+                    ret(b, &w);
+                }
+                SlabStoreUsize => {
+                    let off = usize_arg(b, "%p1");
+                    let val = usize_arg(b, "%p2");
+                    let _ = rt_call(
+                        b,
+                        heap_op.extern_name(),
+                        &["i64 %p0".to_string(), off, val],
+                    );
+                    ret(b, "0");
+                }
+                SpecDefault | SpecSystem => {
+                    let r = rt_call(b, heap_op.extern_name(), &[]);
+                    ret(b, &r);
+                }
+                SpecBumpOver | SpecFixedOn | SpecPoolOn | SpecSynchronized | SpecZeroOnFree
+                | Create => {
+                    let r = rt_call(b, heap_op.extern_name(), &["i64 %p0".to_string()]);
+                    ret(b, &r);
+                }
+                SpecFixed | SpecPool => {
+                    let cap = usize_arg(b, "%p0");
+                    let r = rt_call(b, heap_op.extern_name(), &[cap]);
+                    ret(b, &r);
+                }
+                SpecLimit => {
+                    let max_bytes = usize_arg(b, "%p0");
+                    let r = rt_call(
+                        b,
+                        heap_op.extern_name(),
+                        &[max_bytes, "i64 %p1".to_string()],
+                    );
+                    ret(b, &r);
+                }
+                SpecFromSlab => {
+                    let cap = usize_arg(b, "%p0");
+                    let resize = unwrap_option_word(b, "%p4");
+                    let r = rt_call(
+                        b,
+                        heap_op.extern_name(),
+                        &[
+                            cap,
+                            "i64 %p1".to_string(),
+                            format!("i64 {c0}"),
+                            "i64 %p2".to_string(),
+                            "i64 %p3".to_string(),
+                            format!("i64 {resize}"),
+                        ],
+                    );
+                    ret(b, &r);
+                }
+                SpecFromSlabOn => {
+                    let resize = unwrap_option_word(b, "%p4");
+                    let r = rt_call(
+                        b,
+                        heap_op.extern_name(),
+                        &[
+                            "i64 %p0".to_string(),
+                            "i64 %p1".to_string(),
+                            format!("i64 {c0}"),
+                            "i64 %p2".to_string(),
+                            "i64 %p3".to_string(),
+                            format!("i64 {resize}"),
+                        ],
+                    );
+                    ret(b, &r);
+                }
+                SpecFromRaw => {
+                    let resize = unwrap_option_word(b, "%p2");
+                    let realloc = unwrap_option_word(b, "%p3");
+                    let r = rt_call(
+                        b,
+                        heap_op.extern_name(),
+                        &[
+                            "i64 %p0".to_string(),
+                            "i64 %p1".to_string(),
+                            format!("i64 {resize}"),
+                            format!("i64 {realloc}"),
+                        ],
+                    );
+                    ret(b, &r);
+                }
+                With => {
+                    let r = rt_call(
+                        b,
+                        heap_op.extern_name(),
+                        &[
+                            "i64 %p0".to_string(),
+                            format!("i64 {c0}"),
+                            "i64 %p1".to_string(),
+                        ],
+                    );
+                    ret(b, &r);
+                }
+                TryWith => {
+                    let r = rt_call(
+                        b,
+                        heap_op.extern_name(),
+                        &[
+                            "i64 %p0".to_string(),
+                            format!("i64 {c0}"),
+                            "i64 %p1".to_string(),
+                            "i64 %p2".to_string(),
+                            "i64 %p3".to_string(),
+                        ],
+                    );
+                    ret(b, &r);
+                }
+                Measure | Open | Use => {
+                    let r = rt_call(
+                        b,
+                        heap_op.extern_name(),
+                        &[
+                            "i64 %p0".to_string(),
+                            format!("i64 {c0}"),
+                            "i64 %p1".to_string(),
+                            "i64 %p2".to_string(),
+                        ],
+                    );
+                    ret(b, &r);
+                }
+                In => {
+                    let handle = usize_arg(b, "%p0");
+                    let r = rt_call(
+                        b,
+                        heap_op.extern_name(),
+                        &[handle, format!("i64 {c0}"), "i64 %p1".to_string()],
+                    );
+                    ret(b, &r);
+                }
+                Loop => {
+                    let r = rt_call(
+                        b,
+                        heap_op.extern_name(),
+                        &[
+                            "i64 %p0".to_string(),
+                            format!("i64 {c0}"),
+                            format!("i64 {c1}"),
+                            "i64 %p1".to_string(),
+                            "i64 %p2".to_string(),
+                        ],
+                    );
+                    ret(b, &r);
+                }
+            }
         }
         Value(_) => unreachable!("inline ValOp is lowered directly in CoreEmitter"),
         MVar { op: mvar_op, classes } => mvar_codegen::emit(b, reg, name, op, mvar_op, classes),
@@ -11495,6 +11746,9 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
         ViewProxyNew { .. } | ViewProxyIs | ViewProxyCarrier { .. } => {
             unreachable!("view proxy primitives are emitted inline");
         }
+        HeapCtorIn { .. } | HeapPromoteIn { .. } => {
+            unreachable!("heap placement primitives are emitted inline");
+        }
         Bytes(k) => {
             // The `Bytes` externs take machine counts, indices and byte
             // values; immediate `Nat` words convert locally, with runtime
@@ -11592,6 +11846,37 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                 BytesOp::Eq => {
                     let r = rt_call(b, "cinch.typed.bytes.eq", &args);
                     ret(b, &r);
+                }
+                BytesOp::Grow => {
+                    let cap = usize_arg(b, "%p1");
+                    let shift = usize_arg(b, "%p2");
+                    let r = rt_call(
+                        b,
+                        k.extern_name(),
+                        &["i64 %p0".to_string(), cap, shift],
+                    );
+                    ret(b, &r);
+                }
+                BytesOp::NewAligned => {
+                    let len = usize_arg(b, "%p0");
+                    let align = usize_arg(b, "%p1");
+                    let r = rt_call(b, k.extern_name(), &[len, align]);
+                    ret(b, &r);
+                }
+                BytesOp::TryNew => {
+                    let len = usize_arg(b, "%p0");
+                    let r = rt_call(b, k.extern_name(), &[len]);
+                    let is_oom = b.reg();
+                    b.line(&format!("{is_oom} = icmp eq i64 {r}, 0"));
+                    ret_option(b, reg, op, name, &is_oom, |_| r);
+                }
+                BytesOp::TryNewAligned => {
+                    let len = usize_arg(b, "%p0");
+                    let align = usize_arg(b, "%p1");
+                    let r = rt_call(b, k.extern_name(), &[len, align]);
+                    let is_oom = b.reg();
+                    b.line(&format!("{is_oom} = icmp eq i64 {r}, 0"));
+                    ret_option(b, reg, op, name, &is_oom, |_| r);
                 }
                 BytesOp::LoadU128
                 | BytesOp::LoadU128At
@@ -14792,6 +15077,7 @@ fn collect_prims(e: &Core, out: &mut BTreeSet<PrimOp>, has_view_proxies: &mut bo
             if matches!(op, PrimOp::ViewProxyNew { .. }) {
                 *has_view_proxies = true;
             } else if !matches!(op, PrimOp::Value(_) | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. }
+                | PrimOp::HeapCtorIn { .. } | PrimOp::HeapPromoteIn { .. }
                 | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite, .. }) {
                 out.insert(*op);
             }
@@ -16385,6 +16671,8 @@ impl CoreEmitter<'_, '_> {
                 PrimOp::ViewProxyNew { .. }
                 | PrimOp::ViewProxyIs
                 | PrimOp::ViewProxyCarrier { .. }
+                | PrimOp::HeapCtorIn { .. }
+                | PrimOp::HeapPromoteIn { .. }
                 | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite, .. },
             ) => None,
             Core::Prim(op) => Some((op.symbol(), op.arity())),
@@ -16887,11 +17175,38 @@ impl CoreEmitter<'_, '_> {
             ),
             Core::Demand(cell, class) => {
                 let v = self.emit_expr(cell)?;
-                let r = self.b.reg();
+                let active_ty = self.b.size_ty();
+                let active_align = self.b.pointer_bytes;
+                let act = self.b.reg();
                 self.b.line(&format!(
-                    "{r} = call i64 @{}(i64 {v}, i1 {})",
+                    "{act} = load atomic {active_ty}, ptr @CINCH_SCOPED_HEAPS_ACTIVE monotonic, align {active_align}"
+                ));
+                let has_scoped = self.b.reg();
+                self.b.line(&format!("{has_scoped} = icmp ne {active_ty} {act}, 0"));
+                let (lslow, lfast, lmerge) = (self.b.label(), self.b.label(), self.b.label());
+                let prof_unlikely = self.reg.prof_unlikely();
+                self.b.line(&format!(
+                    "br i1 {has_scoped}, label %{lslow}, label %{lfast}, !prof {prof_unlikely}"
+                ));
+                self.b.start(&lslow);
+                let r_slow = rt_call(
+                    self.b,
+                    "cinch_memo_force",
+                    &[format!("i64 {v}"), format!("i64 {}", q_counted(*class))],
+                );
+                self.b.line(&format!("br label %{lmerge}"));
+                self.b.start(&lfast);
+                let r_fast = self.b.reg();
+                self.b.line(&format!(
+                    "{r_fast} = call i64 @{}(i64 {v}, i1 {})",
                     quote("__cinch_demand"),
                     q_counted(*class) != 0,
+                ));
+                self.b.line(&format!("br label %{lmerge}"));
+                self.b.start(&lmerge);
+                let r = self.b.reg();
+                self.b.line(&format!(
+                    "{r} = phi i64 [ {r_slow}, %{lslow} ], [ {r_fast}, %{lfast} ]"
                 ));
                 rc_op(self.b, self.reg.rc_debug, false, &r, *class);
                 Ok(r)
@@ -17190,6 +17505,7 @@ impl CoreEmitter<'_, '_> {
         }
         let is_param = block.0 < self.arity;
         let statically_unique = !self.reg.has_view_proxies
+            && token.is_none()
             && !(is_param && (self.reg.object || self.reg.frame_receivers.contains(&self.unit)))
             && self.unique_releases.is_some_and(|s| s.contains(&block.0));
         if statically_unique {
@@ -17545,6 +17861,95 @@ impl CoreEmitter<'_, '_> {
         let w = self.b.reg();
         self.b.line(&format!("{w} = load i64, ptr {slot}"));
         w
+    }
+
+    #[crate::grows_stack]
+    fn emit_heap_placement_op(&mut self, op: PrimOp, args: &[Core]) -> Result<String> {
+        match op {
+            PrimOp::HeapCtorIn { arity } => {
+                if args.len() != arity + 2 {
+                    return err(format!(
+                        "internal error: HeapCtorIn@{arity} expects {} arguments, got {}",
+                        arity + 2,
+                        args.len()
+                    ));
+                }
+                let handle_w = self.emit_expr(&args[0])?;
+                let Core::Ctor(ctor_id, _) = &args[1] else {
+                    return err("internal error: HeapCtorIn constructor argument must be Core::Ctor");
+                };
+                let ctor_name = ctor_id.symbol();
+                if arity == 0 {
+                    // Zero-field constructors live in static `.rodata` (depth 0).
+                    return self.ctor_block(&ctor_name);
+                }
+                let can_direct_alloc = self.reg.ctor_descs.contains_key(ctor_name.as_str())
+                    && self.reg.plan_of(&ctor_name).is_none()
+                    && !self.reg.val_sigs.contains_key(ctor_name.as_str())
+                    && self
+                        .reg
+                        .ctors
+                        .get(ctor_name.as_str())
+                        .is_some_and(|(_, fields)| *fields == arity);
+                if can_direct_alloc {
+                    let mut vals = Vec::with_capacity(arity);
+                    for a in &args[2..] {
+                        vals.push(self.emit_expr(a)?);
+                    }
+                    let wide = self
+                        .reg
+                        .unit_params
+                        .get(ctor_name.as_str())
+                        .is_some_and(|cs| cs.as_slice() == [Class::Wide]);
+                    let bytes = if wide { 16 } else { 8 * arity };
+                    let desc = self.reg.ctor_desc(&ctor_name)?;
+                    let p = self.b.reg();
+                    ctor_alloc_call_in(self.b, self.reg, &p, &handle_w, bytes, desc);
+                    for (i, v) in vals.iter().enumerate() {
+                        if wide {
+                            self.b.line(&format!("store i128 {v}, ptr {p}, align 8"));
+                        } else {
+                            self.b.store_at(&p, 8 * i, v);
+                        }
+                    }
+                    let w = self.b.reg();
+                    self.b.line(&format!("{w} = ptrtoint ptr {p} to i64"));
+                    Ok(w)
+                } else {
+                    let w = self.emit_app(&args[1], &args[2..])?;
+                    if self.reg.plan_of(&ctor_name).is_some() {
+                        let h = usize_arg(self.b, &handle_w);
+                        let code = scan_code(Class::Obj);
+                        Ok(rt_call(
+                            self.b,
+                            "cinch_heap_promote_in",
+                            &[h, format!("i64 {w}"), format!("i64 {code}")],
+                        ))
+                    } else {
+                        Ok(w)
+                    }
+                }
+            }
+            PrimOp::HeapPromoteIn { class } => {
+                if args.len() != 2 {
+                    return err("internal error: HeapPromoteIn expects 2 arguments");
+                }
+                let handle_w = self.emit_expr(&args[0])?;
+                let val_w = self.emit_expr(&args[1])?;
+                let c = concrete(class);
+                if !counted_class(c) {
+                    return Ok(val_w);
+                }
+                let h = usize_arg(self.b, &handle_w);
+                let code = scan_code(c);
+                Ok(rt_call(
+                    self.b,
+                    "cinch_heap_promote_in",
+                    &[h, format!("i64 {val_w}"), format!("i64 {code}")],
+                ))
+            }
+            _ => unreachable!("unexpected heap placement op"),
+        }
     }
 
     /// Emit an application: a saturated call of a known unit is a direct
@@ -18184,6 +18589,9 @@ impl CoreEmitter<'_, '_> {
         }
         if let Core::Prim(op @ (PrimOp::ViewProxyNew { .. } | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. })) = f {
             return self.emit_view_proxy_op(*op, args);
+        }
+        if let Core::Prim(op @ (PrimOp::HeapCtorIn { .. } | PrimOp::HeapPromoteIn { .. })) = f {
+            return self.emit_heap_placement_op(*op, args);
         }
         let is_spawn_op = matches!(f, Core::Prim(PrimOp::Conc(ConcOp::Spawn)))
             || matches!(f, Core::Global(gid, _) if gid.as_str() == "cinch.runtime.spawn");

@@ -20,7 +20,7 @@
 use crate::ast::{
     Alt, AltArm, Attribute, ConPath, DataBody, Decl, DoStmt, Equation, Import,
     LocalDecl, MetaDecl, ModPath, Module, Name, OpticSeg, Pat, PatRecordField, QuoteBody,
-    QuoteKind, RecordFieldInit, Span, Term, Type, VarPath,
+    QuoteKind, RecordFieldInit, ResolvedHeapAttr, Span, Term, Type, VarPath,
 };
 use crate::check::StagingCx;
 use crate::parser::FixityTable;
@@ -49,9 +49,6 @@ const BUILTIN_COMPILER_ATTRS: &[&str] = &[
     "noinline",
     "cold",
     "hot",
-    "fip",
-    "fbip",
-    "alloc",
     "no_alloc",
     "compile_fail",
     "check_mutations",
@@ -318,6 +315,100 @@ fn is_non_builtin_attr(a: &Attribute) -> bool {
 }
 
 #[crate::grows_stack]
+fn term_has_non_builtin_branch_attr(term: &Term) -> bool {
+    match term {
+        Term::If {
+            cond,
+            then,
+            els,
+            cond_attrs,
+            then_attrs,
+            else_attrs,
+            ..
+        } => {
+            cond_attrs.as_slice().iter().any(is_non_builtin_attr)
+                || then_attrs.as_slice().iter().any(is_non_builtin_attr)
+                || else_attrs.as_slice().iter().any(is_non_builtin_attr)
+                || term_has_non_builtin_branch_attr(cond)
+                || term_has_non_builtin_branch_attr(then)
+                || term_has_non_builtin_branch_attr(els)
+        }
+        Term::Case(scrut, alts, _) => {
+            term_has_non_builtin_branch_attr(scrut)
+                || alts.iter().any(|a| match a {
+                    Alt::Arm(arm) => {
+                        arm.attrs.iter().any(is_non_builtin_attr)
+                            || arm.guard_attrs.iter().any(is_non_builtin_attr)
+                            || arm
+                                .guard
+                                .as_ref()
+                                .is_some_and(term_has_non_builtin_branch_attr)
+                            || term_has_non_builtin_branch_attr(&arm.body)
+                    }
+                    Alt::Splice(b, _) => term_has_non_builtin_branch_attr(b),
+                })
+        }
+        Term::App(f, args, _) => {
+            term_has_non_builtin_branch_attr(f)
+                || args.iter().any(term_has_non_builtin_branch_attr)
+        }
+        Term::Lam(_, b, _)
+        | Term::Ann(b, _, _)
+        | Term::Neg(b, _)
+        | Term::Proj(b, _, _)
+        | Term::TypeApp(b, _, _)
+        | Term::CpsWrap(b, _)
+        | Term::Quote { body: b, .. }
+        | Term::Splice { body: b, .. } => term_has_non_builtin_branch_attr(b),
+        Term::Let(ds, b, _) | Term::Letrec(ds, b, _) => {
+            ds.iter().any(local_decl_has_non_builtin_branch_attr)
+                || term_has_non_builtin_branch_attr(b)
+        }
+        Term::Tuple(xs, _) | Term::List(xs, _) => {
+            xs.iter().any(term_has_non_builtin_branch_attr)
+        }
+        Term::Record { spread, fields, .. } => {
+            spread
+                .as_ref()
+                .is_some_and(|s| term_has_non_builtin_branch_attr(s))
+                || fields.iter().any(|fi| match fi {
+                    RecordFieldInit::Field { value: Some(v), .. } => {
+                        term_has_non_builtin_branch_attr(v)
+                    }
+                    _ => false,
+                })
+        }
+        Term::Do { stmts, .. } => stmts.iter().any(|s| match s {
+            DoStmt::Bind { term, .. } | DoStmt::Using { term, .. } | DoStmt::Expr { term, .. } => {
+                term_has_non_builtin_branch_attr(term)
+            }
+            DoStmt::Let { decls, .. } => decls.iter().any(local_decl_has_non_builtin_branch_attr),
+            DoStmt::Splice { body, .. } => term_has_non_builtin_branch_attr(body),
+        }),
+        _ => false,
+    }
+}
+
+fn local_decl_has_non_builtin_branch_attr(ld: &LocalDecl) -> bool {
+    match ld {
+        LocalDecl::Eq { body, .. } | LocalDecl::Bind { body, .. } | LocalDecl::Lazy { body, .. } => {
+            term_has_non_builtin_branch_attr(body)
+        }
+        LocalDecl::Sig { .. } => false,
+    }
+}
+
+fn equation_has_non_builtin_branch_attr(eq: &Equation) -> bool {
+    eq.attrs.iter().any(is_non_builtin_attr)
+        || eq
+            .guard
+            .as_ref()
+            .is_some_and(term_has_non_builtin_branch_attr)
+        || term_has_non_builtin_branch_attr(&eq.body)
+        || eq.locals.iter().any(local_decl_has_non_builtin_branch_attr)
+}
+
+#[crate::grows_stack]
 fn decl_needs_rel(d: &Decl) -> bool {
     match d {
         Decl::Meta(MetaDecl::Insert { .. }) => true,
@@ -327,6 +418,7 @@ fn decl_needs_rel(d: &Decl) -> bool {
             modifier.as_ref().is_some_and(|m| m.text == "query")
                 || equation_has_local_query(eq)
                 || term_mentions_rel_do(&eq.body)
+                || equation_has_non_builtin_branch_attr(eq)
         }
         Decl::Attributed { attrs, inner } => {
             attrs.iter().any(is_non_builtin_attr) || decl_needs_rel(inner)
@@ -338,7 +430,10 @@ fn decl_needs_rel(d: &Decl) -> bool {
                     .is_some_and(|fi| fi.attrs.iter().any(is_non_builtin_attr))
             }),
         },
-        Decl::Instance(inst) => inst.methods.iter().any(equation_has_local_query),
+        Decl::Instance(inst) => inst
+            .methods
+            .iter()
+            .any(|eq| equation_has_local_query(eq) || equation_has_non_builtin_branch_attr(eq)),
         Decl::Module(sub) => module_needs_rel_pipeline(sub),
         _ => false,
     }
@@ -385,7 +480,10 @@ pub fn module_needs_rel_pipeline(m: &Module) -> bool {
         || m.attrs.iter().any(is_non_builtin_attr)
         || m.imports.iter().any(|imp| {
             let p = imp.path.parts().join("/");
-            matches!(p.as_str(), "data/table" | "data/query" | "meta/attr" | "meta/tables")
+            matches!(
+                p.as_str(),
+                "data/table" | "data/query" | "meta/attr" | "meta/tables" | "mem/heap"
+            )
         })
         || m.decls.iter().any(decl_needs_rel)
 }
@@ -522,6 +620,7 @@ struct TypedAttrDef {
     span: Span,
     defaults: Option<Term>,
     targets: Vec<String>,
+    payload_ty: Option<Type>,
 }
 
 #[derive(Clone, Debug)]
@@ -1410,6 +1509,10 @@ fn table_builders(m: &Module) -> HashMap<String, TableBuilder> {
             "meta/attr" => &[("attr", Attr), ("attr-defaults", AttrDefaults)],
             _ => continue,
         };
+        let qualifier = imp
+            .alias
+            .as_ref()
+            .map_or_else(|| last_seg(&path), |a| a.text.as_str());
         for &(name, builder) in exports {
             if imp.hidden.iter().any(|n| n.text == name) {
                 continue;
@@ -1421,11 +1524,11 @@ fn table_builders(m: &Module) -> HashMap<String, TableBuilder> {
             let visible = member
                 .and_then(|mem| mem.as_name.as_ref())
                 .map_or(name, |n| n.text.as_str());
-            let binding = match &imp.alias {
-                Some(alias) => format!("{}/{visible}", alias.text),
-                None => visible.to_owned(),
-            };
-            scope.insert(binding, builder);
+            scope.insert(format!("{qualifier}/{visible}"), builder);
+            scope.insert(format!("{path}/{visible}"), builder);
+            if imp.alias.is_none() || !imp.members.is_empty() {
+                scope.insert(visible.to_owned(), builder);
+            }
         }
     }
     for mut decl in &m.decls {
@@ -1437,6 +1540,152 @@ fn table_builders(m: &Module) -> HashMap<String, TableBuilder> {
         }
     }
     scope
+}
+
+fn extract_attached_payload_ty(row_ty: Option<&Type>) -> Option<Type> {
+    let ty = row_ty?;
+    let (head, args) = flatten_type_app(ty);
+    if let Type::Con(cp, _) = head {
+        let cp_str = con_path_string(cp);
+        if last_seg(&cp_str) == "Attached" && args.len() == 1 {
+            return Some(args[0].clone());
+        }
+    }
+    None
+}
+
+fn canonical_mem_heap_targets(name: &str) -> Option<Vec<String>> {
+    match name {
+        "no-alloc" => Some(vec!["OnFunction".into(), "OnModule".into()]),
+        "in-place" => Some(vec!["OnFunction".into()]),
+        "allow-alloc" => Some(vec!["OnFunction".into(), "OnBranch".into()]),
+        "global-heap" => Some(vec!["OnFunction".into()]),
+        "heap-promote" => Some(vec!["OnFunction".into(), "OnModule".into()]),
+        _ => None,
+    }
+}
+
+fn canonical_mem_heap_attr_kind(tkey: &str) -> Option<ResolvedHeapAttr> {
+    match tkey {
+        "mem/heap/no-alloc" => Some(ResolvedHeapAttr::NoAlloc),
+        "mem/heap/in-place" => Some(ResolvedHeapAttr::InPlace),
+        "mem/heap/allow-alloc" => Some(ResolvedHeapAttr::AllowAlloc),
+        "mem/heap/global-heap" => Some(ResolvedHeapAttr::GlobalHeap),
+        "mem/heap/heap-promote" => Some(ResolvedHeapAttr::HeapPromoteInvalid),
+        _ => None,
+    }
+}
+
+fn parse_typed_attr_assertion_targets(iface: &crate::interface::Iface, name: &str) -> Option<Vec<String>> {
+    for af in &iface.assertions {
+        if af.name != name {
+            continue;
+        }
+        for fact in &af.facts {
+            if let Some(rest) = fact.strip_prefix("typed-attr:") {
+                let (_, csv) = rest.split_once(':').unwrap_or(("", rest));
+                let tgts: Vec<String> = csv
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                return Some(tgts);
+            }
+        }
+    }
+    None
+}
+
+fn parse_iface_attached_attr(
+    ve: &crate::interface::ValueExport,
+) -> Option<(Type, Type)> {
+    let scheme = ve.scheme.trim();
+    if scheme.starts_with("forall") || !scheme.contains("Attached") || !scheme.contains("Table") {
+        return None;
+    }
+    // When resolved nominals are available, verify canonical identities so
+    // user-defined `Table` / `Attached` types in a `.cpk` never collide.
+    if let Some(res) = &ve.resolved {
+        let has_table = res.nominals.iter().any(|n| {
+            matches!(n.identity.as_str(), "prim/rel.Table" | "data/table.Table")
+        });
+        let has_closed = res.nominals.iter().any(|n| {
+            matches!(n.identity.as_str(), "prim/rel.Closed" | "data/table.Closed")
+        });
+        let has_attached = res.nominals.iter().any(|n| n.identity == "meta/attr.Attached");
+        if !(has_table && has_closed && has_attached) {
+            return None;
+        }
+    }
+    let normalized = scheme.replace('.', "/");
+    let src = format!("__iface_sig: {normalized}\n");
+    let decls = parse_generated_decls(&src, &FixityTable::default()).ok()?;
+    let ty = decls.into_iter().find_map(|d| match d {
+        Decl::ValueSig { ty, .. } => Some(ty),
+        _ => None,
+    })?;
+    let (is_open, _, row_ty) = parse_table_sig(Some(&ty))?;
+    if is_open {
+        return None;
+    }
+    let payload_ty = extract_attached_payload_ty(Some(&row_ty))?;
+    Some((row_ty, payload_ty))
+}
+
+fn discover_iface_typed_attrs(
+    scx: &StagingCx,
+    existing_keys: &HashSet<String>,
+    tables: &mut Vec<TableDefInfo>,
+    attrs: &mut Vec<TypedAttrDef>,
+    imported_attr_keys: &mut HashSet<String>,
+) {
+    let sp = Span::new(1, 1);
+    for (mod_name, iface) in &scx.imported {
+        if is_stdlib_rel_mod(mod_name) {
+            continue;
+        }
+        for ve in &iface.exports.values {
+            let key = format!("{mod_name}/{}", ve.name);
+            if existing_keys.contains(&key) {
+                continue;
+            }
+            let Some((row_ty, payload_ty)) = parse_iface_attached_attr(ve) else {
+                continue;
+            };
+            let targets = parse_typed_attr_assertion_targets(iface, &ve.name)
+                .or_else(|| {
+                    if mod_name == "mem/heap" {
+                        canonical_mem_heap_targets(&ve.name)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            imported_attr_keys.insert(key.clone());
+            attrs.push(TypedAttrDef {
+                mod_name: mod_name.clone(),
+                name: ve.name.clone(),
+                key: key.clone(),
+                span: sp,
+                defaults: None,
+                targets: targets.clone(),
+                payload_ty: Some(payload_ty),
+            });
+            tables.push(TableDefInfo {
+                mod_name: mod_name.clone(),
+                name: ve.name.clone(),
+                key,
+                span: sp,
+                sig: None,
+                orig_rhs: Term::Unit(sp),
+                is_open: false,
+                key_ty: None,
+                row_ty: Some(row_ty),
+                kind: TableKind::Attr(targets),
+            });
+        }
+    }
 }
 
 fn classify_table_rhs(
@@ -1495,6 +1744,7 @@ fn discover_mod_tables(
                     let parsed_sig = parse_table_sig(sig);
                     let key_ty = parsed_sig.as_ref().and_then(|(_, kt, _)| kt.clone());
                     let row_ty = parsed_sig.map(|(_, _, rty)| rty);
+                    let payload_ty = extract_attached_payload_ty(row_ty.as_ref());
                     let key = format!("{mname}/{}", eq.name.text);
                     match &kind {
                         TableKind::Attr(tgts) => {
@@ -1505,6 +1755,7 @@ fn discover_mod_tables(
                                 span: eq.span,
                                 defaults: None,
                                 targets: tgts.clone(),
+                                payload_ty,
                             });
                         }
                         TableKind::AttrDefaults(def_e, tgts) => {
@@ -1515,6 +1766,7 @@ fn discover_mod_tables(
                                 span: eq.span,
                                 defaults: Some(def_e.clone()),
                                 targets: tgts.clone(),
+                                payload_ty,
                             });
                         }
                         _ => {}
@@ -2355,6 +2607,13 @@ fn parse_generated_decls(src: &str, fixities: &FixityTable) -> Result<Vec<Decl>>
     Ok(parsed.module.decls)
 }
 
+fn attr_payload_tuple_arity(tad: &TypedAttrDef) -> Option<usize> {
+    match tad.payload_ty.as_ref()? {
+        Type::Tuple(elems, _) if elems.len() >= 2 => Some(elems.len()),
+        _ => None,
+    }
+}
+
 fn parse_attr_payload_term(
     sp: Span,
     tad: &TypedAttrDef,
@@ -2397,7 +2656,28 @@ fn parse_attr_payload_term(
         )
     })?;
     if let Some(Decl::Equation { eq, .. }) = decls.into_iter().next() {
-        return Ok(eq.body.clone());
+        let parsed = eq.body.clone();
+        // Space-applied tuple payloads such as `#[route Get "/users"]` parse as
+        // `App(Get, ["/users"])`. When the attribute's payload type is a k-tuple
+        // and the outermost application spine has exact arity k, form a k-tuple.
+        if let Some(k) = attr_payload_tuple_arity(tad) {
+            if let Term::App(head, app_args, asp) = &parsed {
+                if 1 + app_args.len() == k {
+                    let mut elems = Vec::with_capacity(k);
+                    elems.push((**head).clone());
+                    elems.extend(app_args.iter().cloned());
+                    return Ok(Term::Tuple(elems, *asp));
+                }
+                let (flat_head, flat_args) = flatten_call(&parsed);
+                if 1 + flat_args.len() == k {
+                    let mut elems = Vec::with_capacity(k);
+                    elems.push(flat_head.clone());
+                    elems.extend(flat_args.into_iter().cloned());
+                    return Ok(Term::Tuple(elems, *asp));
+                }
+            }
+        }
+        return Ok(parsed);
     }
     Err(Error::at(
         sp,
@@ -2413,6 +2693,7 @@ struct SiteAttr {
     site_kind: &'static str,
     target_sym: String,
     member: Option<String>,
+    is_library_mod: bool,
 }
 
 fn decl_site_kind_and_name(d: &Decl) -> Option<(&'static str, String)> {
@@ -2442,6 +2723,7 @@ fn decl_site_kind_and_name(d: &Decl) -> Option<(&'static str, String)> {
 
 fn drain_matching_attrs(
     mod_name: &str,
+    is_library_mod: bool,
     scope: &HashMap<String, String>,
     attr_keys: &HashSet<String>,
     attrs: &mut Vec<Attribute>,
@@ -2451,7 +2733,7 @@ fn drain_matching_attrs(
     out: &mut Vec<SiteAttr>,
 ) {
     let mut kept = Vec::with_capacity(attrs.len());
-    for a in attrs.drain(..) {
+    for mut a in attrs.drain(..) {
         let raw_name = a.name();
         if let Some(tkey) = resolve_in_scope(scope, &raw_name) {
             if attr_keys.contains(&tkey) {
@@ -2463,7 +2745,12 @@ fn drain_matching_attrs(
                     site_kind,
                     target_sym: target_sym.to_string(),
                     member: member.map(ToOwned::to_owned),
+                    is_library_mod,
                 });
+                if let Some(heap_kind) = canonical_mem_heap_attr_kind(&tkey) {
+                    a.resolved_heap = Some(heap_kind);
+                    kept.push(a);
+                }
                 continue;
             }
         }
@@ -2472,9 +2759,245 @@ fn drain_matching_attrs(
     *attrs = kept;
 }
 
+fn drain_matching_compact_attrs(
+    mod_name: &str,
+    is_library_mod: bool,
+    scope: &HashMap<String, String>,
+    attr_keys: &HashSet<String>,
+    attrs: &mut crate::core::CompactVec<Attribute>,
+    site_kind: &'static str,
+    target_sym: &str,
+    member: Option<&str>,
+    out: &mut Vec<SiteAttr>,
+) {
+    if attrs.as_slice().is_empty() {
+        return;
+    }
+    let mut vec = std::mem::take(attrs).into_vec();
+    drain_matching_attrs(
+        mod_name,
+        is_library_mod,
+        scope,
+        attr_keys,
+        &mut vec,
+        site_kind,
+        target_sym,
+        member,
+        out,
+    );
+    *attrs = vec.into();
+}
+
+#[crate::grows_stack]
+fn harvest_local_decl_typed_attrs(
+    mname: &str,
+    is_library_mod: bool,
+    scope: &HashMap<String, String>,
+    attr_keys: &HashSet<String>,
+    target_sym: &str,
+    ld: &mut LocalDecl,
+    out: &mut Vec<SiteAttr>,
+) {
+    match ld {
+        LocalDecl::Eq { body, .. } | LocalDecl::Bind { body, .. } | LocalDecl::Lazy { body, .. } => {
+            harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, body, out);
+        }
+        LocalDecl::Sig { .. } => {}
+    }
+}
+
+#[crate::grows_stack]
+fn harvest_term_typed_attrs(
+    mname: &str,
+    is_library_mod: bool,
+    scope: &HashMap<String, String>,
+    attr_keys: &HashSet<String>,
+    target_sym: &str,
+    term: &mut Term,
+    out: &mut Vec<SiteAttr>,
+) {
+    match term {
+        Term::If {
+            cond,
+            then,
+            els,
+            cond_attrs,
+            then_attrs,
+            else_attrs,
+            ..
+        } => {
+            drain_matching_compact_attrs(
+                mname,
+                is_library_mod,
+                scope,
+                attr_keys,
+                cond_attrs,
+                "OnBranch",
+                target_sym,
+                Some("if-cond"),
+                out,
+            );
+            drain_matching_compact_attrs(
+                mname,
+                is_library_mod,
+                scope,
+                attr_keys,
+                then_attrs,
+                "OnBranch",
+                target_sym,
+                Some("if-then"),
+                out,
+            );
+            drain_matching_compact_attrs(
+                mname,
+                is_library_mod,
+                scope,
+                attr_keys,
+                else_attrs,
+                "OnBranch",
+                target_sym,
+                Some("if-else"),
+                out,
+            );
+            harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, cond, out);
+            harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, then, out);
+            harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, els, out);
+        }
+        Term::Case(scrut, alts, _) => {
+            harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, scrut, out);
+            for alt in alts {
+                match alt {
+                    Alt::Arm(arm) => {
+                        drain_matching_attrs(
+                            mname,
+                            is_library_mod,
+                            scope,
+                            attr_keys,
+                            &mut arm.guard_attrs,
+                            "OnBranch",
+                            target_sym,
+                            Some("guard"),
+                            out,
+                        );
+                        drain_matching_attrs(
+                            mname,
+                            is_library_mod,
+                            scope,
+                            attr_keys,
+                            &mut arm.attrs,
+                            "OnBranch",
+                            target_sym,
+                            Some("case-arm"),
+                            out,
+                        );
+                        if let Some(g) = &mut arm.guard {
+                            harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, g, out);
+                        }
+                        harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, &mut arm.body, out);
+                    }
+                    Alt::Splice(b, _) => {
+                        harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, b, out);
+                    }
+                }
+            }
+        }
+        Term::App(f, args, _) => {
+            harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, f, out);
+            for a in args {
+                harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, a, out);
+            }
+        }
+        Term::Lam(_, b, _)
+        | Term::Ann(b, _, _)
+        | Term::Neg(b, _)
+        | Term::Proj(b, _, _)
+        | Term::TypeApp(b, _, _)
+        | Term::CpsWrap(b, _)
+        | Term::Quote { body: b, .. }
+        | Term::Splice { body: b, .. } => {
+            harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, b, out);
+        }
+        Term::Let(ds, b, _) | Term::Letrec(ds, b, _) => {
+            for ld in ds {
+                harvest_local_decl_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, ld, out);
+            }
+            harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, b, out);
+        }
+        Term::Tuple(xs, _) | Term::List(xs, _) => {
+            for x in xs {
+                harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, x, out);
+            }
+        }
+        Term::Record { spread, fields, .. } => {
+            if let Some(s) = spread {
+                harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, s, out);
+            }
+            for fi in fields {
+                if let RecordFieldInit::Field { value: Some(v), .. } = fi {
+                    harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, v, out);
+                }
+            }
+        }
+        Term::Do { stmts, .. } => {
+            for s in stmts {
+                match s {
+                    DoStmt::Bind { term, .. } | DoStmt::Expr { term, .. } => {
+                        harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, term, out);
+                    }
+                    DoStmt::Using { term, close, .. } => {
+                        harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, term, out);
+                        if let Some(c) = close {
+                            harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, c, out);
+                        }
+                    }
+                    DoStmt::Let { decls, .. } => {
+                        for ld in decls {
+                            harvest_local_decl_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, ld, out);
+                        }
+                    }
+                    DoStmt::Splice { body, .. } => {
+                        harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, target_sym, body, out);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn harvest_equation_typed_attrs(
+    mname: &str,
+    is_library_mod: bool,
+    scope: &HashMap<String, String>,
+    attr_keys: &HashSet<String>,
+    eq: &mut Equation,
+    out: &mut Vec<SiteAttr>,
+) {
+    let sym = format!("{mname}/{}", eq.name.text);
+    drain_matching_attrs(
+        mname,
+        is_library_mod,
+        scope,
+        attr_keys,
+        &mut eq.attrs,
+        "OnBranch",
+        &sym,
+        Some("clause"),
+        out,
+    );
+    if let Some(g) = &mut eq.guard {
+        harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, &sym, g, out);
+    }
+    harvest_term_typed_attrs(mname, is_library_mod, scope, attr_keys, &sym, &mut eq.body, out);
+    for ld in &mut eq.locals {
+        harvest_local_decl_typed_attrs(mname, is_library_mod, scope, attr_keys, &sym, ld, out);
+    }
+}
+
 #[crate::grows_stack]
 fn harvest_decl_typed_attrs(
     mname: &str,
+    is_library_mod: bool,
     scope: &HashMap<String, String>,
     attr_keys: &HashSet<String>,
     decl: &mut Decl,
@@ -2484,9 +3007,28 @@ fn harvest_decl_typed_attrs(
         Decl::Attributed { attrs, inner } => {
             if let Some((skind, dname)) = decl_site_kind_and_name(inner) {
                 let sym = format!("{mname}/{dname}");
-                drain_matching_attrs(mname, scope, attr_keys, attrs, skind, &sym, None, out);
+                drain_matching_attrs(
+                    mname,
+                    is_library_mod,
+                    scope,
+                    attr_keys,
+                    attrs,
+                    skind,
+                    &sym,
+                    None,
+                    out,
+                );
             }
-            harvest_decl_typed_attrs(mname, scope, attr_keys, inner, out);
+            harvest_decl_typed_attrs(mname, is_library_mod, scope, attr_keys, inner, out);
+        }
+        Decl::Equation { eq, .. } => {
+            let eq_mut = Arc::make_mut(eq);
+            harvest_equation_typed_attrs(mname, is_library_mod, scope, attr_keys, eq_mut, out);
+        }
+        Decl::Instance(inst) => {
+            for eq in &mut inst.methods {
+                harvest_equation_typed_attrs(mname, is_library_mod, scope, attr_keys, eq, out);
+            }
         }
         Decl::Data(dd) => {
             let sym = format!("{mname}/{}", dd.name.text);
@@ -2496,6 +3038,7 @@ fn harvest_decl_typed_attrs(
                         let cname = c.name.text.clone();
                         drain_matching_attrs(
                             mname,
+                            is_library_mod,
                             scope,
                             attr_keys,
                             &mut c.attrs,
@@ -2512,6 +3055,7 @@ fn harvest_decl_typed_attrs(
                             let fname = fi.name.text.clone();
                             drain_matching_attrs(
                                 mname,
+                                is_library_mod,
                                 scope,
                                 attr_keys,
                                 &mut fi.attrs,
@@ -2531,6 +3075,7 @@ fn harvest_decl_typed_attrs(
                 let cname = c.name.text.clone();
                 drain_matching_attrs(
                     mname,
+                    is_library_mod,
                     scope,
                     attr_keys,
                     &mut c.attrs,
@@ -2552,6 +3097,7 @@ fn harvest_decl_typed_attrs(
                 let cname = c.name.text.clone();
                 drain_matching_attrs(
                     mname,
+                    is_library_mod,
                     scope,
                     attr_keys,
                     &mut c.attrs,
@@ -2569,6 +3115,7 @@ fn harvest_decl_typed_attrs(
                     let fname = fi.name.text.clone();
                     drain_matching_attrs(
                         mname,
+                        is_library_mod,
                         scope,
                         attr_keys,
                         &mut fi.attrs,
@@ -2581,6 +3128,33 @@ fn harvest_decl_typed_attrs(
             }
         }
         _ => {}
+    }
+}
+
+fn stamp_heap_promote_in_attrs(
+    mod_name: &str,
+    attrs: &mut [Attribute],
+    updates: &HashMap<(String, u32, u32), ResolvedHeapAttr>,
+) {
+    for a in attrs {
+        if a.resolved_heap == Some(ResolvedHeapAttr::HeapPromoteInvalid) {
+            if let Some(&resolved) =
+                updates.get(&(mod_name.to_string(), a.span.line(), a.span.col()))
+            {
+                a.resolved_heap = Some(resolved);
+            }
+        }
+    }
+}
+
+fn stamp_heap_promote_in_decl(
+    mod_name: &str,
+    decl: &mut Decl,
+    updates: &HashMap<(String, u32, u32), ResolvedHeapAttr>,
+) {
+    if let Decl::Attributed { attrs, inner } = decl {
+        stamp_heap_promote_in_attrs(mod_name, attrs, updates);
+        stamp_heap_promote_in_decl(mod_name, inner, updates);
     }
 }
 
@@ -5945,11 +6519,16 @@ fn reify_rel_val(
             }
         }
         RelVal::Record { con, fields } => {
-            // Preserve explicit constructors when there is no declared
-            // row type. Anonymous nested records are checked in context.
-            let rctor_opt = match hint_ty.map(flatten_type_app) {
-                Some((Type::Con(cp, _), _)) => Some(cp.clone()),
-                _ => con.as_deref().map(|name| mk_con_path(name, sp)),
+            // Preserve hygienic `__cinch_rel_*` constructors (such as
+            // `__cinch_rel_a/Attached`) even when `hint_ty` carries an
+            // unqualified name from another module's signature.
+            let rctor_opt = if let Some(cname) = con.as_deref().filter(|c| c.starts_with("__cinch_rel_")) {
+                Some(mk_con_path(cname, sp))
+            } else {
+                match hint_ty.map(flatten_type_app) {
+                    Some((Type::Con(cp, _), _)) => Some(cp.clone()),
+                    _ => con.as_deref().map(|name| mk_con_path(name, sp)),
+                }
             };
             let mut finits = Vec::with_capacity(fields.len());
             for (k, fv) in fields {
@@ -6582,8 +7161,18 @@ fn term_uses_alias(alias: &str, term: &Term) -> bool {
     }
 }
 
+fn type_uses_alias(alias: &str, ty: &Type) -> bool {
+    match ty {
+        Type::Con(cp, _) => cp.segments.first().is_some_and(|s| s.text == alias),
+        Type::App(f, a, _) => type_uses_alias(alias, f) || type_uses_alias(alias, a),
+        Type::Tuple(ts, _) => ts.iter().any(|t| type_uses_alias(alias, t)),
+        _ => false,
+    }
+}
+
 fn decl_uses_alias(alias: &str, d: &Decl) -> bool {
     match d {
+        Decl::ValueSig { ty, .. } => type_uses_alias(alias, ty),
         Decl::Equation { eq, .. } => {
             term_uses_alias(alias, &eq.body)
                 || eq.locals.iter().any(|ld| match ld {
@@ -6609,6 +7198,7 @@ fn ensure_rel_helper_imports(m: &mut Module) {
         ("meta/attr", "__cinch_rel_a"),
         ("data/reflect", "__cinch_rel_r"),
         ("data/machine", "__cinch_rel_m"),
+        ("mem/heap", "__cinch_rel_heap"),
     ];
     let mut new_imports = Vec::new();
     for (mod_path, alias) in helpers {
@@ -6641,46 +7231,344 @@ fn ensure_rel_helper_imports(m: &mut Module) {
     }
 }
 
+fn collect_pat_bound_names(pat: &Pat, out: &mut HashSet<String>) {
+    match pat {
+        Pat::Var(n, _) => {
+            if n.text != "_" {
+                out.insert(n.text.clone());
+            }
+        }
+        Pat::As(n, inner, _) => {
+            if n.text != "_" {
+                out.insert(n.text.clone());
+            }
+            collect_pat_bound_names(inner, out);
+        }
+        Pat::Con(_, ps, _) | Pat::Tuple(ps, _) | Pat::List(ps, _) => {
+            for p in ps {
+                collect_pat_bound_names(p, out);
+            }
+        }
+        Pat::Cons(a, b, _) => {
+            collect_pat_bound_names(a, out);
+            collect_pat_bound_names(b, out);
+        }
+        Pat::Record { fields, .. } => {
+            for f in fields {
+                if let PatRecordField::Field(n, opt_p) = f {
+                    match opt_p {
+                        Some(p) => collect_pat_bound_names(p, out),
+                        None => {
+                            if n.text != "_" {
+                                out.insert(n.text.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[crate::grows_stack]
+fn rewrite_ext_attr_refs_in_term(
+    sc: &ValueScope,
+    ext_map: &HashMap<String, String>,
+    bound: &HashSet<String>,
+    term: &mut Term,
+    used: &mut HashSet<String>,
+) {
+    match term {
+        Term::Var(vp) => {
+            if vp.quals.is_empty() && bound.contains(&vp.name.text) {
+                return;
+            }
+            let raw = var_path_string(vp);
+            if let Some(tkey) = resolve_in_scope(sc, &raw) {
+                if let Some(local_name) = ext_map.get(&tkey) {
+                    used.insert(tkey);
+                    let sp = vp.span();
+                    *vp = VarPath {
+                        quals: Vec::new(),
+                        name: Name::new(local_name, sp),
+                    };
+                }
+            }
+        }
+        Term::App(f, args, _) => {
+            rewrite_ext_attr_refs_in_term(sc, ext_map, bound, f, used);
+            for a in args {
+                rewrite_ext_attr_refs_in_term(sc, ext_map, bound, a, used);
+            }
+        }
+        Term::Lam(pats, b, _) => {
+            let mut inner = bound.clone();
+            for p in pats {
+                collect_pat_bound_names(p, &mut inner);
+            }
+            rewrite_ext_attr_refs_in_term(sc, ext_map, &inner, b, used);
+        }
+        Term::Ann(b, _, _)
+        | Term::Neg(b, _)
+        | Term::Proj(b, _, _)
+        | Term::TypeApp(b, _, _)
+        | Term::CpsWrap(b, _) => {
+            rewrite_ext_attr_refs_in_term(sc, ext_map, bound, b, used);
+        }
+        Term::Let(ds, b, _) | Term::Letrec(ds, b, _) => {
+            let mut inner = bound.clone();
+            for ld in ds.iter() {
+                match ld {
+                    LocalDecl::Eq { name, .. } => {
+                        inner.insert(name.text.clone());
+                    }
+                    LocalDecl::Bind { pat, .. } | LocalDecl::Lazy { pat, .. } => {
+                        collect_pat_bound_names(pat, &mut inner);
+                    }
+                    LocalDecl::Sig { .. } => {}
+                }
+            }
+            for ld in ds.iter_mut() {
+                match ld {
+                    LocalDecl::Eq { pats, body, .. } => {
+                        let mut eb = inner.clone();
+                        for p in pats {
+                            collect_pat_bound_names(p, &mut eb);
+                        }
+                        rewrite_ext_attr_refs_in_term(sc, ext_map, &eb, body, used);
+                    }
+                    LocalDecl::Bind { body, .. } | LocalDecl::Lazy { body, .. } => {
+                        rewrite_ext_attr_refs_in_term(sc, ext_map, &inner, body, used);
+                    }
+                    LocalDecl::Sig { .. } => {}
+                }
+            }
+            rewrite_ext_attr_refs_in_term(sc, ext_map, &inner, b, used);
+        }
+        Term::If { cond, then, els, .. } => {
+            rewrite_ext_attr_refs_in_term(sc, ext_map, bound, cond, used);
+            rewrite_ext_attr_refs_in_term(sc, ext_map, bound, then, used);
+            rewrite_ext_attr_refs_in_term(sc, ext_map, bound, els, used);
+        }
+        Term::Case(scrut, alts, _) => {
+            rewrite_ext_attr_refs_in_term(sc, ext_map, bound, scrut, used);
+            for alt in alts {
+                if let Alt::Arm(arm) = alt {
+                    let mut inner = bound.clone();
+                    collect_pat_bound_names(&arm.pat, &mut inner);
+                    if let Some(g) = &mut arm.guard {
+                        rewrite_ext_attr_refs_in_term(sc, ext_map, &inner, g, used);
+                    }
+                    rewrite_ext_attr_refs_in_term(sc, ext_map, &inner, &mut arm.body, used);
+                }
+            }
+        }
+        Term::Tuple(xs, _) | Term::List(xs, _) => {
+            for x in xs {
+                rewrite_ext_attr_refs_in_term(sc, ext_map, bound, x, used);
+            }
+        }
+        Term::Record { spread, fields, .. } => {
+            if let Some(s) = spread {
+                rewrite_ext_attr_refs_in_term(sc, ext_map, bound, s, used);
+            }
+            for fi in fields {
+                if let RecordFieldInit::Field { value: Some(v), .. } = fi {
+                    rewrite_ext_attr_refs_in_term(sc, ext_map, bound, v, used);
+                }
+            }
+        }
+        Term::Do { stmts, .. } => {
+            let mut inner = bound.clone();
+            for s in stmts {
+                match s {
+                    DoStmt::Bind { pat, term, .. } => {
+                        rewrite_ext_attr_refs_in_term(sc, ext_map, &inner, term, used);
+                        collect_pat_bound_names(pat, &mut inner);
+                    }
+                    DoStmt::Using { pat, term, close, .. } => {
+                        rewrite_ext_attr_refs_in_term(sc, ext_map, &inner, term, used);
+                        if let Some(c) = close {
+                            rewrite_ext_attr_refs_in_term(sc, ext_map, &inner, c, used);
+                        }
+                        collect_pat_bound_names(pat, &mut inner);
+                    }
+                    DoStmt::Let { decls, .. } => {
+                        for ld in decls.iter() {
+                            match ld {
+                                LocalDecl::Eq { name, .. } => {
+                                    inner.insert(name.text.clone());
+                                }
+                                LocalDecl::Bind { pat, .. } | LocalDecl::Lazy { pat, .. } => {
+                                    collect_pat_bound_names(pat, &mut inner);
+                                }
+                                LocalDecl::Sig { .. } => {}
+                            }
+                        }
+                        for ld in decls.iter_mut() {
+                            match ld {
+                                LocalDecl::Eq { pats, body, .. } => {
+                                    let mut eb = inner.clone();
+                                    for p in pats {
+                                        collect_pat_bound_names(p, &mut eb);
+                                    }
+                                    rewrite_ext_attr_refs_in_term(sc, ext_map, &eb, body, used);
+                                }
+                                LocalDecl::Bind { body, .. } | LocalDecl::Lazy { body, .. } => {
+                                    rewrite_ext_attr_refs_in_term(sc, ext_map, &inner, body, used);
+                                }
+                                LocalDecl::Sig { .. } => {}
+                            }
+                        }
+                    }
+                    DoStmt::Expr { term, .. } => {
+                        rewrite_ext_attr_refs_in_term(sc, ext_map, &inner, term, used);
+                    }
+                    DoStmt::Splice { body, .. } => {
+                        rewrite_ext_attr_refs_in_term(sc, ext_map, &inner, body, used);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_ext_attr_refs_in_eq(
+    sc: &ValueScope,
+    ext_map: &HashMap<String, String>,
+    eq: &mut Equation,
+    used: &mut HashSet<String>,
+) {
+    let mut bound = HashSet::new();
+    for p in &eq.pats {
+        collect_pat_bound_names(p, &mut bound);
+    }
+    for ld in &eq.locals {
+        match ld {
+            LocalDecl::Eq { name, .. } => {
+                bound.insert(name.text.clone());
+            }
+            LocalDecl::Bind { pat, .. } | LocalDecl::Lazy { pat, .. } => {
+                collect_pat_bound_names(pat, &mut bound);
+            }
+            LocalDecl::Sig { .. } => {}
+        }
+    }
+    if let Some(g) = &mut eq.guard {
+        rewrite_ext_attr_refs_in_term(sc, ext_map, &bound, g, used);
+    }
+    rewrite_ext_attr_refs_in_term(sc, ext_map, &bound, &mut eq.body, used);
+    for ld in &mut eq.locals {
+        match ld {
+            LocalDecl::Eq { pats, body, .. } => {
+                let mut eb = bound.clone();
+                for p in pats {
+                    collect_pat_bound_names(p, &mut eb);
+                }
+                rewrite_ext_attr_refs_in_term(sc, ext_map, &eb, body, used);
+            }
+            LocalDecl::Bind { body, .. } | LocalDecl::Lazy { body, .. } => {
+                rewrite_ext_attr_refs_in_term(sc, ext_map, &bound, body, used);
+            }
+            LocalDecl::Sig { .. } => {}
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
-// 8. Public Orchestrator: `transform_user_modules`
+// 8. Public Orchestrator: `transform_modules` / `transform_user_modules`
 // ---------------------------------------------------------------------------
 
 #[crate::grows_stack]
 pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result<()> {
+    transform_modules(&[], modules, 0, scx)
+}
+
+#[crate::grows_stack]
+pub fn transform_modules(
+    prelude: &[Module],
+    modules: &mut [Module],
+    library_len: usize,
+    scx: &StagingCx,
+) -> Result<()> {
     // 1. Discover all top-level `Table` bindings, `TypedAttrDef`s, pure functions & `query` defs.
     let mut tables: Vec<TableDefInfo> = Vec::new();
     let mut attr_defs: Vec<TypedAttrDef> = Vec::new();
     let mut fn_defs: HashMap<String, Vec<Equation>> = HashMap::new();
     let mut all_qdefs: Vec<QueryDefInfo> = Vec::new();
+    let mut imported_attr_keys: HashSet<String> = HashSet::new();
 
-    for m in modules.iter() {
+    for m in prelude.iter() {
         if is_stdlib_rel_mod(&m.name.text) {
             continue;
         }
         let mut sigs = HashMap::new();
         collect_mod_sigs(&m.decls, &mut sigs);
         let builders = table_builders(m);
+        let before_attrs = attr_defs.len();
         discover_mod_tables(&m.name.text, &builders, &sigs, &m.decls, &mut tables, &mut attr_defs);
-        all_qdefs.extend(collect_module_query_defs(m));
+        for tad in &attr_defs[before_attrs..] {
+            imported_attr_keys.insert(tad.key.clone());
+        }
+    }
 
-        for d in &m.decls {
-            let mut inner = d;
-            while let Decl::Attributed { inner: sub, .. } = inner {
-                inner = sub;
+    for (idx, m) in modules.iter().enumerate() {
+        if is_stdlib_rel_mod(&m.name.text) {
+            continue;
+        }
+        let is_lib = idx < library_len;
+        let mut sigs = HashMap::new();
+        collect_mod_sigs(&m.decls, &mut sigs);
+        let builders = table_builders(m);
+        let before_attrs = attr_defs.len();
+        discover_mod_tables(&m.name.text, &builders, &sigs, &m.decls, &mut tables, &mut attr_defs);
+        if is_lib {
+            for tad in &attr_defs[before_attrs..] {
+                imported_attr_keys.insert(tad.key.clone());
             }
-            if let Decl::Equation { modifier, eq } = inner {
-                if modifier.as_ref().is_none_or(|md| md.text != "query") {
-                    let key = format!("{}/{}", m.name.text, eq.name.text);
-                    fn_defs.entry(key).or_default().push((**eq).clone());
+        } else {
+            all_qdefs.extend(collect_module_query_defs(m));
+            for d in &m.decls {
+                let mut inner = d;
+                while let Decl::Attributed { inner: sub, .. } = inner {
+                    inner = sub;
+                }
+                if let Decl::Equation { modifier, eq } = inner {
+                    if modifier.as_ref().is_none_or(|md| md.text != "query") {
+                        let key = format!("{}/{}", m.name.text, eq.name.text);
+                        fn_defs.entry(key).or_default().push((**eq).clone());
+                    }
                 }
             }
         }
     }
 
+    // Discover `Table Closed (Attached a)` attributes exported by imported `.cpk`
+    // library interfaces (including `mem/heap.{no-alloc,in-place,allow-alloc,
+    // global-heap,heap-promote}` and any library module with typed attributes).
+    let existing_attr_keys: HashSet<String> = attr_defs.iter().map(|a| a.key.clone()).collect();
+    discover_iface_typed_attrs(
+        scx,
+        &existing_attr_keys,
+        &mut tables,
+        &mut attr_defs,
+        &mut imported_attr_keys,
+    );
+
     let mut members: HashMap<&str, Vec<&str>> = HashMap::new();
-    for key in fn_defs.keys().chain(all_qdefs.iter().map(|q| &q.key)) {
+    for key in fn_defs
+        .keys()
+        .chain(all_qdefs.iter().map(|q| &q.key))
+        .chain(tables.iter().map(|t| &t.key))
+        .chain(attr_defs.iter().map(|a| &a.key))
+    {
         if let Some((owner, name)) = key.rsplit_once('/') {
-            members.entry(owner).or_default().push(name);
+            let entry = members.entry(owner).or_default();
+            if !entry.contains(&name) {
+                entry.push(name);
+            }
         }
     }
     // The seed stages the user slice before it installs library interfaces.
@@ -6764,12 +7652,13 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
     }).collect();
 
     // 2. Initialize compile-time relational store (`meta/tables/*` + `table/from-json` + `table/from-list`).
-    let finite_env = FiniteDomainEnv::build(modules);
+    let user_modules = &modules[library_len..];
+    let finite_env = FiniteDomainEnv::build(user_modules);
     let mut store: BTreeMap<String, Vec<RelVal>> = BTreeMap::new();
     let mut equiv_ufs: HashMap<String, RelEquivUf> = HashMap::new();
     let mut total_keys_map: HashMap<String, Vec<RelVal>> = HashMap::new();
     let mut prov = RelProvenanceStore::default();
-    populate_meta_reflection(modules, &mut store);
+    populate_meta_reflection(user_modules, &mut store);
     for (tk, rows) in &store {
         for r in rows {
             prov.record_fact(tk, r.clone(), "reflection", Span::new(1, 1), Vec::new());
@@ -6799,15 +7688,17 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
     let attr_keys: HashSet<String> = attr_defs.iter().map(|a| a.key.clone()).collect();
     let mut site_attrs: Vec<SiteAttr> = Vec::new();
     if !attr_keys.is_empty() {
-        for m in modules.iter_mut() {
+        for (idx, m) in modules.iter_mut().enumerate() {
             if is_stdlib_rel_mod(&m.name.text) {
                 continue;
             }
+            let is_lib = idx < library_len;
             let mname = m.name.text.clone();
             let empty_scope = HashMap::new();
             let scope = mod_scopes.get(&mname).unwrap_or(&empty_scope);
             drain_matching_attrs(
                 &mname,
+                is_lib,
                 scope,
                 &attr_keys,
                 &mut m.inner_attrs,
@@ -6818,6 +7709,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             );
             drain_matching_attrs(
                 &mname,
+                is_lib,
                 scope,
                 &attr_keys,
                 &mut m.attrs,
@@ -6827,12 +7719,13 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
                 &mut site_attrs,
             );
             for d in &mut m.decls {
-                harvest_decl_typed_attrs(&mname, scope, &attr_keys, d, &mut site_attrs);
+                harvest_decl_typed_attrs(&mname, is_lib, scope, &attr_keys, d, &mut site_attrs);
             }
         }
     }
 
     let mut witnesses_by_mod: HashMap<String, Vec<Decl>> = HashMap::new();
+    let mut heap_promote_updates: HashMap<(String, u32, u32), ResolvedHeapAttr> = HashMap::new();
     let default_fixities = FixityTable::default();
     for (idx, site) in site_attrs.iter().enumerate() {
         let Some(scope) = mod_scopes.get(&site.mod_name) else {
@@ -6858,19 +7751,28 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         let fixities = scx.fixities.get(&site.mod_name).unwrap_or(&default_fixities);
         let payload_term =
             parse_attr_payload_term(site.span, tad, site.args.as_deref(), fixities)?;
-        let wname = format!("__cinch_attr_chk_{idx}");
-        let chk_call = mk_app(
-            p_helper("check-attr-payload", site.span),
-            vec![
-                mk_var_from_slash(&site.raw_name, site.span),
-                payload_term.clone(),
-            ],
-            site.span,
+        let is_unit_heap_attr = matches!(
+            tkey.as_str(),
+            "mem/heap/no-alloc"
+                | "mem/heap/in-place"
+                | "mem/heap/allow-alloc"
+                | "mem/heap/global-heap"
         );
-        witnesses_by_mod
-            .entry(site.mod_name.clone())
-            .or_default()
-            .extend(mk_unit_witness_decls(site.span, &wname, chk_call));
+        if !site.is_library_mod || !(is_unit_heap_attr && site.args.is_none()) {
+            let wname = format!("__cinch_attr_chk_{idx}");
+            let chk_call = mk_app(
+                p_helper("check-attr-payload", site.span),
+                vec![
+                    mk_var_from_slash(&site.raw_name, site.span),
+                    payload_term.clone(),
+                ],
+                site.span,
+            );
+            witnesses_by_mod
+                .entry(site.mod_name.clone())
+                .or_default()
+                .extend(mk_unit_witness_decls(site.span, &wname, chk_call));
+        }
 
         let mut ecx = EvalCtx {
             store: &store,
@@ -6883,32 +7785,82 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             query_active: HashSet::new(),
             failure: None,
         };
-        let val_rv = ecx.eval(16_000, &site.mod_name, &[], &payload_term);
+        let mut val_rv = ecx.eval(16_000, &site.mod_name, &[], &payload_term);
         ecx.require_convergence(payload_term.span())?;
-        let mem_rv = match &site.member {
-            Some(ms) => RelVal::Option(Some(Box::new(RelVal::Str(ms.clone())))),
-            None => RelVal::Option(None),
-        };
-        let row_rv = RelVal::Record {
-            con: Some("__cinch_rel_a/Attached".into()),
-            fields: vec![
-                ("target".into(), RelVal::Sym(site.target_sym.clone())),
-                ("module".into(), RelVal::ModPath(site.mod_name.clone())),
-                (
-                    "span".into(),
-                    RelVal::SpanVal(site.span.line() as u64, site.span.col() as u64),
-                ),
-                ("member".into(), mem_rv),
-                ("value".into(), val_rv),
-            ],
-        };
-        prov.record_fact(&tkey, row_rv.clone(), "meta/attr", site.span, Vec::new());
-        push_unique_val(store.entry(tkey).or_default(), row_rv);
+
+        let mut record_row = !site.is_library_mod;
+        if tkey == "mem/heap/heap-promote" {
+            let resolved = match &val_rv {
+                RelVal::Con(cname, args) if args.is_empty() => match last_seg(cname) {
+                    "Allow" => {
+                        val_rv = RelVal::Con("__cinch_rel_heap/Allow".into(), Vec::new());
+                        ResolvedHeapAttr::HeapPromoteAllow
+                    }
+                    "Warn" => {
+                        val_rv = RelVal::Con("__cinch_rel_heap/Warn".into(), Vec::new());
+                        ResolvedHeapAttr::HeapPromoteWarn
+                    }
+                    "Deny" => {
+                        val_rv = RelVal::Con("__cinch_rel_heap/Deny".into(), Vec::new());
+                        ResolvedHeapAttr::HeapPromoteDeny
+                    }
+                    _ => {
+                        record_row = false;
+                        ResolvedHeapAttr::HeapPromoteInvalid
+                    }
+                },
+                _ => {
+                    record_row = false;
+                    ResolvedHeapAttr::HeapPromoteInvalid
+                }
+            };
+            heap_promote_updates.insert(
+                (site.mod_name.clone(), site.span.line(), site.span.col()),
+                resolved,
+            );
+        } else if is_unit_heap_attr && !matches!(val_rv, RelVal::Unit) {
+            // Ill-typed payload for a `Unit` heap attribute; let the emitted
+            // `check-attr-payload` witness report the type mismatch cleanly.
+            record_row = false;
+        }
+
+        if record_row {
+            let mem_rv = match &site.member {
+                Some(ms) => RelVal::Option(Some(Box::new(RelVal::Str(ms.clone())))),
+                None => RelVal::Option(None),
+            };
+            let row_rv = RelVal::Record {
+                con: Some("__cinch_rel_a/Attached".into()),
+                fields: vec![
+                    ("target".into(), RelVal::Sym(site.target_sym.clone())),
+                    ("module".into(), RelVal::ModPath(site.mod_name.clone())),
+                    (
+                        "span".into(),
+                        RelVal::SpanVal(site.span.line() as u64, site.span.col() as u64),
+                    ),
+                    ("member".into(), mem_rv),
+                    ("value".into(), val_rv),
+                ],
+            };
+            prov.record_fact(&tkey, row_rv.clone(), "meta/attr", site.span, Vec::new());
+            push_unique_val(store.entry(tkey).or_default(), row_rv);
+        }
+    }
+
+    if !heap_promote_updates.is_empty() {
+        for m in modules.iter_mut() {
+            let mname = m.name.text.clone();
+            stamp_heap_promote_in_attrs(&mname, &mut m.inner_attrs, &heap_promote_updates);
+            stamp_heap_promote_in_attrs(&mname, &mut m.attrs, &heap_promote_updates);
+            for d in &mut m.decls {
+                stamp_heap_promote_in_decl(&mname, d, &heap_promote_updates);
+            }
+        }
     }
 
     // 4. Collect & validate `meta insert` declarations (`E-META-TARGET` + `check-insert-types`).
     let mut inserts: Vec<MetaInsertInfo> = Vec::new();
-    for m in modules.iter() {
+    for m in modules[library_len..].iter() {
         if is_stdlib_rel_mod(&m.name.text) {
             continue;
         }
@@ -6972,6 +7924,9 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
     // Also emit typecheck witnesses for original `Table` initializers (so `Checker` verifies
     // phantom mode `Table Open` vs `Table Closed` and `open-keyed` key projections).
     for (idx, td) in tables.iter().enumerate() {
+        if imported_attr_keys.contains(&td.key) {
+            continue;
+        }
         if let Some(sig_ty) = &td.sig {
             let wname = format!("__cinch_tbl_init_chk_{idx}");
             witnesses_by_mod
@@ -7624,7 +8579,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         }
     }
 
-    for m in modules.iter_mut() {
+    for m in modules[library_len..].iter_mut() {
         if is_stdlib_rel_mod(&m.name.text) {
             continue;
         }
@@ -7695,14 +8650,14 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
 
     // 8. Discover projected columns across lowered modules, precompute `.rodata` `XIDT` CSR
     //    hash-index slabs, reify `Table` bindings, and lower qualified index probes.
-    let rec_schemas = collect_rec_schemas(modules);
+    let rec_schemas = collect_rec_schemas(&modules[library_len..]);
     let mut record_names: HashMap<&str, Vec<&str>> = HashMap::new();
     for key in rec_schemas.keys() {
         if let Some((owner, name)) = key.rsplit_once('/') {
             record_names.entry(owner).or_default().push(name);
         }
     }
-    let record_scopes: HashMap<_, _> = modules.iter()
+    let record_scopes: HashMap<_, _> = modules[library_len..].iter()
         .map(|m| (m.name.text.as_str(), value_scope(m, &record_names)))
         .collect();
     let mut proj_cols: Vec<(String, IndexColumns)> = Vec::new();
@@ -7716,7 +8671,7 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
             }
         }
     }
-    for m in modules.iter() {
+    for m in modules[library_len..].iter() {
         if is_stdlib_rel_mod(&m.name.text) {
             continue;
         }
@@ -7858,9 +8813,39 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         }
     }
 
+    // Build deterministic synthetic local names for non-empty imported
+    // `TypedAttrDef` tables (e.g. `mem/heap/*`) so runtime `table/*` and
+    // `query` reads observe the current compilation unit's populated rows
+    // without mutating precompiled library `.o` bindings.
+    let mut non_empty_imported_keys: Vec<String> = imported_attr_keys
+        .iter()
+        .filter(|k| {
+            rodata_map.contains_key(*k)
+                && store.get(*k).is_some_and(|rows| !rows.is_empty())
+        })
+        .cloned()
+        .collect();
+    non_empty_imported_keys.sort();
+    let ext_attr_names: HashMap<String, String> = non_empty_imported_keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (k.clone(), format!("__cinch_ext_attr_{i}")))
+        .collect();
+
     // 9. Rewrite table RHSs to `.rodata` terms, lower index probes, splice generated
     //    declarations + witnesses, and ensure hygienic `__cinch_rel_*` helper imports!
-    for m in modules.iter_mut() {
+    for m in modules[..library_len].iter_mut() {
+        if is_stdlib_rel_mod(&m.name.text) {
+            continue;
+        }
+        let mname = m.name.text.clone();
+        if let Some(wits) = witnesses_by_mod.remove(&mname) {
+            m.decls.extend(wits);
+            ensure_rel_helper_imports(m);
+        }
+    }
+
+    for m in modules[library_len..].iter_mut() {
         if is_stdlib_rel_mod(&m.name.text) {
             continue;
         }
@@ -7868,21 +8853,100 @@ pub fn transform_user_modules(modules: &mut [Module], scx: &StagingCx) -> Result
         let empty_sc = HashMap::new();
         let sc = mod_scopes.get(&mname).unwrap_or(&empty_sc);
         let probes = ProbeScope::new(m, sc);
+        let mut used_ext_attrs: HashSet<String> = HashSet::new();
 
         for d in &mut m.decls {
             let mut target = d;
             while let Decl::Attributed { inner: sub, .. } = target {
                 target = sub;
             }
-            if let Decl::Equation { eq, .. } = target {
-                let tkey = format!("{mname}/{}", eq.name.text);
-                let eq_mut = Arc::make_mut(eq);
-                if let Some(ro_rhs) = rodata_map.get(&tkey) {
-                    eq_mut.body = ro_rhs.clone();
-                } else if eq_mut.locals.is_empty()
-                    && eq_mut.pats.iter().all(|pat| probes.is_safe_param(pat))
-                {
-                    eq_mut.body = rewrite_csr_probes(&probes, &csr_specs, &eq_mut.body);
+            match target {
+                Decl::Equation { eq, .. } => {
+                    let tkey = format!("{mname}/{}", eq.name.text);
+                    let eq_mut = Arc::make_mut(eq);
+                    if let Some(ro_rhs) = rodata_map.get(&tkey) {
+                        eq_mut.body = ro_rhs.clone();
+                    } else {
+                        if eq_mut.locals.is_empty()
+                            && eq_mut.pats.iter().all(|pat| probes.is_safe_param(pat))
+                        {
+                            eq_mut.body = rewrite_csr_probes(&probes, &csr_specs, &eq_mut.body);
+                        }
+                        if !ext_attr_names.is_empty() {
+                            rewrite_ext_attr_refs_in_eq(
+                                sc,
+                                &ext_attr_names,
+                                eq_mut,
+                                &mut used_ext_attrs,
+                            );
+                        }
+                    }
+                }
+                Decl::Instance(inst) if !ext_attr_names.is_empty() => {
+                    for eq in &mut inst.methods {
+                        rewrite_ext_attr_refs_in_eq(
+                            sc,
+                            &ext_attr_names,
+                            eq,
+                            &mut used_ext_attrs,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !used_ext_attrs.is_empty() {
+            for k in &non_empty_imported_keys {
+                if used_ext_attrs.contains(k) {
+                    if let (Some(local_name), Some(ro_rhs)) =
+                        (ext_attr_names.get(k), rodata_map.get(k))
+                    {
+                        let sp = m.span;
+                        let payload_ty = match k.as_str() {
+                            "mem/heap/heap-promote" => {
+                                Type::Con(mk_con_path("__cinch_rel_heap/LintLevel", sp), sp)
+                            }
+                            "mem/heap/no-alloc"
+                            | "mem/heap/in-place"
+                            | "mem/heap/allow-alloc"
+                            | "mem/heap/global-heap" => Type::Con(mk_con_path("Unit", sp), sp),
+                            _ => attr_defs
+                                .iter()
+                                .find(|a| &a.key == k)
+                                .and_then(|a| a.payload_ty.clone())
+                                .unwrap_or_else(|| Type::Con(mk_con_path("Unit", sp), sp)),
+                        };
+                        let attached_ty = Type::App(
+                            Box::new(Type::Con(mk_con_path("__cinch_rel_a/Attached", sp), sp)),
+                            Box::new(payload_ty),
+                            sp,
+                        );
+                        let tbl_closed = Type::App(
+                            Box::new(Type::Con(mk_con_path("__cinch_rel_t/Table", sp), sp)),
+                            Box::new(Type::Con(mk_con_path("__cinch_rel_t/Closed", sp), sp)),
+                            sp,
+                        );
+                        let sig_ty = Type::App(Box::new(tbl_closed), Box::new(attached_ty), sp);
+                        m.decls.push(Decl::ValueSig {
+                            name: Name::new(local_name, sp),
+                            modifier: None,
+                            ty: sig_ty,
+                            span: sp,
+                        });
+                        m.decls.push(Decl::Equation {
+                            modifier: None,
+                            eq: Arc::new(Equation {
+                                attrs: Vec::new(),
+                                name: Name::new(local_name, sp),
+                                pats: Vec::new(),
+                                guard: None,
+                                body: ro_rhs.clone(),
+                                locals: Vec::new(),
+                                span: sp,
+                            }),
+                        });
+                    }
                 }
             }
         }

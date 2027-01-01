@@ -598,14 +598,24 @@ pub fn stats() -> Stats {
 
 /// Whether a published job would be taken at once: more participants
 /// look for work than jobs wait.
+///
+/// Always returns `false` while an [`crate::escape::EscapeFrame`] prompt is
+/// active (`try-with-heap` / arena escape) so an OOM `longjmp` never orphans
+/// parallel worker threads or frees bump chunks out from under them.
 #[inline]
 fn wants_work() -> bool {
+    if crate::escape::escape_frame_active() {
+        return false;
+    }
     POOL.idle.load(Relaxed) > POOL.queued.load(Relaxed)
 }
 
 /// The calling thread's participant when the budget allows parallel work,
 /// with the workers started; `None` means run sequentially.
 fn parallel_participant() -> Option<&'static Participant> {
+    if crate::escape::escape_frame_active() {
+        return None;
+    }
     let n = budget();
     if n <= 1 {
         return None;
@@ -1184,6 +1194,7 @@ impl RangeCtx {
                 rc::cinch_mark_mt(self.f);
                 rc::mark_mt_array(self.input);
                 crate::arena::mark_mt_all_active();
+                crate::allocator::mark_mt_all_active();
             }
             self.marked.store(true, Relaxed);
         }
@@ -1226,7 +1237,7 @@ unsafe fn run_range(me: &'static Participant, ctx: &RangeCtx, lo: usize, hi: usi
     let short = len <= 2 * workers;
     // Eager balanced top-level fan-out: publish chunks for all other workers
     // before running item `0`, then wake them simultaneously via `wake_many`.
-    if lo == 0 && hi - lo >= 2 && workers > 1 {
+    if !crate::escape::escape_frame_active() && lo == 0 && hi - lo >= 2 && workers > 1 {
         let total = hi - lo;
         let target_chunks = if total >= 2 * workers {
             (2 * workers).min(MAX_SPLITS + 1)
@@ -1267,7 +1278,8 @@ unsafe fn run_range(me: &'static Participant, ctx: &RangeCtx, lo: usize, hi: usi
         LocalClosure { buf: [0; 2 + LOCAL_CLOSURE_MAX_WORDS], active: false }
     };
     while i < end {
-        if end - i >= 2
+        if !crate::escape::escape_frame_active()
+            && end - i >= 2
             && made < MAX_SPLITS
             && ((short && (lo != 0 || made != 0))
                 || SLEEPING_MASK.0.load(Relaxed) != 0
@@ -1397,6 +1409,7 @@ pub unsafe extern "C" fn cinch_par_both(f: i64, g: i64, out: i64) -> i64 {
                 unsafe {
                     rc::cinch_mark_mt(g);
                     crate::arena::mark_mt_all_active();
+                    crate::allocator::mark_mt_all_active();
                 }
             }
             let job = BothJob {
@@ -1497,4 +1510,127 @@ pub extern "C" fn cinch_par_set_workers(n: i64) -> i64 {
         p.signal();
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::{allocate_shaped, shape_field, CLOSURE_PREFIX_WORDS, KIND_CLOSURE};
+    use crate::escape::{self, EscapeFrame, STATUS_ABORT, STATUS_OK};
+
+    thread_local! {
+        static RECORDED_TID_MATCHES: Cell<usize> = const { Cell::new(0) };
+        static EXPECTED_TID: Cell<Option<std::thread::ThreadId>> = const { Cell::new(None) };
+    }
+
+    unsafe extern "C" fn add_one_and_check_tid(self_clo: i64, _argc: i64, argv: *mut i64) -> i64 {
+        let x = unsafe { *argv };
+        if EXPECTED_TID.with(|t| t.get()) == Some(std::thread::current().id()) {
+            RECORDED_TID_MATCHES.with(|c| c.set(c.get() + 1));
+        }
+        if rc::reclaiming() {
+            unsafe { rc::cinch_drop(self_clo) };
+        }
+        x + 1
+    }
+
+    unsafe extern "C" fn abort_at_five(self_clo: i64, _argc: i64, argv: *mut i64) -> i64 {
+        let x = unsafe { *argv };
+        let frame_word = unsafe { *(self_clo as usize as *const i64).add(3) };
+        if rc::reclaiming() {
+            unsafe { rc::cinch_drop(self_clo) };
+        }
+        if x == 5 {
+            unsafe { escape::cinch_escape_jump(frame_word as usize as *mut EscapeFrame, STATUS_ABORT, 555) };
+        }
+        x * 2
+    }
+
+    unsafe fn make_closure(stub: unsafe extern "C" fn(i64, i64, *mut i64) -> i64, saved: &[i64]) -> i64 {
+        let words = CLOSURE_PREFIX_WORDS as usize + saved.len();
+        let p = unsafe { allocate_shaped(words * 8, KIND_CLOSURE, shape_field(0, 0), false) }.cast::<i64>();
+        unsafe {
+            p.add(0).write(stub as *const () as usize as i64);
+            p.add(1).write(1);
+            p.add(2).write(saved.len() as i64);
+            for (i, &w) in saved.iter().enumerate() {
+                p.add(3 + i).write(w);
+            }
+        }
+        p as usize as i64
+    }
+
+    unsafe extern "C" fn run_par_map_in_escape(_frame: *mut EscapeFrame, ctx_ptr: i64) -> i64 {
+        assert!(escape::escape_frame_active());
+        assert!(!wants_work(), "wants_work() must be false while EscapeFrame is active");
+        let (f, arr) = unsafe { *(ctx_ptr as usize as *const (i64, i64)) };
+        unsafe { cinch_par_map_array(f, arr, crate::block::SCAN_RAW as i64) }
+    }
+
+    unsafe extern "C" fn run_par_map_abort_in_escape(frame: *mut EscapeFrame, arr: i64) -> i64 {
+        assert!(escape::escape_frame_active());
+        assert!(!wants_work());
+        let f = unsafe { make_closure(abort_at_five, &[frame as usize as i64]) };
+        let out = unsafe { cinch_par_map_array(f, arr, crate::block::SCAN_RAW as i64) };
+        unsafe { rc::cinch_drop(f) };
+        out
+    }
+
+    #[test]
+    fn par_map_under_escape_frame_runs_sequentially_without_orphaning_workers() {
+        let _heavy = crate::heap::TEST_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_workers = budget();
+        cinch_par_set_workers(4);
+        // Ensure workers are spawned and idle so `wants_work()` would be true outside EscapeFrame.
+        let _ = parallel_participant();
+
+        const N: i64 = 64;
+        let arr = unsafe { arrays::array(N, crate::block::SCAN_RAW as i64) };
+        for i in 0..N {
+            unsafe { arrays::write(arr, i, i) };
+        }
+        let f = unsafe { make_closure(add_one_and_check_tid, &[]) };
+
+        EXPECTED_TID.with(|t| t.set(Some(std::thread::current().id())));
+        RECORDED_TID_MATCHES.with(|c| c.set(0));
+        let published_before = stats().published;
+
+        let ctx = (f, arr);
+        let mut frame = EscapeFrame::zeroed();
+        let status = unsafe {
+            escape::cinch_escape_call(&raw mut frame, run_par_map_in_escape, (&raw const ctx) as usize as i64)
+        };
+        assert_eq!(status, STATUS_OK);
+        assert!(!escape::escape_frame_active());
+        assert_eq!(
+            stats().published,
+            published_before,
+            "parMap inside EscapeFrame must publish zero parallel jobs"
+        );
+        assert_eq!(
+            RECORDED_TID_MATCHES.with(|c| c.get()),
+            N as usize,
+            "every parMap element inside EscapeFrame must execute on the calling thread"
+        );
+        let out = frame.payload;
+        for i in 0..N {
+            assert_eq!(unsafe { arrays::read(out, i) }, i + 1);
+        }
+        unsafe {
+            rc::cinch_drop(out);
+            rc::cinch_drop(f);
+        }
+
+        // Also verify an OOM/abort escape jump during parMap returns cleanly with no orphaned workers.
+        let mut abort_frame = EscapeFrame::zeroed();
+        let abort_status = unsafe {
+            escape::cinch_escape_call(&raw mut abort_frame, run_par_map_abort_in_escape, arr)
+        };
+        assert_eq!(abort_status, STATUS_ABORT);
+        assert_eq!(abort_frame.payload, 555);
+        assert!(!escape::escape_frame_active());
+
+        unsafe { rc::cinch_drop(arr) };
+        cinch_par_set_workers(prev_workers as i64);
+    }
 }

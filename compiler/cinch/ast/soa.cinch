@@ -11,7 +11,7 @@
 
 import cinch/binary as binary
 import cinch/ast (
-  EAlt, EAltsEnd, EAnn, EApp, EArg, EArgsEnd, EBin, ECase, ECon, EIf, ELam, ELet, ELitChar,
+  EAlt, EAltsEnd, EAnn, EApp, EArg, EArgsEnd, EAttr, EBin, ECase, ECon, EIf, ELam, ELet, ELitChar,
   ELitFloat, ELitInt, ELitBytes, ELitStr, ENeg, EProject, ETuple, EUnit, EVar, Expr, PAnn, PArg, PArgsEnd, PAs,
   PCon, PLitChar, PLitInt, PLitStr, PLitSym, PTuple, PVar, PWild, Pat, TApp, TArg, TArgsEnd,
   TForall, TFun, TFunEff, TIndex, TIndexLambda, TInfix, TName, TNegate, TProj, TRefined, TRow,
@@ -421,6 +421,7 @@ ast-flatten-expr a expr = case expr of
       (a1, bid) = ast-flatten-expr a base
       (a2, sid) = ast-intern a1 field
     in ast-push-node a2 ast-tag-eproj 0 1 0 sp (node-id-raw bid) (sym-id-raw sid)
+  EAttr _ _ inner -> ast-flatten-expr a inner
   other ->
     ast-push-node a ast-tag-other 2 0 0 (expr-span other) 0 0
 

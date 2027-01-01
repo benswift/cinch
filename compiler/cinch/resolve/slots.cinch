@@ -226,6 +226,7 @@ term st expr = case expr of
   EHandler s ty body -> case walk [] st ty of (next, value) -> one next (EHandler s value) body
   EWithRepr s ty name body -> case walk [] st ty of (next, value) -> one next (EWithRepr s value name) body
   EForget s ty body -> case walk [] st ty of (next, value) -> one next (EForget s value) body
+  EAttr s attr body -> one st (EAttr s attr) body
   EIf s test yes no -> case term st test of (next, t) -> two next (EIf s t) yes no
   ERecordInit s fields (Some value) rest -> case term st value of
     (next, v) -> one next (ERecordInit s fields (Some v)) rest

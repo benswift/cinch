@@ -1105,6 +1105,7 @@ source-argument-origin argument locals ctors = case argument of
   EVar sp name -> source-origin name locals
   EAnn sp body ty -> source-argument-origin body locals ctors
   EForget sp ty body -> source-argument-origin body locals ctors
+  EAttr _ _ body -> source-argument-origin body locals ctors
   ECon sp name args -> source-ctor-match name (source-expr-args-list args) ctors
   EBin sp op h t -> if op == ":" then source-ctor-match ":" [h, t] ctors else []
   EApp _ _ _ -> case source-unwind-app argument [] of
@@ -1141,6 +1142,7 @@ source-scrut-slot expr locals ctors slots = case expr of
   EVar _ name -> lookup name slots
   EAnn _ inner _ -> source-scrut-slot inner locals ctors slots
   EForget _ _ inner -> source-scrut-slot inner locals ctors slots
+  EAttr _ _ inner -> source-scrut-slot inner locals ctors slots
   _ -> None
 
 source-remember-slot-fields: Pat -> list/List (list/List (Nat, Bool)) -> list/List (String, list/List (Nat, Bool)) -> list/List (String, list/List (Nat, Bool))
@@ -1279,6 +1281,7 @@ source-collect-term callees self-idx src-arity locals ctors slots term = case te
   ENeg sp inner -> source-collect-term callees self-idx src-arity locals ctors slots inner
   EAnn sp body ty -> source-collect-term callees self-idx src-arity locals ctors slots body
   EForget sp ty body -> source-collect-term callees self-idx src-arity locals ctors slots body
+  EAttr _ _ body -> source-collect-term callees self-idx src-arity locals ctors slots body
   ECon sp cname args -> source-collect-term callees self-idx src-arity locals ctors slots args
   EList sp fields -> source-collect-term callees self-idx src-arity locals ctors slots fields
   ETuple sp fields -> source-collect-term callees self-idx src-arity locals ctors slots fields

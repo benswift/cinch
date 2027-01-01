@@ -11,6 +11,7 @@
 
 import data/bool
 import data/machine
+import mem/heap (no-alloc)
 
 export state-empty, state-armed, state-woken
 export waker-arm, waker-should-park, waker-wake-next, waker-wake-should-notify

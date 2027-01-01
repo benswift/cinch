@@ -231,6 +231,7 @@ expr-children e = case e of
   EArgumentScope s body -> [body]
   EMacroCall s n toks -> []
   EForget s t body -> [body]
+  EAttr s _ body -> [body]
   EUnmodeled s t -> []
 
 exprs-of-arg: Expr -> List Expr
@@ -308,6 +309,7 @@ expr-kind e = case e of
   EArgumentScope _ _ -> "expr-arg-scope"
   EMacroCall _ _ _ -> "expr-macro-call"
   EForget _ _ _ -> "expr-forget"
+  EAttr _ _ _ -> "expr-attr"
   EUnmodeled _ _ -> "expr-unmodeled"
 
 expr-name: Expr -> String

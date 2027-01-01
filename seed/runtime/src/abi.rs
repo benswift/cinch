@@ -192,6 +192,114 @@ pub(crate) fn box_bytes_copy_slice(slice: &[u8]) -> i64 {
     word
 }
 
+/// Allocate a single-block inline `KIND_BYTES` with payload pointer `data`
+/// aligned to `align.max(8)` and physical grant tail padded to `align` (for DMA
+/// cache-line isolation). When `target` is `Some(alloc)`, allocates directly in
+/// `alloc` (`null` = root depth 0); when `fallible` is true, returns `0` on OOM
+/// or invalid alignment instead of exiting `Exhausted`.
+pub(crate) fn box_bytes_inline_aligned(
+    target: Option<*mut crate::allocator::ScopedAllocator>,
+    len: usize,
+    align: usize,
+    zeroed: bool,
+    fallible: bool,
+) -> i64 {
+    if i64::try_from(len).is_err() {
+        if fallible {
+            return 0;
+        }
+        crate::heap::request_too_large(len);
+    }
+    let align = align.max(8);
+    if !align.is_power_of_two() {
+        if fallible {
+            return 0;
+        }
+        raise(Error::OutOfBounds);
+    }
+    let hdr_bytes = std::mem::size_of::<crate::bytes::Bytes>();
+    let (payload, req_align) = if align <= 8 {
+        let Some(n) = hdr_bytes.checked_add(len) else {
+            if fallible {
+                return 0;
+            }
+            crate::heap::request_too_large(len);
+        };
+        (n, 8usize)
+    } else {
+        // Tail-pad the physical grant to `align` for DMA cache-line isolation,
+        // and reserve `hdr_bytes + align` head room so `data` lands on an
+        // `align` boundary strictly after `BytesPayload` regardless of prefix.
+        let padded_len = if len == 0 {
+            align
+        } else {
+            match len.checked_next_multiple_of(align) {
+                Some(n) => n,
+                None => {
+                    if fallible {
+                        return 0;
+                    }
+                    crate::heap::request_too_large(len);
+                }
+            }
+        };
+        let Some(n) = hdr_bytes
+            .checked_add(align)
+            .and_then(|h| h.checked_add(padded_len))
+        else {
+            if fallible {
+                return 0;
+            }
+            crate::heap::request_too_large(len);
+        };
+        (n, align)
+    };
+
+    let p = if fallible {
+        unsafe {
+            crate::block::try_allocate_aligned_in(
+                target,
+                payload,
+                req_align,
+                crate::block::KIND_BYTES,
+                crate::block::RC_FRESH,
+                zeroed,
+            )
+        }
+    } else if req_align > 8 || target.is_some() {
+        unsafe {
+            crate::block::allocate_aligned_in(
+                target,
+                payload,
+                req_align,
+                crate::block::KIND_BYTES,
+                crate::block::RC_FRESH,
+                zeroed,
+            )
+        }
+    } else {
+        return box_bytes_inline(len, zeroed);
+    };
+    if p.is_null() {
+        return 0;
+    }
+    let data = if len == 0 && req_align <= 8 {
+        std::ptr::NonNull::<u8>::dangling().as_ptr()
+    } else if req_align <= 8 {
+        unsafe { p.add(hdr_bytes) }
+    } else {
+        let p_addr = crate::sys::untag_addr(p as usize);
+        let aligned_addr = (p_addr + hdr_bytes).next_multiple_of(req_align);
+        let delta = aligned_addr - p_addr;
+        p.wrapping_add(delta)
+    };
+    unsafe {
+        p.cast::<crate::bytes::Bytes>()
+            .write(crate::bytes::Bytes::from_raw_parts(len as i64, data));
+    }
+    p as usize as i64
+}
+
 /// Map a verified file extent as an owned read-only `Bytes` word.
 /// A negative error signals an unavailable mapping. The descriptor remains
 /// open at its original position so the compiler can read through it.
@@ -1340,16 +1448,87 @@ pub unsafe extern "C" fn cinch_bytes_ensure_unique(b: i64) -> i64 {
         return b;
     }
     let src = unsafe { as_bytes(b) };
-    let n = src.len();
-    let fresh = match crate::bytes::Bytes::new(n) {
-        Ok(buf) => buf,
-        Err(e) => raise(e),
-    };
-    if n > 0 {
-        unsafe { std::ptr::copy_nonoverlapping(src.data, fresh.data, n as usize) };
-    }
-    let out = box_bytes(fresh);
+    let out = box_bytes_copy_slice(src.as_slice());
     unsafe { crate::rc::cinch_drop(b) };
+    out
+}
+
+/// Allocate a zeroed `KIND_BYTES` buffer of `len` bytes whose payload `data`
+/// pointer is aligned to `align.max(8)` AND whose physical grant tail is padded
+/// to `align` for DMA cache-line isolation (`bytes/new-aligned`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_bytes_new_aligned(len: usize, align: usize) -> i64 {
+    box_bytes_inline_aligned(None, len, align, true, false)
+}
+
+/// Fallible zeroed `KIND_BYTES` allocation (`bytes/try-new`): returns `0` on
+/// OOM instead of exiting `Exhausted` or longjmping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_bytes_try_new(len: usize) -> i64 {
+    box_bytes_inline_aligned(None, len, 8, true, true)
+}
+
+/// Fallible aligned zeroed `KIND_BYTES` allocation (`bytes/try-new-aligned`):
+/// returns `0` on OOM or invalid alignment instead of exiting `Exhausted`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_bytes_try_new_aligned(len: usize, align: usize) -> i64 {
+    box_bytes_inline_aligned(None, len, align, true, true)
+}
+
+/// Grow/resize a `Bytes` buffer to `new_cap` bytes, shifting existing contents
+/// to byte offset `shift` (0 for append, > 0 for prepend headroom).
+///
+/// **Ownership:** Consumes `old_bytes` and returns an owned `KIND_BYTES` word.
+/// Preserves `old_bytes`'s birth allocator `owner` and extends in place in $O(1)$
+/// at the tip of `Bump`/`Fixed`/`TLSF`/`Slab`/`Raw` when uniquely owned (`RC_FRESH`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_bytes_grow(old_bytes: i64, new_cap: usize, shift: usize) -> i64 {
+    let p = old_bytes as usize as *mut u8;
+    let hdr = unsafe { crate::block::read_header(p) };
+    let k = crate::block::kind(hdr);
+    let old_b = unsafe { as_bytes(old_bytes) };
+    let old_len = old_b.len() as usize;
+    let old_data = old_b.data_ptr();
+    let inline_ptr = unsafe { p.add(std::mem::size_of::<crate::bytes::Bytes>()) };
+    let is_plain_inline = k == crate::block::KIND_BYTES
+        && (old_len == 0
+            || crate::sys::untag_addr(old_data as usize)
+                == crate::sys::untag_addr(inline_ptr as usize));
+
+    if is_plain_inline && crate::block::rc(hdr) == crate::block::RC_FRESH {
+        if new_cap == old_len && shift == 0 {
+            return old_bytes;
+        }
+        if new_cap > old_len && unsafe { crate::allocator::try_resize_bytes_in_place(old_bytes, new_cap) }
+        {
+            let data = unsafe { p.add(std::mem::size_of::<crate::bytes::Bytes>()) };
+            if old_len > 0 && shift > 0 {
+                let copy_n = old_len.min(new_cap.saturating_sub(shift));
+                if copy_n > 0 {
+                    unsafe { std::ptr::copy(data, data.add(shift), copy_n) };
+                }
+            }
+            unsafe {
+                p.cast::<crate::bytes::Bytes>()
+                    .write(crate::bytes::Bytes::from_raw_parts(new_cap as i64, data));
+            }
+            return old_bytes;
+        }
+    }
+
+    // Slow path: allocate in `old_bytes`'s birth allocator (or root if read-only/static).
+    let birth_owner = if k == crate::block::KIND_BYTES {
+        unsafe { crate::allocator::owner_of_block(p) }
+    } else {
+        std::ptr::null_mut()
+    };
+    let out = box_bytes_inline_aligned(Some(birth_owner), new_cap, 8, false, false);
+    let copy_n = old_len.min(new_cap.saturating_sub(shift));
+    if copy_n > 0 {
+        let out_data = unsafe { as_bytes(out) }.data_ptr();
+        unsafe { std::ptr::copy_nonoverlapping(old_data, out_data.add(shift), copy_n) };
+    }
+    unsafe { crate::rc::cinch_drop(old_bytes) };
     out
 }
 

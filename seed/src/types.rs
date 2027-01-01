@@ -5118,9 +5118,53 @@ impl Ty {
         }
     }
 
+    /// Construct `In r a` (destination-typed allocation in region `r`).
+    pub fn in_region(region: impl Into<Interned>, inner: Ty) -> Ty {
+        Ty::Adt("In".into(), vec![Ty::Region(region.into()), inner])
+    }
+
+    /// Destructure `In r a` into `(r, a)`.
+    pub fn in_region_parts(&self) -> Option<(&Interned, &Ty)> {
+        match self {
+            Ty::Adt(name, args) if name.as_str() == "In" && args.len() == 2 => {
+                if let Ty::Region(r) = &args[0] {
+                    Some((r, &args[1]))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Strip any outer `In r` wrappers to obtain the carrier type.
+    pub fn strip_in(&self) -> &Ty {
+        match self.in_region_parts() {
+            Some((_, inner)) => inner.strip_in(),
+            None => self,
+        }
+    }
+
+    /// If `self` is canonical `mem/heap.Handle r`, return `Some(r)`.
+    pub fn handle_region(&self) -> Option<&Interned> {
+        match self {
+            Ty::Adt(name, args) if name.as_str() == "mem/heap.Handle" && args.len() == 1 => {
+                if let Ty::Region(r) = &args[0] {
+                    Some(r)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     #[crate::grows_stack]
     pub(crate) fn collect_regions(&self, out: &mut Vec<Interned>) {
         fn push_region(out: &mut Vec<Interned>, r: Interned) {
+            if r.as_str() == "Global" {
+                return;
+            }
             if !out.contains(&r) {
                 out.push(r);
             }
@@ -6263,7 +6307,7 @@ pub fn collect_row_names(t: &Ty, rows: &mut Vec<String>, regions: &mut Vec<Strin
             }
         }
         Ty::Region(r) => {
-            if !regions.iter().any(|present| present.as_str() == r.as_str()) {
+            if r.as_str() != "Global" && !regions.iter().any(|present| present.as_str() == r.as_str()) {
                 regions.push(r.to_string());
             }
         }

@@ -1394,9 +1394,17 @@ core-effects term = case term of
   CPolyElim s ty value args -> core-effects value
   CQualIntro s ty givens body -> URow UEnd
   CQualElim s ty value evidence -> core-effects value
-  CPrimitive s ty name args -> if name == "using-consumed" then
+  CPrimitive s ty name args -> if name == "using-consumed" || name == "allow-alloc" then
     (case args of
       CArgument at body (CArgumentsEnd end) -> core-effects body
+      other -> UError)
+    else if name == "heap-ctor-in" || name == "heap-promote-in" then
+    (case args of
+      CArgument at hd (CArgument bt body (CArgumentsEnd end)) -> union-effects (core-effects hd) (core-effects body)
+      other -> UError)
+    else if name == "heap-global-handle" then
+    (case args of
+      CArgumentsEnd end -> URow UEnd
       other -> UError)
     else if name == "using-cleanup" || name == "using-unwind" then
     (case args of

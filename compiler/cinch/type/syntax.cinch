@@ -55,8 +55,9 @@ export ArrowUsage, BufferLength, Cell (..), CellStore (..), Eq_ArrowUsage, Eq_In
   core-list-type, diagnostic-type-application, distinct-former-ids, effect-head, empty-cells,
   escapes, extract-promoted-list, find-cell, find-cell-solution, float-literal-bits,
   float-literal-format, former-kind, former-scope, former-spine, former-substitution,
-  former-witnesses, has-forall, has-refine-former-head, index-measure-name, index-of-type,
-  index-promotable-carrier, index-result-carrier, integer-bounds, integer-carrier, nonzero-decimal,
+  former-witnesses, handle-type-parts, has-forall, has-refine-former-head, in-type, in-type-parts,
+  index-measure-name, index-of-type, index-promotable-carrier, index-result-carrier, integer-bounds,
+  integer-carrier, is-handle-name, nonzero-decimal, strip-in-type,
   integer-literal-valid, integer-decimal-valid, number-decimal-valid, is-promoted-fn-head,
   is-promoted-value-type, joined-row-tails, kind-escapes, kind-free-bound, kind-is-ground,
   kind-tree, largest-id, later-kind, lower-cell-level, map-uquals, mapped, math-index,
@@ -1282,6 +1283,28 @@ natural-subtraction-defined carrier a b = index-equal a b ||
 -- take the same `value-carrier` step the old definition did.
 borrow-constructor-kind: Kind
 borrow-constructor-kind = KFun KRegion (KFun KType KType)
+in-type-parts: UType -> Option (UType, UType)
+in-type-parts ty = case ty of
+  UApp (UApp (UCon name (KFun KRegion (KFun KType KType))) region) carrier | same-tag name "In" ->
+    Some (region, carrier)
+  other -> None
+in-type: UType -> UType -> UType
+in-type region carrier = UApp (UApp (UCon "In" borrow-constructor-kind) region) carrier
+#[diverges]
+strip-in-type: UType -> UType
+strip-in-type ty = case in-type-parts ty of
+  Some (_, carrier) -> strip-in-type carrier
+  None -> ty
+is-handle-name: String -> Bool
+is-handle-name name =
+  same-tag name "m.mem$2fheap.Handle"
+    || same-tag name "i.mem$2fheap$2eHandle"
+    || same-tag name "o.mem$2fheap.Handle"
+    || same-tag name "mem/heap.Handle"
+handle-type-parts: UType -> Option UType
+handle-type-parts ty = case ty of
+  UApp (UCon name (KFun KRegion KType)) region | is-handle-name name -> Some region
+  other -> None
 promotable-carrier: UType -> Bool
 promotable-carrier carrier = case integer-domain carrier of
   DomainInt -> False

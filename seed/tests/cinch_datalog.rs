@@ -88,6 +88,7 @@ fn triangles_and_bancilhon_multi_premise_seminaive() {
 fn zero_keyword_typed_attributes_and_module_scoping() {
     assert_runs_zero("typed_attributes");
     assert_runs_zero("scoped_module_attributes");
+    assert_runs_zero("space_applied_user_attrs");
     assert_refused_with("attr_wrong_target_refused", "audit");
     assert_refused_with("attr_bad_payload_refused", "Int");
 }

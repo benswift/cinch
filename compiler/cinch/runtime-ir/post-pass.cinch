@@ -265,7 +265,7 @@ index-function-hints: list/List Decl -> Option (HashMap String FunctionHints) ->
 index-function-hints ds hints = case ds of
   [] -> hints
   (DInlineHint sp name (Ok hint)) : rest ->
-    if hint == "simp" || hint == "rewrite" || hint == "query" || hint == "no-alloc" || hint == "no-raw-ptr" || hint == "byval" || hint == "sret" || hint == "trust-contract" || hint == "diverges" || string-starts-with "typed-attr:" hint || string-starts-with "trust-contract:" hint || string-starts-with "decreases:" hint || string-starts-with "recurrence:" hint || string-starts-with "allow:" hint || string-starts-with "deny:" hint || string-starts-with "role:" hint || string-starts-with "alloc=" hint || string-starts-with "global-allocator=" hint || string-starts-with "specialize=" hint then index-function-hints rest hints
+    if hint == "simp" || hint == "rewrite" || hint == "query" || hint == "no-alloc" || hint == "in-place" || hint == "global-heap" || hint == "no-raw-ptr" || hint == "byval" || hint == "sret" || hint == "trust-contract" || hint == "diverges" || string-starts-with "typed-attr:" hint || string-starts-with "trust-contract:" hint || string-starts-with "decreases:" hint || string-starts-with "recurrence:" hint || string-starts-with "allow:" hint || string-starts-with "deny:" hint || string-starts-with "warn:" hint || string-starts-with "role:" hint || string-starts-with "specialize=" hint then index-function-hints rest hints
     else let table = (case hints of Some entries -> entries; None -> hash-map/empty) in (case lookup-hints name table of
       FunctionHints inline cold loop mv -> let updated = if hint == "cold" then FunctionHints inline True loop mv else if hint == "multiversion" then FunctionHints inline cold loop True else FunctionHints hint cold loop mv in
         index-function-hints rest (Some (hash-map/insert name updated table)))
@@ -1145,30 +1145,8 @@ par-declarations prefix = cat
    "declare i64 ", prefix, "par_set_workers(i64)\n"]
 par-preamble: ProgramInfo -> list/List CoreDefinition -> String
 par-preamble info _definitions = if program-uses-par info then par-declarations (par-prefix info) else ""
-rt-parse-nat-chars: list/List Char -> Nat -> Option Nat
-rt-parse-nat-chars chars acc = case chars of
-  [] -> Some acc
-  ch : rest -> let code = code ch in
-    if code < 48 || code > 57 then None
-    else rt-parse-nat-chars rest (acc * 10 + (code - 48))
-
-rt-round-page: Nat -> Nat
-rt-round-page n =
-  let base = if n < 4096 then 4096 else n
-      rem = base % 4096
-  in if rem == 0 then base else if rem <= 4096 then base + (4096 - rem) else base
-
 rt-all-decls: list/List Module -> list/List Decl
 rt-all-decls ms = concat-map module-decls ms
-
-
-rt-mod-global-alloc: list/List Decl -> Option String
-rt-mod-global-alloc ds = case ds of
-  [] -> None
-  (DModuleProfile _ prof) : rest ->
-    if string-starts-with "global-allocator=" prof && prof /= "global-allocator=default" then Some prof
-    else rt-mod-global-alloc rest
-  other : rest -> rt-mod-global-alloc rest
 
 rt-find-global-hook: String -> list/List Decl -> Option String
 rt-find-global-hook wanted ds = case ds of
@@ -1181,73 +1159,21 @@ rt-find-def-name: String -> list/List CoreDefinition -> Option String
 rt-find-def-name wanted defs = case defs of
   [] -> None
   d : rest ->
-    let name = d.name in
-    if name == wanted || string-ends-with ("." <> wanted) name || string-ends-with ("." <> name) wanted then Some name
+    if d.name == wanted then Some (d.name)
     else rt-find-def-name wanted rest
-
-rt-main-alloc-bound: String -> list/List Decl -> Nat
-rt-main-alloc-bound main-name ds = case ds of
-  [] -> 0
-  (DInlineHint _ name (Ok h)) : rest ->
-    if name == main-name || string-ends-with ("." <> name) main-name || string-ends-with ("." <> main-name) name then
-      if h == "alloc=once" then 1
-      else if string-starts-with "alloc=bounded(" h then
-        let n = string/length h
-            inner = if n >= 15 then slice h 14 (n - 1) else ""
-        in case rt-parse-nat-chars (unpack inner) 0 of
-          Some k -> k
-          None -> rt-main-alloc-bound main-name rest
-      else rt-main-alloc-bound main-name rest
-    else rt-main-alloc-bound main-name rest
-  other : rest -> rt-main-alloc-bound main-name rest
-
-rt-find-foreign-sym: String -> list/List Decl -> Option String
-rt-find-foreign-sym wanted ds = case ds of
-  [] -> None
-  (DForeign _ dir _ c-sym name _) : rest ->
-    if dir == "import" && (name == wanted || string-ends-with ("." <> wanted) name || string-ends-with ("." <> name) wanted) then Some c-sym
-    else rt-find-foreign-sym wanted rest
-  other : rest -> rt-find-foreign-sym wanted rest
-
-rt-resolve-hook-target: String -> list/List CoreDefinition -> list/List Decl -> (String, list/List (String, list/List Nat))
-rt-resolve-hook-target raw defs ds =
-  case rt-find-def-name raw defs of
-    Some n -> (symbol n, [(n, [])])
-    None -> case rt-find-foreign-sym raw ds of
-      Some c-sym -> ("@" <> c-sym, [])
-      None -> (symbol raw, [(raw, [])])
 
 resolve-global-alloc-init: list/List Module -> list/List CoreDefinition -> String -> (String, Bool, list/List (String, list/List Nat))
 resolve-global-alloc-init mods defs main-name =
   let ds = rt-all-decls mods in
-  case (rt-find-global-hook "global-allocator=alloc" ds, rt-find-global-hook "global-allocator=free" ds) of
-    (Some alloc-raw, Some free-raw) ->
-      let (alloc-sym, alloc-root) = rt-resolve-hook-target alloc-raw defs ds in
-      let (free-sym, free-root) = rt-resolve-hook-target free-raw defs ds in
-      let (realloc-arg, realloc-root) = case rt-find-global-hook "global-allocator=realloc" ds of
-            Some r-raw ->
-              let (rsym, rroot) = rt-resolve-hook-target r-raw defs ds in
-              (cat ["ptr ", rsym], rroot)
-            None -> ("ptr null", []) in
-      let hook-roots = alloc-root <> free-root <> realloc-root in
-      (cat ["  call void @cinch_global_allocator_install(ptr ", alloc-sym, ", ptr ", free-sym, ", ", realloc-arg, ")\n"], False, hook-roots)
-    other ->
-      case rt-mod-global-alloc ds of
-        Some "global-allocator=system" ->
-          ("  call void @cinch_global_allocator_set_system()\n", False, [])
-        Some "global-allocator=pool" ->
-          let bound = rt-main-alloc-bound main-name ds
-              raw-bytes = bound * 256 + 16384
-              cap = rt-round-page (if raw-bytes < 65536 then 65536 else raw-bytes)
-          in (cat ["  call void @cinch_startup_pool_configure(i64 ", nat-to-string cap, ")\n"], True, [])
-        Some pol | string-starts-with "global-allocator=pool(" pol ->
-          let n = string/length pol in
-          let inner = if n >= 23 then slice pol 22 (n - 1) else "65536" in
-          let cap = case rt-parse-nat-chars (unpack inner) 0 of
-                Some b -> rt-round-page b
-                None -> 65536 in
-          (cat ["  call void @cinch_startup_pool_configure(i64 ", nat-to-string cap, ")\n"], True, [])
-        other -> ("", False, [])
+  case rt-find-global-hook "global-heap" ds of
+    Some raw ->
+      let def-name = case rt-find-def-name raw defs of Some n -> n; None -> raw
+          init-ir = cat [
+            "  %gh = call i64 ", symbol def-name, "()\n",
+            "  call void @cinch_heap_install_global(i64 %gh)\n",
+            "  call void @cinch_drop(i64 %gh)\n"]
+      in (init-ir, False, [(def-name, [])])
+    None -> ("", False, [])
 
 entry-parameters: list/List Quant -> Bool
 entry-parameters qs = all (\q -> erased-kind ((q: Quant).kind)) qs

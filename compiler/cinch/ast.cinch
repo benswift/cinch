@@ -527,6 +527,7 @@ data Expr
   | EArgumentScope: Span -> Expr -> Expr
   | EMacroCall: Span -> String -> list/List MacroToken -> Expr
   | EForget: Span -> TypeExpr -> Expr -> Expr
+  | EAttr: Span -> String -> Expr -> Expr
   | EUnmodeled: Span -> String -> Expr
   | ELitBytes: Span -> Array U8 -> Expr
 
@@ -594,6 +595,7 @@ expr-span e = case e of
   ECase s scrut alts -> s
   EGuarded s guard body -> s
   EForget s atoms x -> s
+  EAttr s _ _ -> s
   EAnn s x t -> s
   EForall s vs body -> s
   EUsing s bounds body -> s
@@ -1237,7 +1239,5 @@ data Program = {
 -- hint vocabulary. Each bucket is in reverse source order.
 is-safety-fact-hint: String -> Bool
 is-safety-fact-hint hint =
-  hint == "no-alloc" || hint == "alloc=in-place" || hint == "alloc=once" || hint == "alloc=no-alloc-on-ok" || hint == "no-raw-ptr"
-    || string-starts-with "alloc=potential(" hint
-    || string-starts-with "alloc=bounded(" hint
-    || string-starts-with "alloc=bounded-on-ok(" hint
+  hint == "no-alloc" || hint == "in-place" || hint == "global-heap" || hint == "no-raw-ptr"
+    || string-starts-with "typed-attr:" hint

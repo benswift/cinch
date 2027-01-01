@@ -110,8 +110,14 @@ forall-binder-names: list/List Quant -> list/List (Nat, String) -> (String, list
 forall-binder-names qs scope = case qs of
   [] -> ("", scope)
   q : rest -> let binder = argument-name (q.name) scope in
+    let piece = case q.kind of
+          KRegion -> concat-all [" (", binder, ": Region)"]
+          KRow -> concat-all [" (", binder, ": Row)"]
+          KEffect -> concat-all [" (", binder, ": Effect)"]
+          KProp -> concat-all [" (", binder, ": Prop)"]
+          other -> concat-all [" ", binder] in
     case forall-binder-names rest ((q.id, binder) : scope) of
-      (names, bound) -> (concat-all [" ", binder, names], bound)
+      (names, bound) -> (concat-all [piece, names], bound)
 argument-name: String -> list/List (Nat, String) -> String
 argument-name name scope = let fallback = fresh-name "p" (length-nat scope) in
   fresh-scoped-name (case unpack name of

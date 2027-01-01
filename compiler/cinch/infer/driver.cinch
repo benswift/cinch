@@ -123,7 +123,7 @@ export LawSampling (..), PreparedContracts (..), PreparedModule (..), PreparedUs
   check-data-closed, check-imported-instance-laws, check-law-instances, check-source-laws,
   check-source-rewrites, check-upgrade-declarations, codata-cycle-index,
   collect-instances-proof-todos, core-args-list, core-max-nat, ctor-list-has,
-  ends-with-text, parse-alloc-bounded-hint, parse-alloc-bounded-on-ok-hint,
+  ends-with-text,
   prepare-contract-usage, prepare-module-with-goals, prepared-usage-read, projected-nominals,
   source-native-proof-bounds, source-native-proof-type, unwrap-core-app
 
@@ -997,7 +997,8 @@ prepare-native-proof-module collect-goals imports label current = case current o
               (materialized, added, retired, True, errors, pool) -> case errors of
                 first : rest -> PreparedModule unkinded declarations specifications plan classes kinds (add-diagnostics errors st) refinements repr-specs
                 [] ->
-                  case prepare-module-with-goals-mode False collect-goals (source-native-proof-kind-imports imports materialized added kinds) label (materialized <> specifications) of
+                  let preserved-roots = filter (\d -> case d of DSource _ tag _ -> tag == "#native-proof-roots" || tag == "#mutation-plugin-roots"; _ -> False) retired in
+                  case prepare-module-with-goals-mode False collect-goals (source-native-proof-kind-imports imports materialized added kinds) label (preserved-roots <> materialized <> specifications) of
                     PreparedModule u2 d2 s2 p2 c2 k2 st2 r2 rs2 ->
                       let merged-rs = case rs2 of [] -> repr-specs; _ -> rs2
                           merged-st = with-active-reprs (repr-spec-implicit-pairs merged-rs) st2
@@ -1066,38 +1067,6 @@ prepare-module-with-goals-mode allow-native-proof collect-goals imports label or
 
 ends-with-text: String -> String -> Bool
 ends-with-text s suf = string-ends-with suf s
-
-parse-decimal-nat-chars: list/List Char -> Nat -> Option Nat
-parse-decimal-nat-chars chars acc = case chars of
-  [] -> Some acc
-  ch : rest -> let code = code ch in
-    if code < 48 || code > 57 then None
-    else parse-decimal-nat-chars rest (acc * 10 + (code - 48))
-
-parse-alloc-bounded-hint: String -> Option Nat
-parse-alloc-bounded-hint hint =
-  if string-starts-with "alloc=bounded(" hint then
-    let n = string/length hint in
-    if n >= 15 then
-      let inner = slice hint 14 (n - 1) in
-      if string/length inner == 0 then None
-      else parse-decimal-nat-chars (unpack inner) 0
-    else None
-  else None
-
-parse-alloc-bounded-on-ok-hint: String -> Option (String, Nat)
-parse-alloc-bounded-on-ok-hint hint =
-  if hint == "alloc=no-alloc-on-ok" then Some ("no-alloc-on-ok", 0)
-  else if string-starts-with "alloc=bounded-on-ok(" hint then
-    let n = string/length hint in
-    if n >= 21 then
-      let inner = slice hint 20 (n - 1) in
-      if string/length inner == 0 then None
-      else case parse-decimal-nat-chars (unpack inner) 0 of
-        Some cap -> Some ("bounded-on-ok(" <> inner <> ")", cap)
-        None -> None
-    else None
-  else None
 
 ctor-list-has: String -> list/List CoreConstructor -> Bool
 ctor-list-has wanted ctors = any (\c -> c.constructor-name == wanted || ends-with-text wanted ("." <> c.constructor-name)) ctors

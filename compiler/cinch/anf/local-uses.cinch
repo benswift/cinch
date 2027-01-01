@@ -2,13 +2,13 @@
 -- These depend only on the frozen slab, independent of callee summaries.
 
 import cinch/anf/slab (
-  AnfNodeId, AnfSlab, ClauseId, DefId, LocalId, ParamBinding, ParamIdx, ParamMask, anf-header-aux,
-  anf-header-tag, anf-slab-a, anf-slab-b, anf-slab-clause, anf-slab-def, anf-slab-def-count,
-  anf-slab-extra, anf-slab-header-word, anf-slab-tag, anf-tag-alt, anf-tag-app, anf-tag-ctor,
-  anf-tag-global, anf-tag-if, anf-tag-join, anf-tag-lambda, anf-tag-let, anf-tag-lit,
-  anf-tag-local, anf-tag-prim, anf-tag-region, anf-tag-switch, local-id-raw, no-local,
-  no-local-u32, param-idx-raw, param-mask-empty, param-mask-is-empty, param-mask-test,
-  unpack-def-clause-len
+  AnfNodeId, AnfSlab, ClauseId, DefId, LocalId, ParamBinding, ParamIdx, ParamMask,
+  anf-cflag-directed, anf-header-aux, anf-header-flags, anf-header-tag, anf-slab-a, anf-slab-b,
+  anf-slab-clause, anf-slab-def, anf-slab-def-count, anf-slab-extra, anf-slab-header-word,
+  anf-slab-tag, anf-tag-alt, anf-tag-app, anf-tag-ctor, anf-tag-global, anf-tag-if, anf-tag-join,
+  anf-tag-lambda, anf-tag-let, anf-tag-lit, anf-tag-local, anf-tag-prim, anf-tag-region,
+  anf-tag-switch, local-id-raw, no-local, no-local-u32, param-idx-raw, param-mask-empty,
+  param-mask-is-empty, param-mask-test, unpack-def-clause-len
 )
 import cinch/soa/index (ExtraPool, extra-get, nat-to-u64-clamped, u64-to-nat-clamped)
 import cinch/soa/storable (FrozenCol, fcol-length, fcol-raw-bytes, safe-load-u64-le)
@@ -18,9 +18,9 @@ import data/array as array
 import data/bool as bool
 import data/list (Cons, List, Nil)
 import data/machine (
-  bit-and-u64, bit-or-u64, bit-xor-u64, lt-u64, u16-to-u64, u32-to-u64, wrapping-add-u32,
-  wrapping-mul-u32, wrapping-mul-u64, wrapping-shl-u64, wrapping-sub-u32, wrapping-u64-to-i64,
-  wrapping-u64-to-u32
+  bit-and-u64, bit-and-u8, bit-or-u64, bit-xor-u64, lt-u64, u16-to-u64, u32-to-u64,
+  wrapping-add-u32, wrapping-mul-u32, wrapping-mul-u64, wrapping-shl-u64, wrapping-sub-u32,
+  wrapping-u64-to-i64, wrapping-u64-to-u32
 )
 import data/option (None, Option, Some)
 
@@ -91,7 +91,8 @@ anf-uses-local slab needle nid =
     else if tag == anf-tag-prim then
       anf-range-uses-local slab needle b (wrapping-add-u32 b ext)
     else if tag == anf-tag-ctor then
-      anf-range-uses-local slab needle a (wrapping-add-u32 a b)
+      (if bit-and-u8 (anf-header-flags hw) anf-cflag-directed /= 0 then anf-uses-local slab needle (AnfNodeId ext) else False)
+        || anf-range-uses-local slab needle a (wrapping-add-u32 a b)
     else if tag == anf-tag-region then
       if aux == 0 || aux == 5 then
         anf-uses-local slab needle (AnfNodeId a) || anf-uses-local slab needle (AnfNodeId b)
@@ -176,7 +177,8 @@ anf-local-use-count slab needle nid =
       if aux == sym-raw-tuple then
         if anf-uses-local slab needle nid then 2 else 0
       else
-        anf-range-sum-use-count slab needle a (wrapping-add-u32 a b) 0
+        let c0 = if bit-and-u8 (anf-header-flags hw) anf-cflag-directed /= 0 then anf-local-use-count slab needle (AnfNodeId ext) else 0
+        in anf-range-sum-use-count slab needle a (wrapping-add-u32 a b) c0
     else
       if anf-uses-local slab needle nid then 2 else 0
 
@@ -375,7 +377,8 @@ anf-uses-mask slab entries watched active nid =
       else if tag == anf-tag-prim then
         anf-range-uses-mask slab entries watched b (wrapping-add-u32 b ext) active 0
       else if tag == anf-tag-ctor then
-        anf-range-uses-mask slab entries watched a (wrapping-add-u32 a b) active 0
+        let u0 = if bit-and-u8 (anf-header-flags hw) anf-cflag-directed /= 0 then anf-uses-mask slab entries watched active (AnfNodeId ext) else 0
+        in anf-range-uses-mask slab entries watched a (wrapping-add-u32 a b) active u0
       else if tag == anf-tag-region then
         let u1 = anf-uses-mask slab entries watched active (AnfNodeId a)
         in if aux == 0 || aux == 5 then
@@ -467,7 +470,9 @@ anf-count-mask slab entries watched active nid =
       else if tag == anf-tag-ctor then
         if aux == sym-raw-tuple then
           let u = anf-uses-mask slab entries watched active nid in (u, u)
-        else anf-range-sum-count-mask slab entries watched a (wrapping-add-u32 a b) active (0, 0)
+        else
+          let p0 = if bit-and-u8 (anf-header-flags hw) anf-cflag-directed /= 0 then anf-count-mask slab entries watched active (AnfNodeId ext) else (0, 0)
+          in anf-range-sum-count-mask slab entries watched a (wrapping-add-u32 a b) active p0
       else
         let u = anf-uses-mask slab entries watched active nid in (u, u)
 

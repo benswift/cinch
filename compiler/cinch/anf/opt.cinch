@@ -21,14 +21,15 @@
 --      directory intervals via linear `(ColBuilder idx a) %1 -> freeze-col`.
 
 import cinch/anf/slab (
-  AnfClauseRow, AnfDefRow, AnfNodeId, AnfSlab, ClauseId, DefId, anf-alt-is-pvar, anf-gflag-foreign,
-  anf-gflag-method, anf-gflag-plain-use, anf-hflag-allocates, anf-hflag-is-ev, anf-hflag-is-spawn,
-  anf-hflag-plain-local, anf-node-id-raw, anf-slab-a, anf-slab-arity, anf-slab-aux, anf-slab-b,
-  anf-slab-clause, anf-slab-clause-count, anf-slab-def, anf-slab-def-count, anf-slab-extra,
-  anf-slab-flags, anf-slab-node-count, anf-slab-span, anf-slab-sub-start, anf-slab-tag,
-  anf-slab-type, anf-tag-alt, anf-tag-app, anf-tag-ctor, anf-tag-global, anf-tag-if, anf-tag-join,
-  anf-tag-lambda, anf-tag-let, anf-tag-lit, anf-tag-local, anf-tag-prim, anf-tag-proj,
-  anf-tag-region, anf-tag-switch, no-local-u32, unpack-def-clause-len, unpack-def-max-local
+  AnfClauseRow, AnfDefRow, AnfNodeId, AnfSlab, ClauseId, DefId, anf-alt-is-pvar, anf-cflag-directed,
+  anf-gflag-foreign, anf-gflag-method, anf-gflag-plain-use, anf-hflag-allocates, anf-hflag-is-ev,
+  anf-hflag-is-spawn, anf-hflag-plain-local, anf-node-id-raw, anf-slab-a, anf-slab-arity,
+  anf-slab-aux, anf-slab-b, anf-slab-clause, anf-slab-clause-count, anf-slab-def,
+  anf-slab-def-count, anf-slab-extra, anf-slab-flags, anf-slab-node-count, anf-slab-span,
+  anf-slab-sub-start, anf-slab-tag, anf-slab-type, anf-tag-alt, anf-tag-app, anf-tag-ctor,
+  anf-tag-global, anf-tag-if, anf-tag-join, anf-tag-lambda, anf-tag-let, anf-tag-lit,
+  anf-tag-local, anf-tag-prim, anf-tag-proj, anf-tag-region, anf-tag-switch, no-local-u32,
+  unpack-def-clause-len, unpack-def-max-local
 )
 import cinch/soa/index (ExtraPool, MkNodeHeader, NodeHeader, extra-get, extra-push-all)
 import cinch/soa/storable (
@@ -132,10 +133,11 @@ node-is-const-bool-leaf slab raw =
   let
     nid = AnfNodeId raw
     tag = anf-slab-tag slab nid
-  in if eq-u8 tag anf-tag-ctor && eq-u32 (anf-slab-b slab nid) 0 then
+    flags = anf-slab-flags slab nid
+  in if eq-u8 tag anf-tag-ctor && eq-u32 (anf-slab-b slab nid) 0 && eq-u8 (bit-and-u8 flags anf-cflag-directed) 0 then
     let aux = anf-slab-aux slab nid
     in eq-u32 aux sym-raw-true || eq-u32 aux sym-raw-false
-  else if eq-u8 tag anf-tag-global && ne-u8 (bit-and-u8 (anf-slab-flags slab nid) anf-gflag-plain-use) 0 then
+  else if eq-u8 tag anf-tag-global && ne-u8 (bit-and-u8 flags anf-gflag-plain-use) 0 then
     let a = anf-slab-a slab nid
     in eq-u32 a sym-raw-true || eq-u32 a sym-raw-false
   else False
@@ -466,12 +468,14 @@ forward-def-nodes full-mode slab syms pbids btbl cur-raw lim-raw st =
           in forward-def-nodes full-mode slab syms pbids btbl (wrapping-add-u32 cur-raw 1) lim-raw st1
         else if eq-u8 tag anf-tag-ctor then
           let
+            is-directed = ne-u8 (bit-and-u8 flags anf-cflag-directed) 0
             bv =
-              if eq-u32 b 0 && eq-u32 aux sym-raw-true then bval-true
+              if is-directed then bval-unknown
+              else if eq-u32 b 0 && eq-u32 aux sym-raw-true then bval-true
               else if eq-u32 b 0 && eq-u32 aux sym-raw-false then bval-false
               else bval-unknown
             ni =
-              if has-bad-hflag then ninfo-none
+              if has-bad-hflag || is-directed then ninfo-none
               else if eq-u32 b 0 && (eq-u32 aux sym-raw-true || eq-u32 aux sym-raw-false) then ninfo-pure-sync
               else if eq-u32 b 0 then
                 if sym-has-preamble-effect syms aux then ninfo-none else ninfo-pure
@@ -702,7 +706,8 @@ sweep-live-reverse slab remap rem live =
           else if eq-u8 tag anf-tag-prim then
             mark-extra-children-live epool remap b (wrapping-add-u32 b ext) live
           else if eq-u8 tag anf-tag-ctor then
-            if gt-u32 b 0 then mark-extra-children-live epool remap a (wrapping-add-u32 a b) live else live
+            let live-h = if ne-u8 (bit-and-u8 (anf-slab-flags slab nid) anf-cflag-directed) 0 then mark-node-live remap ext live else live in
+            if gt-u32 b 0 then mark-extra-children-live epool remap a (wrapping-add-u32 a b) live-h else live-h
           else if eq-u8 tag anf-tag-switch then
             let live-scrut = if eq-u32 aux 1 then live else mark-node-live remap a live
             in mark-extra-children-live epool remap b (wrapping-add-u32 b ext) live-scrut
@@ -815,12 +820,16 @@ compact-nodes-range slab remap subst-local live cur-raw lim-raw acc =
                   (ep1, rng) = extra-push-all epool ws
                 in (aux0, a0, rng.start, rng.len, ms, ep1)
               else if eq-u8 tag anf-tag-ctor then
-                if gt-u32 b0 0 then
+                let
+                  is-dir = ne-u8 (bit-and-u8 flags anf-cflag-directed) 0
+                  mext = if is-dir then map-new-id remap new-id ext0 else ext0
+                  base-sub = if is-dir then min-u32 out-raw (sub-of-new new-sub mext) else out-raw
+                in if gt-u32 b0 0 then
                   let
-                    (ws, ms) = remap-extra-children epool remap new-id new-sub a0 (wrapping-add-u32 a0 b0) out-raw Nil
+                    (ws, ms) = remap-extra-children epool remap new-id new-sub a0 (wrapping-add-u32 a0 b0) base-sub Nil
                     (ep1, rng) = extra-push-all epool ws
-                  in (aux0, rng.start, rng.len, ext0, ms, ep1)
-                else (aux0, a0, b0, ext0, out-raw, epool)
+                  in (aux0, rng.start, rng.len, mext, ms, ep1)
+                else (aux0, a0, b0, mext, base-sub, epool)
               else if eq-u8 tag anf-tag-switch then
                 if eq-u32 aux0 1 then
                   let

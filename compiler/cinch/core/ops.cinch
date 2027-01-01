@@ -53,8 +53,9 @@ import cinch/type/syntax (
   UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot,
   UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals,
   URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow,
-  UVia, borrow-constructor-kind, cell, index-of-type, integer-carrier, later-kind, mapped,
-  quants-list, quants-of, type-all-ids, value-carrier, value-kind
+  UVia, borrow-constructor-kind, cell, handle-type-parts, in-type, in-type-parts, index-of-type,
+  integer-carrier, later-kind, mapped, quants-list, quants-of, strip-in-type, type-all-ids,
+  value-carrier, value-kind
 )
 import data/bool as bool
 import data/hash-map (HashMap, empty)
@@ -85,7 +86,7 @@ export core-type-map-parent, core-type-map-reversed-path, core-type-map-slot,
   core-type-spine-values, decision-constant, float-bin-prop, float-expand-all,
   float-finite-from-bounds, float-flatten-conj, float-goal-derived, float-pred-prop,
   float-prop-present, freeze-type, given-metas, goals-body-facts, guard-fallthrough-writes,
-  handler-strip-evidence, is-refinement
+  handle-type-parts, handler-strip-evidence, in-type, in-type-parts, is-refinement
 export label-is-multishot-effect, list-has-float-prop, map-pattern-types, map-scheme,
   map-term-types, map-term-types-with-origin, memo-demand-type, nat-type, normalize-pattern-types,
   normalize-term-types, normalized-fallthrough-writes, number-sort, numeric-carrier-view,
@@ -94,7 +95,7 @@ export label-is-multishot-effect, list-has-float-prop, map-pattern-types, map-sc
 export rewrite-term-equal, row-has-multishot-effect, row-has-unhandled-abort-effect,
   row-has-uninhabited-effect, row-has-user-effect, scheme-concludes-prop, scheme-is-uninhabited-op,
   scope-bodies, scope-entry, scope-index-valid, scope-local, scope-region-closed, scope-remove,
-  scope-type, scope-value, scoped-branch-writes, seal-patterns, stable-index-source
+  scope-type, scope-value, scoped-branch-writes, seal-patterns, stable-index-source, strip-in-type
 export string-length-function, structural-core-actual-pairs, subst-arithmetic-checked,
   subst-proposition-checked, task-join-result, task-kind, task-parts, task-result-type, task-type,
   term-aborts-uninhabited, thunk-function-parts, total-core-has, unique, with-proof-effects,
@@ -272,7 +273,7 @@ index-core-defs defs acc = case defs of
   d : rest -> index-core-defs rest (hash-map/insert d.name d acc)
 
 ownership-type-kinds: list/List (String, Kind)
-ownership-type-kinds = [("Ref", borrow-constructor-kind), ("Mut", borrow-constructor-kind), ("Thunk", thunk-kind), ("Lazy", lazy-kind), ("Later", later-kind),
+ownership-type-kinds = [("Ref", borrow-constructor-kind), ("Mut", borrow-constructor-kind), ("In", borrow-constructor-kind), ("Thunk", thunk-kind), ("Lazy", lazy-kind), ("Later", later-kind),
   ("%1", KFun KType KType), ("%aff", KFun KType KType)]
 thunk-function-parts: UType -> Option (UType, UType)
 thunk-function-parts ty = case ty of

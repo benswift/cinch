@@ -5,18 +5,21 @@ import cinch/body-contract (
 import cinch/builtin (
   ArrayIntrinsic, ExtraConst, ExtraElement, ExtraElementBool, ExtraNone, ExtraStorage,
   IntrinsicLowering, IntrinsicParam, LowerArrayGet, LowerArrayTakeSlot, LowerColumnarGet,
-  LowerColumnarZip, LowerDirect, LowerExtra, LowerFinalizedNew, LowerFromList, LowerIdentityArg,
-  LowerKeepAlive, LowerResult, LowerRunMut, LowerSlot, LowerTensorGet, LowerTensorSet,
-  ParamNatLen, ParamUnit, ResNatFromI64, ResNonnegOption, ResNullOption, ResWord,
-  ScalarOperation, array-intrinsic, atomic-access, atomic-borrow-mask, bytes-write-intrinsic, fast-bytes-intrinsic,
-  mvar-arity, mvar-monomorphic, mvar-optional, mvar-plan, platform-intrinsic, scalar-intrinsic
+  LowerColumnarZip, LowerDirect, LowerEvDirect, LowerExtra, LowerFinalizedNew, LowerFromList,
+  LowerIdentityArg, LowerKeepAlive, LowerResult, LowerRunMut, LowerSlot, LowerSlotsTryGrow,
+  LowerTensorGet, LowerTensorSet, ParamNatLen, ParamUnit, ResNatFromI64, ResNonnegOption,
+  ResNullOption, ResWord, ScalarOperation, array-intrinsic, atomic-access, atomic-borrow-mask,
+  bytes-write-intrinsic, fast-bytes-intrinsic, mvar-arity, mvar-monomorphic, mvar-optional,
+  mvar-plan, platform-intrinsic, scalar-intrinsic
 )
 import cinch/core/ops (CoreClause, CoreDefinition, borrowed-carrier)
 import cinch/core/syntax (
-  CAlternative, CAlternativesEnd, CArgument, CArgumentsEnd, CInt, CLet, CLocal, CPConstructor,
-  CPDone, CPField, CPVar, CPrimitive, CString, CUse, CoreData, CorePattern, CoreTerm, OrdinarySlot,
-  ProductSlot, RecordSlot, TransparentData, UnpackedRecord, ValueField, core-constructor-fields,
-  core-data-constructors, core-data-layout, core-data-name, core-type, mutable-borrow
+  CAlternative, CAlternativesEnd, CArgument, CArgumentsEnd, CCast, CDischarge, CForget, CInt,
+  CLet, CLocal, CPConstructor, CPDone, CPField, CPVar, CPrimitive, CProved, CQualifiedUse,
+  CRefine, CRefineProof, CRequire, CString, CTuple, CUse, CoreData, CorePattern, CoreTerm,
+  OrdinarySlot, ProductSlot, RecordSlot, TransparentData, UnboxedData, UnpackedRecord, ValueData,
+  ValueField, core-constructor-fields, core-data-constructors, core-data-layout, core-data-name,
+  core-data-params, core-type, mutable-borrow
 )
 import cinch/document
 import cinch/elaboration (scalar-intrinsic-scheme)
@@ -25,17 +28,18 @@ import cinch/index
 import cinch/instance
 import cinch/layout (align-up, fixed-array-parts, pod-type-layout)
 import cinch/nominal (
-  global-data-core-err, global-data-core-none, global-data-core-ok, global-data-core-option,
-  global-data-core-result, global-data-core-some
+  GlobalSymbol, global-data-core-cons, global-data-core-err, global-data-core-none,
+  global-data-core-ok, global-data-core-option, global-data-core-result, global-data-core-some,
+  interface-global, source-global
 )
-import cinch/nominal (GlobalSymbol)
 import cinch/object (llvm-data-bytes, llvm-object-symbol, object-unit)
 import cinch/report
 import cinch/runtime-ir/alloc (
-  ExprHooks, allocate, allocate-typed, allocate-typed-fields, borrowed-operand, closure,
-  closure-with, demand-worker, emit-load-at, emit-store-at, eval-borrow-args, foreign-result-word,
-  inline-nat-mul, materialize-value-ptr, read-slot, request-demand, scalar-worker-shift,
-  shaped-allocation
+  ExprHooks, allocate, allocate-typed, allocate-typed-fields, allocate-typed-fields-in,
+  allocate-typed-in, borrowed-operand, closure, closure-with, concrete-ctor-descriptor,
+  demand-worker, emit-load-at, emit-store-at, eval-borrow-args, foreign-result-word,
+  inline-nat-mul, materialize-value-ptr, named-allocation, read-slot, request-demand,
+  scalar-worker-shift, shaped-allocation
 )
 import cinch/runtime-ir/bytes-escape (byte-arguments)
 import cinch/runtime-ir/array (
@@ -46,7 +50,7 @@ import cinch/runtime-ir/array (
   pattern-types, platform-arguments, platform-drops, prelude-declared-intrinsic,
   prelude-declared-use, primitive-arguments, primitive-worker-isa, result-binder-fields,
   scalar-comparison-predicate, scalar-worker-operands, scalar-worker-to-u32, slot-lower,
-  starts-with-dot-range, wrapping-word-worker
+  starts-with-dot-range, to-usize-arg, wrapping-word-worker
 )
 import cinch/runtime-ir/atomic as atomic
 import cinch/runtime-ir/cache
@@ -75,23 +79,24 @@ import cinch/runtime-ir/ownership (
   erased-constructor-call, foreign-c-parameter-types-for,
   foreign-c-result, foreign-marshal-one, inline-arithmetic, inline-body-shape, inline-nat-sub,
   request-layout, request-tuple-shape,
-  take-terms, term-types, typed-arguments, typed-call, typed-values, val-refusal,
+  take-terms, term-fields, term-types, typed-arguments, typed-call, typed-values, val-refusal,
   wide-refusal, writer-type-is-deep-unique, writer-type-is-non-nullary-unique
 )
 import cinch/runtime-ir/parallel-join (join-words)
 import cinch/runtime-ir/region-mut (lower-inline-run-mut)
 import cinch/runtime-ir/plan (
-  Writer, argument-words, arguments, array-symbol, base, bytes-writable, call, cat, constructor, data-declaration, demand-key,
-  decimal-bytes, definition-context, definition-parameters, fresh, global, global-parts, insn-parts,
-  insn2, insn3, insn4, insn5, insn6, is-val-class, is-value-type, join, line, line-label,
-  list-non-empty, named, number, program-arch, program-wasm, program-word-bits, proof-stage-arities,
-  raw-integer, record-writable-bytes, refuse, specialized-name, symbol, type-value-size-align, value-llvm, value-llvms,
-  value-parameters, wide-scalar, wide-type, word-class, worker-definition, worker-linkage,
-  worker-open, writer-program
+  Writer, active-niche-layout, argument-words, arguments, array-symbol, base, bytes-writable, call,
+  cat, constructor, data-declaration, demand-key, decimal-bytes, definition-context,
+  definition-parameters, fresh, global, global-parts, head, insn-parts, insn2, insn3, insn4, insn5,
+  insn6, is-val-class, is-value-type, join, line, line-label, list-non-empty, list-null, named,
+  number, program-arch, program-wasm, program-word-bits, proof-stage-arities, raw-integer,
+  record-writable-bytes, refuse, source-scheme-classes, specialized-name, symbol,
+  type-value-size-align, value-llvm, value-llvms, value-parameters, wide-scalar, wide-type,
+  word-class, worker-definition, worker-linkage, worker-open, writer-program
 )
 import cinch/source-emission
 import cinch/target (isa-llvm-features)
-import cinch/type (scheme-body)
+import cinch/type (scheme-body, scheme-params)
 import cinch/type/subst (borrow-type-parts, float-carrier)
 import cinch/type/syntax (KType, UApp, UCon, UType, cell, mapped)
 import data/array as data-array
@@ -168,7 +173,6 @@ array-nonneg-option: Writer -> Span -> Nat -> String -> list/List String -> (Wri
 array-nonneg-option w sp payload-class runtime arguments = case call w runtime arguments of
   (made, value) -> case compare-word made "slt" value "0" of
     (checked, invalid) -> array-option checked sp payload-class invalid "" [value]
-
 lower-direct-args: Writer -> list/List IntrinsicParam -> Nat -> (Writer, list/List String)
 lower-direct-args w params index = case params of
   [] -> (w, [])
@@ -240,10 +244,23 @@ array-lower w desc classes =
         (indexed, index) -> case compare-word indexed "slt" index "0" of
           (checked, invalid) -> array-option checked sp 1 invalid "@cinch_tensor_set" ["%arg0", index, "%arg2"]
     LowerSlot slot-op -> slot-lower w slot-op element
+    LowerSlotsTryGrow ->
+      let (w1, uty, cap) = to-usize-arg w "%arg1" in
+      case typed-call w1 "i64" "@cinch_slots_try_grow" [("i64", "%arg0"), (uty, cap)] of
+        (w2, grown) ->
+          let (w3, is-null) = fresh w2 "%v"
+              (w4, lnone) = fresh w3 "sgrnone"
+              (w5, lsome) = fresh w4 "sgrsome"
+              w6 = insn6 (insn5 w5 "  " is-null " = icmp eq i64 " grown ", 0") "  br i1 " is-null ", label %" lnone ", label %" lsome
+              w7 = insn2 (count-line False "%arg0" (line-label w6 lnone)) "  br label %" lsome
+              w8 = line-label w7 lsome
+          in case compare-word w8 "eq" grown "0" of
+            (checked, invalid) -> array-option checked sp 1 invalid "" [grown]
     LowerRunMut -> apply-one (count-line True "%arg0" w) "%arg0" "0"
     LowerFinalizedNew -> call w "@cinch_finalized_new" ["%arg1", "%arg0", if element == 0 then "0" else "1"]
     LowerKeepAlive -> (w, "0")
     LowerIdentityArg arg-idx -> (w, cat ["%arg", nat-to-string arg-idx])
+    LowerEvDirect -> unsupported w sp "heap runtime intrinsic must be lowered directly"
 
 -- Producer-consumer fusion helpers (moved from runtime-ir/ownership; private to prim).
 resolve-param-term: list/List CorePattern -> list/List CoreTerm -> CoreTerm -> Option CoreTerm
@@ -304,7 +321,6 @@ is-local-id: CoreTerm -> Nat -> Bool
 is-local-id term wanted = case term of
   CLocal sp ty id name actuals -> id == wanted
   _ -> False
-
 -- Producer-consumer fusion for packed array operations, resolving thin
 -- single-clause wrappers and imported helper functions before lowering.
 fuse-array-case: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> Option (Writer, String)
@@ -743,6 +759,25 @@ builtin-worker name w =
     else if name == "b.pollCancel" then call started "@cinch_task_poll_cancel" []
     else if name == "cinch.runtime.bytesNew" then (case allocation-length started of
       (converted, length) -> case call converted "@cinch_bytes_new" [length] of (done, result) -> (count-line False "%arg0" done, result))
+    else if name == "cinch.runtime.bytesGrow" then
+      let (w1, uty1, cap) = to-usize-arg started "%arg1"
+          (w2, uty2, shift) = to-usize-arg w1 "%arg2" in
+      typed-call w2 "i64" "@cinch_bytes_grow" [("i64", "%arg0"), (uty1, cap), (uty2, shift)]
+    else if name == "cinch.runtime.bytesNewAligned" then
+      let (w1, uty1, len-u) = to-usize-arg started "%arg0"
+          (w2, uty2, align-u) = to-usize-arg w1 "%arg1" in
+      typed-call w2 "i64" "@cinch_bytes_new_aligned" [(uty1, len-u), (uty2, align-u)]
+    else if name == "cinch.runtime.bytesTryNew" then
+      let (w1, uty, len-u) = to-usize-arg started "%arg0" in
+      case typed-call w1 "i64" "@cinch_bytes_try_new" [(uty, len-u)] of
+        (w2, res) -> case compare-word w2 "eq" res "0" of
+          (checked, invalid) -> array-option checked (Span 0 0 1 1) 1 invalid "" [res]
+    else if name == "cinch.runtime.bytesTryNewAligned" then
+      let (w1, uty1, len-u) = to-usize-arg started "%arg0"
+          (w2, uty2, align-u) = to-usize-arg w1 "%arg1" in
+      case typed-call w2 "i64" "@cinch_bytes_try_new_aligned" [(uty1, len-u), (uty2, align-u)] of
+        (w3, res) -> case compare-word w3 "eq" res "0" of
+          (checked, invalid) -> array-option checked (Span 0 0 1 1) 1 invalid "" [res]
     else if name == "cinch.runtime.natFromI64" then call started "@cinch_nat_from_i64" ["%arg0"]
     else if name == "cinch.runtime.natToI64" then (case call started "@cinch_nat_to_i64" ["%arg0"] of (done, result) -> (count-op False (UCon "Nat" KType) "%arg0" done, result))
     else if name == "cinch.runtime.bytesLen" then bytes-access-worker started "len"
@@ -1138,11 +1173,96 @@ closure-primitive hooks definitions locals w sp ty op args = case args of
             let w5 = count-op True ty field-word w4 in
             (drop-if clo-drop (core-type clo) clo-word w5, field-word)
   other -> unsupported w sp "malformed closure primitive"
+peel-directed-ctor: CoreTerm -> CoreTerm
+peel-directed-ctor tm = case tm of
+  CProved _ _ _ inner -> peel-directed-ctor inner
+  CRefine _ _ _ inner -> peel-directed-ctor inner
+  CRefineProof _ _ _ inner -> peel-directed-ctor inner
+  CForget _ _ inner -> peel-directed-ctor inner
+  CCast _ _ inner -> peel-directed-ctor inner
+  CRequire _ _ inner -> peel-directed-ctor inner
+  CDischarge _ _ _ _ inner -> peel-directed-ctor inner
+  CPrimitive _ _ "allow-alloc" (CArgument _ inner (CArgumentsEnd _)) -> peel-directed-ctor inner
+  other -> other
+
+heap-ctor-in-primitive: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> CoreTerm -> CoreTerm -> (Writer, String)
+heap-ctor-in-primitive hooks definitions locals w sp handle-term inner-raw =
+  case hooks.hook-expr definitions locals w handle-term of
+    (w1, h-word) ->
+      let inner = peel-directed-ctor inner-raw in
+      case inner of
+        CTuple tup-sp _ items ->
+          case term-fields items of
+            Some fields | bool/not (list-null fields) ->
+              let (planned, descriptor) = request-layout tup-sp fields w1 in
+              case hooks.hook-exprs definitions locals planned fields of
+                (ready, values) -> allocate-typed-fields-in ready h-word descriptor (term-types fields) values
+            _ -> hooks.hook-expr definitions locals w1 inner-raw
+        other ->
+          let cargs = arguments inner [] in
+          let is-list-cons = \cn -> cn == interface-global "data/list.:" || cn == source-global "data/list" ":" in
+          let ctor-head = case head inner of
+                CUse _ _ (GlobalSymbol cname) role actuals | role == "constructor" || is-list-cons cname ->
+                  Some (if is-list-cons cname then global-data-core-cons else cname, actuals)
+                CQualifiedUse _ _ (GlobalSymbol cname) "constructor" actuals _ -> Some (cname, actuals)
+                _ -> None in
+          case ctor-head of
+            Some (cname, actuals) | bool/not (list-null cargs) && bool/not (named (core-type inner) "Bool") && cname /= "Refl" ->
+              (case constructor cname (writer-program w1) of
+                Some (owner, tag, c) | length-nat cargs == length-nat (core-constructor-fields c) ->
+                  (case data-declaration owner (writer-program w1) of
+                    Some d ->
+                      (case source-scheme-classes (w1.context) (core-data-params d) actuals of
+                        Some classes ->
+                          (case active-niche-layout d classes of
+                            Some _ -> hooks.hook-expr definitions locals w1 inner-raw
+                            None -> case core-data-layout d of
+                              UnboxedData _ _ _ _ -> hooks.hook-expr definitions locals w1 inner-raw
+                              ValueData _ _ _ _ -> hooks.hook-expr definitions locals w1 inner-raw
+                              TransparentData _ bytes _ | bytes < 8 -> hooks.hook-expr definitions locals w1 inner-raw
+                              UnpackedRecord slots ->
+                                (case request-data sp d classes w1 of
+                                  (planned, descriptors) ->
+                                    case (flatten-unpacked-terms hooks) definitions locals planned slots cargs of
+                                      (ready, physical) -> named-allocation cname (allocate-typed-in ready h-word (data-descriptor descriptors tag) physical))
+                              _ ->
+                                (case request-data sp d classes w1 of
+                                  (planned, descriptors) ->
+                                    let desc = concrete-ctor-descriptor planned (data-descriptor descriptors tag) tag (term-types cargs) in
+                                    case hooks.hook-exprs definitions locals planned cargs of
+                                      (ready, values) -> named-allocation cname (allocate-typed-fields-in ready h-word desc (term-types cargs) values)))
+                        None -> hooks.hook-expr definitions locals w1 inner-raw)
+                    None -> hooks.hook-expr definitions locals w1 inner-raw)
+                other -> hooks.hook-expr definitions locals w1 inner-raw)
+            other -> hooks.hook-expr definitions locals w1 inner-raw
+
 primitive: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
 primitive hooks definitions locals w sp ty op args =
   if string-starts-with "val-" op then (value-primitive hooks) definitions locals w sp ty op args
   else if string-starts-with "view-proxy-" op then (view-proxy-primitive hooks) definitions locals w sp ty op args
   else if op == "#closure-is" || op == "#closure-is-fn" || op == "#closure-env" then (closure-primitive hooks) definitions locals w sp ty op args
+  else if op == "allow-alloc" then
+    (case args of CArgument _ inner (CArgumentsEnd _) -> hooks.hook-expr definitions locals w inner; other -> unsupported w sp "malformed allow-alloc primitive")
+  else if op == "heap-global-handle" then (w, "0")
+  else if op == "heap-ctor-in" then
+    (case args of
+      CArgument _ handle-term (CArgument _ inner-term (CArgumentsEnd _)) -> (heap-ctor-in-primitive hooks) definitions locals w sp handle-term inner-term
+      other -> unsupported w sp "malformed heap-ctor-in primitive")
+  else if op == "heap-promote-in" then
+    (case args of
+      CArgument _ handle-term (CArgument _ val-term (CArgumentsEnd _)) ->
+        case hooks.hook-exprs definitions locals w [handle-term, val-term] of
+          (w1, [h-word, val-word]) ->
+            let vty = core-type val-term in
+            if wide-type (w1.context) vty || is-value-type (w1.context) vty then (w1, val-word)
+            else case word-class (w1.context) vty of
+              Some 0 -> (w1, val-word)
+              Some code | code <= 2 ->
+                let (w2, uty, h-u) = to-usize-arg w1 h-word in
+                typed-call w2 "i64" "@cinch_heap_promote_in" [(uty, h-u), ("i64", val-word), ("i64", nat-to-string code)]
+              other -> (w1, val-word)
+          other -> unsupported w sp "malformed heap-promote-in primitive"
+      other -> unsupported w sp "malformed heap-promote-in primitive")
   else case args of
   -- Compiler-generated Nat counters use the ordinary checked fast
   -- paths, including boxed overflow. Predecessor is guarded by nonzero.

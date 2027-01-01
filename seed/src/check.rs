@@ -3055,6 +3055,11 @@ impl crate::repr::TypeReprs for Checker {
     }
 
     fn adt(&self, name: &str, args: &[Ty]) -> crate::repr::AdtRepr {
+        if name == "In" {
+            if let [_, inner] = args {
+                return crate::repr::AdtRepr::Base(inner.clone());
+            }
+        }
         if self.uni.is_type_family(name) {
             let reduced = self.uni.zonk(&Ty::Adt(name.into(), args.to_vec()));
             if !matches!(&reduced, Ty::Adt(n, _) if n.as_str() == name) {
@@ -5534,7 +5539,7 @@ fn former_of(name: &str) -> Option<crate::types::Former> {
 pub(crate) fn intrinsic_type_spelling(name: &str) -> bool {
     former_of(name).is_some() || matches!(name,
         "Nat" | "Int" | "Bool" | "Unit" | "Bytes" | "Symbol" | "Type" | "Prop" | "Region" | "Row"
-        | "True" | "False" | "Not" | "CVoid" | "Thunk" | "Lazy" | "Later" | "%1" | "%aff" | "Ref" | "Mut" | "RawPtr" | "Borrowed"
+        | "True" | "False" | "Not" | "CVoid" | "Thunk" | "Lazy" | "Later" | "%1" | "%aff" | "Ref" | "Mut" | "In" | "Global" | "RawPtr" | "Borrowed"
         | "Retained" | "Owned" | "Out" | "MaybeNull" | "Sing" | "Same" | "Task" | "Scope" | "Runtime")
 }
 
@@ -7324,6 +7329,11 @@ fn escape_regions(ty: &Ty, out: &mut Vec<String>) {
         }
     };
     match ty {
+        Ty::Region(r) => {
+            if r.as_str() != "Global" {
+                note(r, out);
+            }
+        }
         Ty::Ref(r, inner) | Ty::Mut(r, inner) => {
             note(r, out);
             escape_regions(inner, out);
@@ -7481,7 +7491,12 @@ fn callee_writes_opaque(core: &ECore) -> bool {
         }
         // The platform ops mutate the filesystem and the process table:
         // conservatively an opaque write.
-        ECore::Prim(crate::core::PrimOp::Platform(_) | crate::core::PrimOp::Alloc { .. }) => true,
+        ECore::Prim(
+            crate::core::PrimOp::Platform(_)
+            | crate::core::PrimOp::Heap { .. }
+            | crate::core::PrimOp::HeapCtorIn { .. }
+            | crate::core::PrimOp::HeapPromoteIn { .. },
+        ) => true,
         _ => false,
     }
 }
@@ -8906,10 +8921,17 @@ struct Checker {
     /// carrying `#![test-only]` (relational AOP proposal section 3).
     wrap_test_build: bool,
     /// P20: module-scope safety state (`#[profile "jpl"]`,
-    /// `#[deny-warnings]`, `#[global-allocator(...)]` on the module header).
+    /// `#[deny-warnings]`, `#![no-alloc]`, `#![warn/deny(heap-promote)]`).
     module_safety: HashMap<String, ModuleSafety>,
-    /// Declaration-level `#[global-allocator("alloc"|"free"|"realloc")]` hooks.
-    global_alloc_hooks: Vec<GlobalAllocHookDecl>,
+    /// Top-level `#[global-heap]` binding declaration (at most one per program).
+    global_heap_decl: Option<GlobalHeapDecl>,
+    /// Active lexical `Handle r` locals bound by `place` / `heap/in-heap` steering.
+    active_heap_handles: Vec<(crate::intern::Interned, LocalId)>,
+    /// Heap promotion sites emitted during elaboration of the current definition
+    /// (for `#[warn(heap-promote)]` / `#[deny(heap-promote)]`).
+    cur_heap_promotes: Vec<(ast::Span, String)>,
+    /// Module/decl `#[warn(...)]` lints (`(code, target)`).
+    warn_lints: HashSet<(String, Option<String>)>,
     /// P20: the verified per-definition records for the group checks.
     safety_records: Vec<SafetyRecord>,
     /// P20: satisfied assertion facts per definition, for the
@@ -9974,7 +9996,10 @@ impl Checker {
             pending_wrap_orders: Vec::new(),
             wrap_test_build: false,
             module_safety: HashMap::new(),
-            global_alloc_hooks: Vec::new(),
+            global_heap_decl: None,
+            active_heap_handles: Vec::new(),
+            cur_heap_promotes: Vec::new(),
+            warn_lints: HashSet::new(),
             safety_records: Vec::new(),
             safety_facts: HashMap::new(),
             contract_facts: HashMap::new(),
@@ -15214,6 +15239,9 @@ impl Checker {
                 return self.param_usage.get(name.as_str()).copied().unwrap_or(Mult::Many);
             }
             Ty::Via(inner, _) => return self.type_mult_walk(inner, seen, fuel, unknown),
+            Ty::Adt(name, args) if name.as_str() == "In" && args.len() == 2 => {
+                return self.type_mult_walk(&args[1], seen, fuel, unknown);
+            }
             Ty::Later { clock: None, inner } => {
                 return Mult::Aff.join_runtime(self.type_mult_walk(inner, seen, fuel, unknown));
             }
@@ -18334,6 +18362,9 @@ impl Checker {
             Ty::Adt(ref name, ref args) if name == "Sing" => {
                 args.first().is_some_and(|b| self.is_immortal_enum_ty(b))
             }
+            Ty::Adt(ref name, ref args) if name == "In" => {
+                args.get(1).is_some_and(|b| self.is_immortal_enum_ty(b))
+            }
             Ty::Adt(ref name, ref args) => {
                 let Some(kind) = self.known_type(name) else { return false };
                 if let Some(r) = kind.refine.as_ref() {
@@ -18707,6 +18738,13 @@ impl Checker {
             }
             Ty::Adt(name, args) if name.as_str() == "Sing" => {
                 if let Some(base) = args.first() {
+                    self.boxed_structural(base, scope)
+                } else {
+                    Ok(())
+                }
+            }
+            Ty::Adt(name, args) if name.as_str() == "In" => {
+                if let Some(base) = args.get(1) {
                     self.boxed_structural(base, scope)
                 } else {
                     Ok(())
@@ -19337,7 +19375,9 @@ impl Checker {
     ) -> Result<Ty> {
         if matches!(expect, Some(ParamKind::Region)) {
             let name = self.region_arg(ty, vars, "a nominal Region argument")?;
-            self.note_kind(&name, ParamKind::Region);
+            if name != "Global" {
+                self.note_kind(&name, ParamKind::Region);
+            }
             return Ok(Ty::Region(name.into()));
         }
         if matches!(expect, Some(ParamKind::Row)) {
@@ -19700,7 +19740,7 @@ impl Checker {
                 ParamKind::Type
             }
             Ty::Adt(..) if t.closure_parts().is_some() => ParamKind::Type,
-            Ty::Adt(name, _) if name == "Sing" || name == "Same" => ParamKind::Type,
+            Ty::Adt(name, _) if name == "Sing" || name == "Same" || name == "In" => ParamKind::Type,
             Ty::Adt(name, _)
                 if name.starts_with(crate::promote::PROMOTED_FN_PREFIX)
                     || name.starts_with(crate::promote::PROMOTED_FNREF_PREFIX) =>
@@ -23930,13 +23970,27 @@ impl Checker {
     }
 
     /// A region argument of a builtin applied type (`Io r`, `Scope r s`,
-    /// `Task s x a`): a `forall`-bound region variable.
+    /// `Task s x a`, `In r a`, `Handle r`): a `forall`-bound region variable or
+    /// the builtin root region `Global`.
     fn region_arg(&self, t: &ast::Type, vars: &[String], what: &str) -> Result<String> {
         let (name, span) = match t {
             ast::Type::Var(name, _) => (name.text.clone(), name.span),
-            ast::Type::Con(path, span) if path.segments.len() == 1 => (path.segments[0].text.clone(), *span),
+            ast::Type::Con(path, span) => {
+                let parts = path.parts();
+                if parts.as_slice() == ["Global"] {
+                    return Ok("Global".to_string());
+                }
+                if path.segments.len() == 1 {
+                    (path.segments[0].text.clone(), *span)
+                } else {
+                    return Err(Error::at(*span, format!("{what} must be a region variable or `Global`")));
+                }
+            }
             other => return Err(Error::at(other.span(), format!("{what} must be a region variable"))),
         };
+        if name == "Global" {
+            return Ok(name);
+        }
         if !vars.contains(&name) {
             return Err(Error::at(span, format!("unknown region variable {name}")));
         }
@@ -24202,6 +24256,20 @@ impl Checker {
                     return Err(Error::at(
                         head_span,
                         "Ref and Mut must be fully applied as `Ref r a` and `Mut r a`",
+                    ));
+                }
+                (["In"], [Arg::Ty(r), Arg::Ty(a)]) => {
+                    let region = self.region_arg(r, vars, "In's region argument")?;
+                    if region != "Global" {
+                        self.note_kind(&region, ParamKind::Region);
+                    }
+                    let inner = self.conv_type(a, vars)?;
+                    return Ok(Ty::in_region(region, inner));
+                }
+                (["In"], _) => {
+                    return Err(Error::at(
+                        head_span,
+                        "In must be fully applied as `In r a`",
                     ));
                 }
                 (["Runtime"], [Arg::Ty(r)]) => {
@@ -24651,6 +24719,13 @@ impl Checker {
                         *span,
                         "Same must be applied to two arguments (`Same a b`)",
                     )),
+                    ["In"] => Err(Error::at(
+                        *span,
+                        "In must be fully applied as `In r a`",
+                    )),
+                    ["Global"] if !vars.contains(&"Global".to_string()) => {
+                        Ok(Ty::Region("Global".into()))
+                    }
                     [name] => {
                         // A capitalized parameter name (`signature
                         // Functor F`): a type variable in a constructor's

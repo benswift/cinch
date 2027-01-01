@@ -17,7 +17,7 @@ import cinch/type/subst (borrow-type-parts, refinement-view)
 import cinch/type/syntax (
   ArrowUsage, KFun, KType, Quant, UApp, UArg, UBound, UCon, UEnd, UForall, UFun, UFunEff, UPi, UProofFun, UQual,
   URefine, URequire, URigid, USigma, UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageMany, UsageOne,
-  UsageZero, type-text
+  UsageZero, in-type-parts, type-text
 )
 import cinch/usage (UsageShape, mult-usage-key, usage-fields-for)
 import data/bool as bool
@@ -98,11 +98,13 @@ declared-nominal-mult usage name =
 
 #[diverges]
 mult-base-type: UType -> UType
-mult-base-type ty = case refinement-view (strip-via ty) of
-  URefine _ _ carrier _ -> mult-base-type carrier
-  URequire _ body -> mult-base-type body
-  UVia inner _ -> mult-base-type inner
-  other -> other
+mult-base-type ty = case in-type-parts (strip-via ty) of
+  Some (_, inner) -> mult-base-type inner
+  None -> case refinement-view (strip-via ty) of
+    URefine _ _ carrier _ -> mult-base-type carrier
+    URequire _ body -> mult-base-type body
+    UVia inner _ -> mult-base-type inner
+    other -> other
 
 #[diverges]
 mult-type-spine: UType -> list/List UType -> (UType, list/List UType)

@@ -24,7 +24,7 @@ export badge-cells, badge-trace, meta-code-lenses
 export attr-completions, attr-typo-in, edit-distance
 export call-graph-incoming, call-graph-outgoing
 export meta-lsp-diagnostics-json, meta-inlay-hints-json, meta-code-lenses-json, meta-code-lenses-with-json
-export meta-hover-json, meta-attr-completions-json
+export meta-hover-json, meta-attr-completions-json, alloc-site-inlay-label, format-alloc-site-hover-md
 export meta-prepare-call-hierarchy-json, meta-incoming-calls-json, meta-outgoing-calls-json
 
 data BadgeCell = {
@@ -510,6 +510,14 @@ meta-hover-json lines line0 =
   else case rule-step-hover-md lines line0 of
     Some md -> Some (jobj-of [("contents", jobj-of [("kind", JStr "markdown"), ("value", JStr md)])])
     None -> None
+
+-- Placement inlay label & hover markdown for `meta/alloc-sites`.
+alloc-site-inlay-label: String -> String
+alloc-site-inlay-label placement = " [" <> placement <> "]"
+
+format-alloc-site-hover-md: String -> String -> String -> String
+format-alloc-site-hover-md ctor placement detail =
+  "**Allocation placement** `[" <> placement <> "]` for `" <> ctor <> "`\n\n" <> detail
 
 find-enclosing-rule: List String -> Nat -> String
 find-enclosing-rule lines target = find-rule-up lines target 0 ""

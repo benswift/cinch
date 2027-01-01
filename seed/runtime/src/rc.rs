@@ -249,7 +249,7 @@ unsafe fn is_leaf_block(p: *const u8, h: u64) -> bool {
         let l = block::layout(h);
         !block::shape_escaped(l) && block::shape_field_mask(l) == 0
     } else if k == block::KIND_ARRAY {
-        let entry = unsafe { p.cast::<u64>().read() };
+        let entry = unsafe { p.cast::<u64>().read() } & crate::arrays::ARRAY_FORMAT_MASK;
         entry == SCAN_RAW || entry > block::SCAN_TOBJ
     } else {
         matches!(
@@ -717,7 +717,8 @@ fn atomic_rc_overflow() -> ! {
 #[inline]
 unsafe fn dup_atomic(p: *mut u8) {
     record_atomic_rc();
-    let old = unsafe { block::header_cell(p) }.fetch_sub(1, Ordering::Relaxed);
+    let hdr = unsafe { p.sub(block::HEADER_BYTES).cast::<u64>() };
+    let old = unsafe { crate::sys::atomic::fetch_sub_u64(hdr, 1, Ordering::Relaxed) };
     if block::rc(old) <= block::RC_ATOMIC_OVERFLOW {
         atomic_rc_overflow();
     }
@@ -748,7 +749,8 @@ unsafe fn drop_atomic(p: *mut u8, debug: bool) {
 #[inline]
 unsafe fn take_atomic(p: *mut u8) -> Option<u64> {
     record_atomic_rc();
-    let old = unsafe { block::header_cell(p) }.fetch_add(1, Ordering::Release);
+    let hdr = unsafe { p.sub(block::HEADER_BYTES).cast::<u64>() };
+    let old = unsafe { crate::sys::atomic::fetch_add_u64(hdr, 1, Ordering::Release) };
     if block::rc(old) != -1 {
         return None;
     }
@@ -1532,11 +1534,17 @@ unsafe fn release_graph(
         }
         if !parent.is_null() {
             // Return to the pointer-reversed parent: its cursor names the slot
-            // holding its own parent link.
+            // holding its own parent link. Restore a mortal count immediately
+            // because parking at slot `0` stores `0` (`RC_IMMORTAL`) in the
+            // count field, which would otherwise mislead `block::payload_bytes`
+            // when freeing a non-`small` (e.g. `#[global-heap]` / custom-heap)
+            // shaped block under `RC_DEBUG`.
             cur = parent;
             h = unsafe { block::read_header(cur) };
             let at = block::rc(h) as usize;
             parent = unsafe { cur.cast::<i64>().add(at).read() } as usize as *mut u8;
+            h = with_rc(h, block::RC_FRESH);
+            unsafe { block::write_header(cur, h) };
             if let Some(mut m) = unsafe { block::inline_tobj_mask(cur, h) } {
                 if forward {
                     if at + 1 < 64 {
@@ -2278,6 +2286,60 @@ pub extern "C" fn cinch_exit_check(code: i64) -> i64 {
         code
     } else {
         i64::from(crate::abi::EXIT_LEAK)
+    }
+}
+
+/// Force a `KIND_MEMO` (`delay`) cell inside the heap that owns `cell`
+/// (`owner(memo_cell)`), preventing a depth-0 memo cell forced inside a
+/// depth-1 `with-heap heap/bump` from caching a depth-1 pointer inside depth 0.
+///
+/// Mirrors the state machine of `__cinch_demand` / `@cinch.typed.memo.demand`:
+/// * `state == 0`: transitions to `1`, moves the thunk out of word 1, switches
+///   `CURRENT_ALLOC` to `owner(cell)` via [`crate::allocator::with_memo_owner`],
+///   invokes `thunk(0)`, stores the cached result (and owned word when
+///   `counted != 0` and non-immediate), transitions to `2`, and returns the
+///   value word (borrowed; caller dups if counted).
+/// * `state == 2`: returns the cached value word in word 2.
+/// * `state == 1` or corrupt: traps with [`crate::abi::cinch_blackhole`].
+///
+/// # Safety
+///
+/// `cell` must be a live `KIND_MEMO` block word (24-byte payload).
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_memo_force(cell: i64, counted: i64) -> i64 {
+    if !is_block_word(cell) {
+        crate::abi::cinch_blackhole();
+    }
+    let raw = untag_block(cell);
+    let p = raw as usize as *mut i64;
+    let state = unsafe { p.add(0).read() };
+    match state {
+        2 => unsafe { p.add(2).read() },
+        0 => {
+            let thunk = unsafe { p.add(1).read() };
+            if thunk == 0 {
+                crate::abi::cinch_blackhole();
+            }
+            unsafe {
+                p.add(0).write(1);
+                p.add(1).write(0);
+            }
+            let v = crate::allocator::with_memo_owner(p.cast::<u8>(), || unsafe {
+                crate::task::apply_closure(thunk, 0)
+            });
+            if crate::effects::cinch_ev_is_yielding() != 0 {
+                return 0;
+            }
+            let owned = if counted != 0 && (v & 1) == 0 { v } else { 0 };
+            unsafe {
+                p.add(1).write(owned);
+                p.add(2).write(v);
+                p.add(0).write(2);
+            }
+            v
+        }
+        _ => crate::abi::cinch_blackhole(),
     }
 }
 
@@ -3664,6 +3726,87 @@ mod tests {
     }
 
     #[test]
+    fn memo_force_inside_bump_heap_evaluates_in_birth_heap_without_poisoning() {
+        let _heavy = crate::heap::TEST_HEAVY.lock().unwrap_or_else(|e| e.into_inner());
+        crate::block::install_test_layouts();
+        let before = crate::heap::live_blocks();
+
+        // Thunk `(\_ -> Cons(777, Nil))`: must allocate in the memo cell's birth heap (depth 0),
+        // even when forced inside a depth-1 `heap/bump`.
+        unsafe extern "C" fn memo_thunk_apply(self_clo: i64, _argc: i64, _argv: *mut i64) -> i64 {
+            assert_eq!(
+                crate::allocator::current_depth(),
+                0,
+                "KIND_MEMO thunk must evaluate in its birth heap (depth 0), not the caller's bump heap"
+            );
+            let nil = immortal_nil();
+            let val = ctor(CONS_T, &[((777i64) << 1) | 1, nil]);
+            unsafe { cinch_drop(self_clo) };
+            val
+        }
+
+        // Thunk run inside depth-1 bump heap that forces the depth-0 memo cell.
+        unsafe extern "C" fn bump_forcer_apply(self_clo: i64, _argc: i64, _argv: *mut i64) -> i64 {
+            let cell = unsafe { *(self_clo as usize as *const i64).add(3) };
+            assert_eq!(crate::allocator::current_depth(), 1);
+            let forced = unsafe { cinch_memo_force(cell, 1) };
+            // Depth must be restored to 1 after forcing!
+            assert_eq!(crate::allocator::current_depth(), 1);
+            // Verify cached value right away.
+            let head = unsafe { *(forced as usize as *const i64) };
+            assert_eq!(head, ((777i64) << 1) | 1);
+            unsafe { cinch_drop(self_clo) };
+            head
+        }
+
+        unsafe {
+            // Allocate depth-0 KIND_MEMO cell and its thunk at depth 0.
+            let thunk = block::allocate_shaped(3 * 8, KIND_CLOSURE, block::shape_field(0, 0), false).cast::<i64>();
+            thunk.add(0).write(memo_thunk_apply as *const () as usize as i64);
+            thunk.add(1).write(1);
+            thunk.add(2).write(0);
+            let cell = crate::abi::cinch_alloc(24, i64::from(block::KIND_MEMO));
+            let cell_p = cell as usize as *mut i64;
+            cell_p.add(0).write(0); // state = unevaluated
+            cell_p.add(1).write(thunk as usize as i64);
+            cell_p.add(2).write(0);
+
+            // Force the depth-0 memo cell from inside a depth-1 bump heap.
+            let forcer = block::allocate_shaped(4 * 8, KIND_CLOSURE, block::shape_field(0, 0), false).cast::<i64>();
+            forcer.add(0).write(bump_forcer_apply as *const () as usize as i64);
+            forcer.add(1).write(1);
+            forcer.add(2).write(1);
+            forcer.add(3).write(cell);
+
+            let default_spec = crate::allocator::cinch_heap_spec_default();
+            let bump_spec = crate::allocator::cinch_heap_spec_bump_over(default_spec);
+            let r = crate::allocator::cinch_heap_with(
+                bump_spec,
+                block::SCAN_RAW as i64,
+                forcer as usize as i64,
+            );
+            assert_eq!(r, ((777i64) << 1) | 1);
+            cinch_drop(forcer as usize as i64);
+            cinch_drop(bump_spec);
+            cinch_drop(default_spec);
+
+            // Depth-1 bump heap is now torn down! Re-forcing the depth-0 memo cell
+            // must return the live depth-0 cached block with intact payload and RC_FRESH.
+            let cached = cinch_memo_force(cell, 1);
+            assert_eq!(rc_of(cached), block::RC_FRESH);
+            assert_eq!(*(cached as usize as *const i64), ((777i64) << 1) | 1);
+
+            cinch_drop(cell);
+        }
+
+        assert_eq!(
+            crate::heap::live_blocks(),
+            before,
+            "zero blocks leaked after depth-0 memo forcing inside depth-1 bump heap"
+        );
+    }
+
+    #[test]
     fn sole_owned_mt_drop_demotes_with_zero_atomic_rmw_and_handles_rc_debug() {
         crate::block::install_test_layouts();
         for rc_debug in [false, true] {
@@ -3803,5 +3946,46 @@ mod tests {
         assert_eq!(rc_of(child), 1);
         assert_eq!(freed_by(|| unsafe { cinch_drop(child) }), vec![child as usize]);
         crate::heap::FORCE_RC_DEBUG.with(|d| d.set(false));
+    }
+
+    #[test]
+    fn release_debug_slot_zero_park_restores_mortal_rc() {
+        // Regression test (#148): under `CINCH_RC_DEBUG=1` (tail-free disabled),
+        // descending into a non-leaf dying child at slot `0` parks the parent
+        // with `with_rc(h, 0)` (`0 == RC_IMMORTAL`). On return from slot `0`,
+        // `release` must restore a mortal count (`RC_FRESH`) before freeing a
+        // shaped block allocated outside `small` (e.g. `#[global-heap]` or
+        // `heap/system`), otherwise `block::payload_bytes` sees `RC_IMMORTAL`
+        // and panics.
+        unsafe extern "C" fn body_apply(self_clo: i64, _argc: i64, _argv: *mut i64) -> i64 {
+            let nil = immortal_nil();
+            let leaf = ctor(CONS_T, &[((1i64) << 1) | 1, nil]);
+            let child = ctor(CONS_O, &[leaf, nil]);
+            let parent = ctor(CONS_O, &[child, nil]);
+            let p = parent as usize as *mut u8;
+            let h = unsafe { read_header(p) };
+            // Verify `parent` is a non-`small` shaped block (same free path as `#[global-heap]`).
+            assert!(!crate::small::owns(unsafe { p.sub(block::HEADER_BYTES) }));
+            unsafe { release(p, h, true) };
+            unsafe { cinch_drop(self_clo) };
+            ((0i64) << 1) | 1
+        }
+
+        unsafe {
+            let clo = block::allocate_shaped(3 * 8, KIND_CLOSURE, block::shape_field(0, 0), false)
+                .cast::<i64>();
+            clo.add(0).write(body_apply as *const () as usize as i64);
+            clo.add(1).write(1);
+            clo.add(2).write(0);
+            let sys = crate::allocator::cinch_heap_spec_system();
+            let r = crate::allocator::cinch_heap_with(
+                sys,
+                block::SCAN_RAW as i64,
+                clo as usize as i64,
+            );
+            assert_eq!(r, ((0i64) << 1) | 1);
+            cinch_drop(clo as usize as i64);
+            cinch_drop(sys);
+        }
     }
 }

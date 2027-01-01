@@ -720,6 +720,7 @@ expr-references e = case e of
   ECase s value alts -> expr-references value <> expr-references alts
   EGuarded s guard body -> expr-references guard <> expr-references body
   EForget s atoms body -> type-references atoms <> expr-references body
+  EAttr s _ body -> expr-references body
   ETypeApp _ body ty -> expr-references body <> type-references ty
   EAnn s body ty -> expr-references body <> type-references ty
   EWith s bs body -> expr-references bs <> expr-references body

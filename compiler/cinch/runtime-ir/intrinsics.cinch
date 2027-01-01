@@ -7,7 +7,7 @@
 -- intrinsic requires no synchronized per-opcode edits here.
 
 import cinch/builtin (
-  ArrayIntrinsic, array-intrinsic, array-param-borrow-mask, array-param-classes,
+  ArrayIntrinsic, LowerEvDirect, array-intrinsic, array-param-borrow-mask, array-param-classes,
   array-param-drop-classes, atomic-borrow-mask, fast-bytes-intrinsic, mvar-arity, mvar-monomorphic,
   mvar-plan, platform-intrinsic
 )
@@ -66,7 +66,9 @@ mvar-argument-classes operation element =
 builtin-known: String -> Bool
 builtin-known name = machine-integer-builtin name || fast-bytes-builtin name || nat-arithmetic-builtin name
   || name == "b.newIO" || name == "b.ioWrite" || name == "b.ioRead" || name == "b.ioSleep" || name == "b.pollCancel"
-  || name == "cinch.runtime.bytesNew" || name == "cinch.runtime.bytesLen" || name == "cinch.runtime.bytesGet"
+  || name == "cinch.runtime.bytesNew" || name == "cinch.runtime.bytesGrow" || name == "cinch.runtime.bytesNewAligned"
+  || name == "cinch.runtime.bytesTryNew" || name == "cinch.runtime.bytesTryNewAligned"
+  || name == "cinch.runtime.bytesLen" || name == "cinch.runtime.bytesGet"
   || name == "cinch.runtime.textF64FromDecimal" || name == "cinch.runtime.textF64ToDecimal"
   || name == "cinch.runtime.slotsFoldNat" || name == "cinch.runtime.natFromI64" || name == "cinch.runtime.natToI64"
   || (case platform-intrinsic name of Some _ -> True; None -> False)
@@ -130,16 +132,18 @@ runtime-builtin-call-mask w name actuals arity =
         Some [element] | element <= 2 && bool/not (is-val-class element) && arity == mvar-arity operation -> Some []
         _ -> None
     None -> case array-intrinsic name of
-      Some desc ->
-        let class-actuals = array-class-actuals desc actuals in
-        case class-vector (w.context) class-actuals of
-          Some classes
-            | bool/not (wide-code classes)
-              && bool/not (val-code classes)
-              && length-nat classes == desc.type-param-count ->
-            if arity /= length-nat (desc.params) then None
-            else Some (array-borrow-mask desc)
-          _ -> None
+      Some desc -> case desc.lowering of
+        LowerEvDirect -> None
+        _ ->
+          let class-actuals = array-class-actuals desc actuals in
+          case class-vector (w.context) class-actuals of
+            Some classes
+              | bool/not (wide-code classes)
+                && bool/not (val-code classes)
+                && length-nat classes == desc.type-param-count ->
+              if arity /= length-nat (desc.params) then None
+              else Some (array-borrow-mask desc)
+            _ -> None
       None ->
         if builtin-known name then
           let count = length-nat (builtin-classes name) in

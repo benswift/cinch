@@ -553,6 +553,7 @@ infer-expr env e = case e of
   EArgumentScope s body -> (TyHole, fail s "unresolved macro scope reached type checking")
   EMacroCall s path tokens -> (TyHole, fail s "a macro invocation requires compile-time expansion")
   EForget s atoms x -> (TyHole, fail s "named conjunct weakening needs the refinement checker")
+  EAttr s _ x -> infer-expr env x
   EUnmodeled s text -> (TyHole, fail s (string/concat "unmodeled expression: " text))
 
 infer-tuple-fields: Environment -> list/List Expr -> (Ty, list/List Diagnostic)

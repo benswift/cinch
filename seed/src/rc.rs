@@ -556,14 +556,8 @@ fn borrow_modes(
     if let Some(main) = &program.main {
         excluded.insert(main.to_string());
     }
-    if let crate::core::GlobalAllocatorPlan::Custom { alloc_fn, free_fn, realloc_fn } =
-        &program.global_allocator
-    {
-        excluded.insert(alloc_fn.clone());
-        excluded.insert(free_fn.clone());
-        if let Some(rf) = realloc_fn {
-            excluded.insert(rf.clone());
-        }
+    if let Some(gh) = &program.global_heap {
+        excluded.insert(gh.unit.clone());
     }
     for plan in program.foreigns.values() {
         if plan.export {
@@ -735,6 +729,7 @@ fn callee_modes<'m>(modes: &'m Modes, head: &Core, args: usize) -> Option<&'m [b
     static VIEW_NEW_MODES: [bool; 2] = [false, true];
     static VIEW_IS_MODES: [bool; 2] = [true, true];
     static VIEW_CARRIER_MODES: [bool; 1] = [true];
+    static HEAP_PROMOTE_MODES: [bool; 2] = [true, false];
     match head {
         Core::Global(g, _) => modes.get(g.as_str()).map(Vec::as_slice),
         Core::Prim(crate::core::PrimOp::WordCmp { .. }) if args == 2 => Some(&WORD_CMP_MODES[..]),
@@ -742,6 +737,7 @@ fn callee_modes<'m>(modes: &'m Modes, head: &Core, args: usize) -> Option<&'m [b
         Core::Prim(crate::core::PrimOp::ViewProxyNew { .. }) if args == 2 => Some(&VIEW_NEW_MODES[..]),
         Core::Prim(crate::core::PrimOp::ViewProxyIs) if args == 2 => Some(&VIEW_IS_MODES[..]),
         Core::Prim(crate::core::PrimOp::ViewProxyCarrier { .. }) if args == 1 => Some(&VIEW_CARRIER_MODES[..]),
+        Core::Prim(crate::core::PrimOp::HeapPromoteIn { .. }) if args == 2 => Some(&HEAP_PROMOTE_MODES[..]),
         Core::Prim(crate::core::PrimOp::Value(
             crate::core::ValOp::StackBorrowMut
             | crate::core::ValOp::RawCellBorrowMut

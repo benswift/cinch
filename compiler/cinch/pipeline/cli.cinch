@@ -45,7 +45,8 @@ import cinch/load (
 )
 import cinch/lowering-scope (LoweringScope, lowering-scope-name)
 import cinch/meta/driver (
-  collect-snapshot-paths, has-meta-work, run-meta-program, run-resolution-lints
+  collect-snapshot-paths, has-meta-work, run-meta-program, run-meta-program-with-interfaces,
+  run-resolution-lints
 )
 import cinch/mutate (
   CompileFailCase, check-program-mutations, extract-compile-fail-program,
@@ -76,6 +77,7 @@ import cinch/resolve (
   prepare-admitted-resolution-with, resolve-overlay-with, resolve-program, resolve-program-with,
   unshadowed-interfaces
 )
+import cinch/resolve/iface-attr (extract-interface-typed-attrs)
 import cinch/runtime-ir (
   program-worker-journal, LssStats, emit-runtime-program-for-profile-cached, emit-runtime-program-for-profile-tuned,
   emit-runtime-program-for-profile-tuned-with-stats, lss-stats-summary
@@ -842,24 +844,30 @@ load-manifest-into-snaps source acc =
       Some bytes -> hash-map/insert "__cinch_package_toml__" bytes acc
       None -> acc
 
-expand-meta-io: String -> Program -> [IO] Result (list/List Diagnostic) Program
-expand-meta-io source prog =
+expand-meta-io-with: list/List LoadedInterface -> String -> Program -> [IO] Result (list/List Diagnostic) Program
+expand-meta-io-with interfaces source prog =
   if bool/not (has-meta-work prog) then Ok prog
   else do
     snaps0 <- load-manifest-into-snaps source empty
     snaps <- load-snapshot-files source (collect-snapshot-paths prog) snaps0
-    case run-meta-program prog snaps of
+    case run-meta-program-with-interfaces (extract-interface-typed-attrs interfaces) prog snaps of
       (updated, notes, errors) -> case emit-meta-notes notes of
         _ -> case errors of
           [] -> Ok updated
           _ -> Err errors
 
-target-and-meta-view-io: String -> TargetProfile -> Bytes -> Program -> [IO] Result String Program
-target-and-meta-view-io source profile src program = case target-view-program profile program of
+expand-meta-io: String -> Program -> [IO] Result (list/List Diagnostic) Program
+expand-meta-io source prog = expand-meta-io-with [] source prog
+
+target-and-meta-view-io-with: list/List LoadedInterface -> String -> TargetProfile -> Bytes -> Program -> [IO] Result String Program
+target-and-meta-view-io-with interfaces source profile src program = case target-view-program profile program of
   Err message -> Err message
-  Ok raw-view -> case expand-meta-io source raw-view of
+  Ok raw-view -> case expand-meta-io-with interfaces source raw-view of
     Err errors -> Err (render-source-diagnostics src errors)
     Ok view -> Ok view
+
+target-and-meta-view-io: String -> TargetProfile -> Bytes -> Program -> [IO] Result String Program
+target-and-meta-view-io source profile src program = target-and-meta-view-io-with [] source profile src program
 
 emit-object-client-using-tuned: CompileTuning -> Bool -> Bool -> Bool -> TargetProfile -> PipelineMode -> Bool -> list/List LoadedInterface -> RuntimeObject -> (String -> Bytes -> Outcome Program) -> (Bytes -> Program -> Result String CheckedProgram) -> String -> Path -> [IO] Int
 emit-object-client-using-tuned tuning inlining debug reclaim profile mode save-build interfaces provider parse check source ir =
@@ -870,7 +878,7 @@ emit-object-client-using-bytes-tuned: CompileTuning -> Bool -> Bool -> Bool -> T
 emit-object-client-using-bytes-tuned tuning inlining debug reclaim profile mode save-build interfaces provider parse check source src ir =
   case parse source src of
     Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
-    Parsed program [] -> case target-and-meta-view-io source profile src program of
+    Parsed program [] -> case target-and-meta-view-io-with interfaces source profile src program of
       Err message -> write-failure ir message pipeline-check-refused
       Ok view -> case check src view of
         Err message -> write-failure ir message pipeline-check-refused
@@ -1299,7 +1307,7 @@ lazy-parse-needs-reload maybe-pd admitted outcome = case (maybe-pd, outcome) of
 after-parse-with-tuned: CompileTuning -> Bool -> Bool -> TargetProfile -> PipelineMode -> ValidatedInterfaces -> String -> Bytes -> Outcome Program -> Path -> Path -> Path -> [IO] Int
 after-parse-with-tuned tuning inlining reclaim profile mode admitted name src outcome ir exe report = case outcome of
   Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
-  Parsed prog [] -> let interfaces = admitted.interfaces-members in case target-and-meta-view-io name profile src prog of
+  Parsed prog [] -> let interfaces = admitted.interfaces-members in case target-and-meta-view-io-with interfaces name profile src prog of
     Err message -> write-failure ir message pipeline-check-refused
     Ok view -> (if checks-only mode then case recheck-source-overlays profile src view interfaces interfaces [] of
         Err message -> write-failure ir (source-overlay-error profile src view interfaces message) pipeline-check-refused
@@ -1638,7 +1646,7 @@ compile-project-object-ir-tuned tuning inlining reclaim selection manifest objec
                 Ok (src, program) -> case target-view-program profile program of
                   Err msg -> write-failure ir msg pipeline-check-refused
                   Ok raw-view ->
-                    let (view, _, meta-errs) = if has-meta-work raw-view then run-meta-program raw-view empty else (raw-view, [], [])
+                    let (view, _, meta-errs) = if has-meta-work raw-view then run-meta-program-with-interfaces (extract-interface-typed-attrs interfaces) raw-view empty else (raw-view, [], [])
                     in case meta-errs of
                       _ : _ -> write-failure ir (render-source-diagnostics src meta-errs) pipeline-check-refused
                       [] -> case check-object-client-tuned tuning profile src view checked of

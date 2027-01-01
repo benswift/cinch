@@ -21,6 +21,7 @@ import cinch/document (
   JArr, JArrEnd, JBool, JFloat, JNull, JNum, JObj, JObjEnd, JStr, Json, parse-json
 )
 import cinch/export-type (export-global)
+import cinch/meta/alloc-sites (AllocSiteRow, collect-program-alloc-sites)
 import cinch/meta/types (
   MVBool, MVCon, MVInt, MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString, MVSymbol,
   MVTypeExpr, MVUnit, MetaTableStore, MetaVal, normalize-table-name, render-type-expr,
@@ -381,7 +382,18 @@ populate-reflection-tables prog store =
       s2 = populate-derive-needs class-map family-map data-map derive-reqs s1
       islands = extract-program-syntax-islands prog
       s3 = populate-islands islands s2
-  in populate-demand-cst-tables prog s3
+      s4 = populate-alloc-sites (collect-program-alloc-sites prog) s3
+  in populate-demand-cst-tables prog s4
+
+populate-alloc-sites: List AllocSiteRow -> MetaTableStore -> MetaTableStore
+populate-alloc-sites rows store = foldl (\acc r ->
+  table-insert-row "meta/alloc-sites"
+    [("fn", MVSymbol r.as-fn)
+    , ("ctor", MVSymbol r.as-ctor)
+    , ("placement", MVString r.as-placement)
+    , ("detail", MVString r.as-detail)
+    , ("span", span-to-mv r.as-span)
+    ] acc) store rows
 
 expr-mentions-table: String -> Expr -> Bool
 expr-mentions-table target expr = case expr of
@@ -1637,7 +1649,7 @@ builtin-compiler-row-decls: Module -> Option String
 builtin-compiler-row-decls m =
   if m.name /= "meta/compiler" || has-decl-named "CompilerDiagnostic" (module-decls m) then None
   else Some (join "\n"
-    ["export TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep (..), CompilerTypeDecl (..), CompilerInstanceDecl (..), CompilerValueDecl (..), CompilerOpenVariant (..), CompilerDeriveRequest (..), CompilerDiagnostic (..), CompilerHideSymbol (..), CompilerAllowLint (..), CompilerDenyLint (..), CompilerTest (..), CompilerArtifact (..), CompilerWrapFn (..), CompilerWrapOrder (..), MetaTypes (..), MetaFields (..), MetaCtors (..), MetaSourceInstances (..), MetaModules (..), MetaFunctions (..), MetaInstances (..), MetaResolvedInstances (..), MetaSyntaxIslands (..), MetaFiles (..), MetaCstNodes (..)"
+    ["export TypeDeclAst, InstanceDeclAst, ValueDeclAst, ExprAst, AltAst, WitnessStep (..), CompilerTypeDecl (..), CompilerInstanceDecl (..), CompilerValueDecl (..), CompilerOpenVariant (..), CompilerDeriveRequest (..), CompilerDiagnostic (..), CompilerHideSymbol (..), CompilerAllowLint (..), CompilerDenyLint (..), CompilerTest (..), CompilerArtifact (..), CompilerWrapFn (..), CompilerWrapOrder (..), MetaTypes (..), MetaFields (..), MetaCtors (..), MetaSourceInstances (..), MetaModules (..), MetaFunctions (..), MetaInstances (..), MetaResolvedInstances (..), MetaSyntaxIslands (..), MetaFiles (..), MetaCstNodes (..), MetaAllocSites (..)"
     , "data TypeDeclAst | TypeDeclAst: String -> TypeDeclAst"
     , "data InstanceDeclAst | InstanceDeclAst: String -> InstanceDeclAst"
     , "data ValueDeclAst | ValueDeclAst: String -> ValueDeclAst"
@@ -1668,4 +1680,5 @@ builtin-compiler-row-decls m =
     , "data MetaSyntaxIslands = { site_id: Nat, fn_name: String, module: ModulePath, tag: String, tag_name: String, parts: List String, part_spans: List Span, hole_count: Nat, hole_spans: List Span, span: Span }"
     , "data MetaFiles = { path: String, module: ModulePath, line_count: Nat, byte_count: Nat, dir_path: String, dir_sibling_count: Nat }"
     , "data MetaCstNodes = { module: ModulePath, node_id: Nat, parent_id: Nat, kind: String, name: String, line_count: Nat, span: Span, text: String }"
+    , "data MetaAllocSites = { fn: Symbol, ctor: Symbol, placement: String, detail: String, span: Span }"
     ])

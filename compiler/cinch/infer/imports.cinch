@@ -7,7 +7,7 @@ import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/ast/codec (portable-law-syntax)
 import cinch/kinds (add-kind-declaration)
-import cinch/type/syntax (BufferLength, IntrinsicOrigin, KFun, KProp, KRow, KType, KValue, Kind, QCons, QEnd, Quant, Quants, Store, TypeFamilyRuleSet, UApp, UArg, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexByteLength, UIndexConstructor, UIndexForget, UIndexMath, UIndexMeasure, UIndexStringLength, UMeta, UPi, UProofFun, UPropAnd, UPropNot, UPropOr, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, add-error, index-of-type, integer-carrier, map-uquals, number-decimal-valid, type-free-bound, value-kind, wide-carrier)
+import cinch/type/syntax (BufferLength, IntrinsicOrigin, KFun, KProp, KRow, KType, KValue, Kind, QCons, QEnd, Quant, Quants, Store, TypeFamilyRuleSet, UApp, UArg, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexByteLength, UIndexConstructor, UIndexForget, UIndexMath, UIndexMeasure, UIndexStringLength, UMeta, UPi, UProofFun, UPropAnd, UPropNot, UPropOr, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, add-error, in-type, in-type-parts, index-of-type, integer-carrier, map-uquals, number-decimal-valid, strip-in-type, type-free-bound, value-kind, wide-carrier)
 import cinch/type/pretty (apply-app-spine, fresh-id)
 import cinch/type/subst (float-carrier, free-metas, fresh-meta, include-effects, index-runtime-admissible, kind-equal, normalize, refinement-view, same-shape, store-errors, type-kind, unify, unify-kind, valid-type)
 import cinch/type (MkScheme, Requirement, Scheme, arrow-shape, borrow-region-conflict, borrow-regions, deferral-parts, erased-value-arrow, lazy-type, make-sing-type, map-kind-types, mono, number-literal-error, open-pi, open-scheme, pattern-constructor-type, pending-number, pi-dependent, scheme-arity, scheme-body, scheme-params, scheme-requirements, shared-pattern-carrier, store-intrinsic-origins, substitute-bound, types-apart)
@@ -1155,15 +1155,23 @@ bind-pattern-refined classes kinds families env locals pat expected st = case pa
       (bound, pattern, refs, ss) -> (bound, CPAs s expected id name pattern, refs, ss)
   PAnn s inner annotation -> case convert False kinds (value-locals env locals) annotation st of
     (ty, sa) -> bind-pattern-refined classes kinds families env locals inner expected (unify s expected ty (expect-type s ty sa))
-  PLitInt s text | (case normalize st expected of UCon name KType -> elem name ["F32", "F64"]; other -> False) -> (env, CPWild s UError, [], add-error s "floats have no Eq instance for literal patterns" st)
-  PLitInt s text -> let actual = normalize st expected in
-    let carrier = if integer-carrier actual || wide-carrier actual || (case actual of UMeta id KType -> True; other -> False) then expected else primitive-type "Int" in
-    case checked-literal s carrier text (unify s expected carrier st) of
+  PLitInt s text | (case strip-in-type (normalize st expected) of UCon name KType -> elem name ["F32", "F64"]; other -> False) -> (env, CPWild s UError, [], add-error s "floats have no Eq instance for literal patterns" st)
+  PLitInt s text ->
+    let target = strip-in-type (normalize st expected)
+        carrier = if integer-carrier target || wide-carrier target || (case target of UMeta id KType -> True; other -> False) then target else primitive-type "Int"
+        matched = case in-type-parts (normalize st expected) of Some _ -> unify s target carrier st; None -> unify s expected carrier st in
+    case checked-literal s carrier text matched of
       (CInt at ty literal, checked) -> (env, CPInt s expected literal, [], checked)
       (other, checked) -> (env, CPWild s UError, [], checked)
-  PLitStr s text -> (env, CPString s expected text, [], unify s expected (literal-type kinds "String") st)
-  PLitChar s text -> (env, CPChar s expected text, [], unify s expected (primitive-type "Char") st)
-  PLitSym s text -> (env, CPSymbol s expected text, [], unify s expected (primitive-type "Symbol") st)
+  PLitStr s text ->
+    let target = strip-in-type (normalize st expected) in
+    (env, CPString s expected text, [], case in-type-parts (normalize st expected) of Some _ -> unify s target (literal-type kinds "String") st; None -> unify s expected (literal-type kinds "String") st)
+  PLitChar s text ->
+    let target = strip-in-type (normalize st expected) in
+    (env, CPChar s expected text, [], case in-type-parts (normalize st expected) of Some _ -> unify s target (primitive-type "Char") st; None -> unify s expected (primitive-type "Char") st)
+  PLitSym s text ->
+    let target = strip-in-type (normalize st expected) in
+    (env, CPSymbol s expected text, [], case in-type-parts (normalize st expected) of Some _ -> unify s target (primitive-type "Symbol") st; None -> unify s expected (primitive-type "Symbol") st)
   PTuple s args -> case normalize st expected of
     USigma id name domain body -> (case args of
       PArg s1 p1 (PArg s2 p2 (PArgsEnd end)) ->
@@ -1174,9 +1182,13 @@ bind-pattern-refined classes kinds families env locals pat expected st = case pa
             case bind-pattern-refined classes kinds families bound locals p2 opened checked of
               (final, pat2, refs2, done) -> (final, CPTuple s expected (CPField s1 pat1 (CPField s2 pat2 (CPDone end))), refs2, done))
       other -> (env, CPWild s UError, [], add-error s "a dependent pair pattern has two components" st))
-    other -> case pattern-fields args st of
-      (fields, sf) -> case bind-pattern-fields-refined classes kinds families env locals args fields (check-tuple-pattern-type s expected fields sf) of
-        (bound, patterns, refs, ss) -> (bound, CPTuple s expected patterns, refs, ss)
+    other -> case in-type-parts other of
+      Some (region, inner) -> case pattern-fields args st of
+        (fields, sf) -> case bind-pattern-fields-refined classes kinds families env locals args (wrap-in-pattern-fields region fields) (check-tuple-pattern-type s inner fields sf) of
+          (bound, patterns, refs, ss) -> (bound, CPTuple s expected patterns, refs, ss)
+      None -> case pattern-fields args st of
+        (fields, sf) -> case bind-pattern-fields-refined classes kinds families env locals args fields (check-tuple-pattern-type s expected fields sf) of
+          (bound, patterns, refs, ss) -> (bound, CPTuple s expected patterns, refs, ss)
   PFamilyCon sp fallback candidate args -> bind-pattern-refined classes kinds families env locals (PCon sp (expected-constructor st (shared-pattern-carrier (normalize st expected)) fallback candidate) args) expected st
   PCon s name args -> case lookup-binding name env of
     Some b ->
@@ -1228,6 +1240,10 @@ pattern-fields ps st = case ps of
   PArgsEnd s -> (UEnd, st)
   PArg s x rest -> case fresh-meta KType st of (ty, ss) -> case pattern-fields rest ss of (ys, sy) -> (UArg ty ys, sy)
   other -> bad (pat-span ps) "malformed pattern spine" st
+wrap-in-pattern-fields: UType -> UType -> UType
+wrap-in-pattern-fields region fields = case fields of
+  UArg ty tail -> UArg (in-type region ty) (wrap-in-pattern-fields region tail)
+  other -> other
 #[diverges]
 bind-pattern-fields-refined: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Pat -> UType -> Store -> (list/List CheckedBinding, CorePattern, list/List (Nat, UType), Store)
 bind-pattern-fields-refined classes kinds families env locals ps tys st = case ps of

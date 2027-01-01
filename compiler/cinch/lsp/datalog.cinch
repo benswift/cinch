@@ -7,7 +7,9 @@ import algebra/semigroup ((<>))
 import cinch/ast (DDecl, DGeneratedGroup, DImport, Decl, Module, Program, module-decls)
 import cinch/document (JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, Json)
 import cinch/load (LoadedInterface)
+import cinch/lsp/meta (alloc-site-inlay-label, format-alloc-site-hover-md)
 import cinch/lsp/types (FileBand, bare-ident, byte-offset-to-line-col)
+import cinch/meta/alloc-sites (AllocSiteRow, collect-program-alloc-sites)
 import cinch/meta/eval (kebab-case-str)
 import cinch/rel/types (Fallback, RelCsrProbeSite, RelInspectionReport, RelTableSummary)
 import cinch/soa/index (u64-to-nat-clamped)
@@ -29,10 +31,10 @@ import text/parse (Outcome, Parsed)
 import text/scan (join, string-ends-with, string-lines, string-split-on, string-starts-with)
 import text/show (nat-to-string)
 
-export DatalogLspIndex (..), LocatedCsrProbe (..), LocatedTableSummary (..)
+export DatalogLspIndex (..), LocatedAllocSite (..), LocatedCsrProbe (..), LocatedTableSummary (..)
 export build-datalog-lsp-index, collect-lsp-external-bundle, datalog-code-lenses-list,
   datalog-elab-info-json, datalog-hover-md, datalog-inlay-hints-list, empty-datalog-lsp-index,
-  merge-json-arrays
+  merge-json-arrays, with-alloc-sites-index
 
 data LocatedTableSummary = {
   lts-file: String,
@@ -50,13 +52,26 @@ data LocatedCsrProbe = {
   lcp-probe: RelCsrProbeSite,
 }
 
+data LocatedAllocSite = {
+  las-file: String,
+  las-start-line: Nat,
+  las-start-col: Nat,
+  las-end-line: Nat,
+  las-end-col: Nat,
+  las-fn: String,
+  las-ctor: String,
+  las-placement: String,
+  las-detail: String,
+}
+
 data DatalogLspIndex = {
   dli-tables: List LocatedTableSummary,
   dli-probes: List LocatedCsrProbe,
+  dli-alloc-sites: List LocatedAllocSite,
 }
 
 empty-datalog-lsp-index: DatalogLspIndex
-empty-datalog-lsp-index = DatalogLspIndex [] []
+empty-datalog-lsp-index = DatalogLspIndex [] [] []
 
 jarr-of: List Json -> Json
 jarr-of xs = case xs of
@@ -137,7 +152,16 @@ build-datalog-lsp-index bands rep =
         case unband-rel-range p.rcp-span bands of
           Some (f, sl, sc, el, ec) -> Some (LocatedCsrProbe f sl sc el ec p)
           None -> None) rep.rir-csr-probes
-  in DatalogLspIndex tbls probes
+  in DatalogLspIndex tbls probes []
+
+with-alloc-sites-index: List FileBand -> Program -> DatalogLspIndex -> DatalogLspIndex
+with-alloc-sites-index bands prog idx =
+  let sites = filter-map (\r ->
+        case unband-rel-range r.as-span bands of
+          Some (f, sl, sc, el, ec) ->
+            Some (LocatedAllocSite f sl sc el ec r.as-fn r.as-ctor r.as-placement r.as-detail)
+          None -> None) (collect-program-alloc-sites prog)
+  in DatalogLspIndex idx.dli-tables idx.dli-probes sites
 
 -- ---------------------------------------------------------------------------
 -- Cursor matching & Markdown rendering
@@ -153,6 +177,11 @@ pos-in-probe: Nat -> Nat -> LocatedCsrProbe -> Bool
 pos-in-probe line col p =
   pos-ge line col p.lcp-start-line p.lcp-start-col
     && pos-le line col p.lcp-end-line p.lcp-end-col
+
+pos-in-alloc-site: Nat -> Nat -> LocatedAllocSite -> Bool
+pos-in-alloc-site line col s =
+  pos-ge line col s.las-start-line s.las-start-col
+    && pos-le line col s.las-end-line s.las-end-col
 
 is-probe-fn-ident: String -> Bool
 is-probe-fn-ident b =
@@ -177,6 +206,10 @@ find-probe-at idx file line col ident-opt =
         find (\p -> p.lcp-file == file && line >= p.lcp-start-line && line <= p.lcp-end-line) idx.dli-probes
       _ -> None
 
+find-alloc-site-at: DatalogLspIndex -> String -> Nat -> Nat -> Option LocatedAllocSite
+find-alloc-site-at idx file line col =
+  find (\s -> s.las-file == file && pos-in-alloc-site line col s) idx.dli-alloc-sites
+
 render-table-summary-md: RelTableSummary -> String
 render-table-summary-md s =
   let hdr = "**Converged `" <> s.rts-kind-label <> "`** — **"
@@ -200,20 +233,27 @@ render-csr-probe-md p = case p.rcp-kind of
 
 datalog-hover-md: DatalogLspIndex -> String -> Nat -> Nat -> Option String -> Option String -> Option String
 datalog-hover-md idx file line col ident-opt sym-hover =
-  case find-table-summary idx file ident-opt of
-    Some lts ->
-      let extra = render-table-summary-md lts.lts-summary in
-      case sym-hover of
-        Some sh -> Some (sh <> "\n\n---\n" <> extra)
-        None -> Some ("```cinch\n" <> lts.lts-summary.rts-name <> ": " <> lts.lts-summary.rts-kind-label <> "\n```\n\n---\n" <> extra)
-    None ->
-      case find-probe-at idx file line col ident-opt of
-        Some lcp ->
-          let extra = render-csr-probe-md lcp.lcp-probe in
+  let base = case find-table-summary idx file ident-opt of
+        Some lts ->
+          let extra = render-table-summary-md lts.lts-summary in
           case sym-hover of
             Some sh -> Some (sh <> "\n\n---\n" <> extra)
-            None -> Some extra
-        None -> sym-hover
+            None -> Some ("```cinch\n" <> lts.lts-summary.rts-name <> ": " <> lts.lts-summary.rts-kind-label <> "\n```\n\n---\n" <> extra)
+        None ->
+          case find-probe-at idx file line col ident-opt of
+            Some lcp ->
+              let extra = render-csr-probe-md lcp.lcp-probe in
+              case sym-hover of
+                Some sh -> Some (sh <> "\n\n---\n" <> extra)
+                None -> Some extra
+            None -> sym-hover
+  in case find-alloc-site-at idx file line col of
+    Some site ->
+      let extra = format-alloc-site-hover-md site.las-ctor site.las-placement site.las-detail in
+      case base of
+        Some sh -> Some (sh <> "\n\n---\n" <> extra)
+        None -> Some extra
+    None -> base
 
 -- ---------------------------------------------------------------------------
 -- Inlay hints, CodeLenses, and `meta/elab-info`
@@ -226,23 +266,37 @@ line-len-at lines line0 = case nth line0 lines of
 
 datalog-inlay-hints-list: DatalogLspIndex -> String -> String -> List Json
 datalog-inlay-hints-list idx file text =
-  let lines = string-lines text in
-  filter-map (\lcp ->
-    if not (lcp.lcp-file == file) || lcp.lcp-end-line == 0 then None
-    else
-      let line0 = saturating-sub lcp.lcp-end-line 1
-          max-c = line-len-at lines line0
-          raw-c = saturating-sub lcp.lcp-end-col 1
-          col0 = if raw-c > 0 && raw-c <= max-c then raw-c else max-c
-          p = lcp.lcp-probe
-      in case p.rcp-kind of
-        Fallback -> None
-        _ -> Some (jobj-of
-          [ ("position", pos-j line0 col0)
-          , ("label", JStr " [indexed]")
-          , ("kind", JNum 1)
-          , ("tooltip", JStr p.rcp-reason)
-          ])) idx.dli-probes
+  let lines = string-lines text
+      probe-hints = filter-map (\lcp ->
+        if not (lcp.lcp-file == file) || lcp.lcp-end-line == 0 then None
+        else
+          let line0 = saturating-sub lcp.lcp-end-line 1
+              max-c = line-len-at lines line0
+              raw-c = saturating-sub lcp.lcp-end-col 1
+              col0 = if raw-c > 0 && raw-c <= max-c then raw-c else max-c
+              p = lcp.lcp-probe
+          in case p.rcp-kind of
+            Fallback -> None
+            _ -> Some (jobj-of
+              [ ("position", pos-j line0 col0)
+              , ("label", JStr " [indexed]")
+              , ("kind", JNum 1)
+              , ("tooltip", JStr p.rcp-reason)
+              ])) idx.dli-probes
+      alloc-hints = filter-map (\site ->
+        if not (site.las-file == file) || site.las-end-line == 0 then None
+        else
+          let line0 = saturating-sub site.las-end-line 1
+              max-c = line-len-at lines line0
+              raw-c = saturating-sub site.las-end-col 1
+              col0 = if raw-c > 0 && raw-c <= max-c then raw-c else max-c
+          in Some (jobj-of
+            [ ("position", pos-j line0 col0)
+            , ("label", JStr (alloc-site-inlay-label site.las-placement))
+            , ("kind", JNum 1)
+            , ("tooltip", JStr site.las-detail)
+            ])) idx.dli-alloc-sites
+  in probe-hints <> alloc-hints
 
 datalog-code-lenses-list: DatalogLspIndex -> String -> List Json
 datalog-code-lenses-list idx file =

@@ -618,6 +618,7 @@ eval-expr-f fuel globals env e =
     ECase s scrut alts -> eval-case-f (fuel - 1) globals env s scrut alts
     EGuarded s guard body -> fail s "a guarded body is valid only inside a case alternative"
     EForget s atoms x -> eval-expr-f (fuel - 1) globals env x
+    EAttr s _ x -> eval-expr-f (fuel - 1) globals env x
     EAnn s x t -> eval-expr-f (fuel - 1) globals env x
     ELitFloat s text -> fail s "unsupported expression: float literal"
     ETuple s xs -> eval-tuple-f (fuel - 1) globals env s xs

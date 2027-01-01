@@ -1016,7 +1016,7 @@ map-source f expression = case expression of
   EForall sp vs b -> EForall sp vs (f b); EUsing sp ty b -> EUsing sp ty (f b); EBind sp n x -> EBind sp n (f x); EDoLet sp simple x -> EDoLet sp simple (f x); EDo sp xs -> EDo sp (f xs)
   EHandle sp b h -> EHandle sp (f b) (f h); EHandler sp ty cs -> EHandler sp ty (f cs); EHandlerClause sp n ps k b r -> EHandlerClause sp n ps k (f b) (f r)
   ESupplied sp bs b -> ESupplied sp (f bs) (f b); EWith sp bs b -> EWith sp (f bs) (f b); EArg sp x r -> EArg sp (f x) (f r); EBinding sp n x r -> EBinding sp n (f x) (f r); EAlt sp p b r -> EAlt sp p (f b) (f r)
-  EForget sp ty x -> EForget sp ty (f x); ETemplateScope sp n b -> ETemplateScope sp n (f b); EArgumentScope sp b -> EArgumentScope sp (f b); ESyntaxCaptureUnder sp k n b -> ESyntaxCaptureUnder sp k n (f b)
+  EForget sp ty x -> EForget sp ty (f x); EAttr sp a x -> EAttr sp a (f x); ETemplateScope sp n b -> ETemplateScope sp n (f b); EArgumentScope sp b -> EArgumentScope sp (f b); ESyntaxCaptureUnder sp k n b -> ESyntaxCaptureUnder sp k n (f b)
   other -> expression
 
 -- Source and admitted encodings may differ, but only a full defining

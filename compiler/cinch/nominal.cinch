@@ -666,6 +666,8 @@ kernel-type-name name = case name of
   "F64" -> True
   "Ref" -> True
   "Mut" -> True
+  "In" -> True
+  "Global" -> True
   "Thunk" -> True
   "Lazy" -> True
   "Later" -> True

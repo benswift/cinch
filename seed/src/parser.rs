@@ -995,6 +995,7 @@ impl<'a> Parser<'a> {
                         path: name.split('.').map(|s| Name::new(s, span)).collect(),
                         args,
                         span,
+                        resolved_heap: None,
                     });
                 }
                 _ => break,
@@ -1429,6 +1430,7 @@ impl<'a> Parser<'a> {
                             .collect(),
                         args,
                         span,
+                        resolved_heap: None,
                     });
                 }
                 _ => break,
@@ -2156,7 +2158,7 @@ impl<'a> Parser<'a> {
     #[crate::grows_stack]
     fn parse_equation_rest(&mut self, name: Name, allow_where: bool) -> Result<Equation> {
         let span = name.span;
-        let attrs = self.parse_attr_list()?;
+        let mut attrs = self.parse_attr_list()?;
         let mut pats = Vec::new();
         while self.starts_atomic_pattern() {
             pats.push(self.parse_atomic_pattern()?);
@@ -2173,6 +2175,7 @@ impl<'a> Parser<'a> {
             ));
         }
         self.expect(&Tok::Equals, "`=`")?;
+        attrs.extend(self.parse_attr_list()?);
         let body = self.parse_term()?;
         let mut locals = Vec::new();
         if self.at(&Tok::Where) {
@@ -6992,7 +6995,7 @@ impl<'a> Parser<'a> {
                 let (sspan, body) = p.parse_splice_slot("alts")?;
                 return Ok(Alt::Splice(Box::new(body), sspan));
             }
-            let attrs = p.parse_attr_list()?;
+            let mut attrs = p.parse_attr_list()?;
             let pat = p.parse_pattern()?;
             let mut guard_attrs = Vec::new();
             let guard = if p.at(&Tok::Pipe) {
@@ -7003,6 +7006,7 @@ impl<'a> Parser<'a> {
                 None
             };
             p.expect(&Tok::Arrow, "`->`")?;
+            attrs.extend(p.parse_attr_list()?);
             let body = p.parse_term()?;
             let span = pat.span();
             Ok(Alt::Arm(AltArm { attrs, pat, guard, guard_attrs, body, span }))

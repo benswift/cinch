@@ -723,13 +723,34 @@ impl TokenTree {
     }
 }
 
-/// One `#[name(args)]` or `#![name(args)]` attribute.
+/// Validated canonical `mem/heap` typed-attribute semantics, populated
+/// exclusively by `rel_engine` after module-scoped resolution to
+/// `mem/heap/{no-alloc,in-place,allow-alloc,global-heap,heap-promote}`.
+/// Never set by the lexer or parser, so user-defined attributes with the
+/// same bare name can never collide with or forge `mem/heap` semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedHeapAttr {
+    NoAlloc,
+    InPlace,
+    AllowAlloc,
+    GlobalHeap,
+    HeapPromoteAllow,
+    HeapPromoteWarn,
+    HeapPromoteDeny,
+    /// Resolved to `mem/heap/heap-promote`, but payload did not evaluate to a
+    /// `mem/heap.LintLevel` constructor (the emitted `check-attr-payload`
+    /// witness reports the real type error during typechecking).
+    HeapPromoteInvalid,
+}
+
+/// One `#[name(args)]`, `#[name expr]`, or `#![...]` attribute.
 #[derive(crate::StackClone, Debug)]
 pub struct Attribute {
-    /// The dotted attribute name (`repr`, `meta`, ...).
+    /// The dotted/slashed attribute name (`repr`, `heap/no-alloc`, ...).
     pub path: Vec<Name>,
     pub args: Option<String>,
     pub span: Span,
+    pub resolved_heap: Option<ResolvedHeapAttr>,
 }
 
 impl Attribute {

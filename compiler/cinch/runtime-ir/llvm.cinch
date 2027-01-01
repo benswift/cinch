@@ -46,7 +46,7 @@ import cinch/runtime-ir/plan (
   definition-value-dependencies, display-global-name, empty-queue, erased-kind, former-kind, fresh,
   global, head, imm-word-bound, immediate-literal, insn-parts, insn2, insn4, insn5, insn6,
   inttoptr-word, irrefutable-fields, is-val-class, is-value-type, join, line, line-label, list-null,
-  local, named, number, pattern-type, program-ownership, program-wasm32, quant-word-class,
+  local, named, number, pattern-type, program-ownership, program-wasm32, program-word-bits, quant-word-class,
   raw-integer, refuse, representation, row-guarded, runtime-givens, runtime-source-class,
   runtime-source-set-trace, runtime-source-slots, shared-global, specialized-name,
   strict-value-field, symbol, term-can-yield, type-arg-list, type-head, type-value-size-align,
@@ -165,7 +165,7 @@ method-reference name owner slot info = case program-callable-bindings info of
     Some bindings -> any (\binding -> checked-method-matches binding name owner slot) bindings
     None -> False
 program-ptr-bytes: ProgramInfo -> Nat
-program-ptr-bytes info = if program-wasm32 info then 4 else 8
+program-ptr-bytes info = if program-word-bits info == 32 then 4 else 8
 val-size-words: Nat -> Nat
 val-size-words sz = if sz == 0 then 1 else (sz + 7) / 8
 val-class-words: Nat -> Nat
@@ -692,29 +692,27 @@ inline-external-arity: String -> Option Nat
 inline-external-arity name =
   let dname = display-global-name name in
   if dname == "effect/throw.try-result" || dname == "effect/throw.try-throw"
-    || dname == "effect/arena.with-arena"
     || dname == "data/mutable.run-mut"
-    || dname == "effect/allocator.with-global-allocator"
-    || dname == "effect/allocator.with-bump-allocator"
-    || dname == "effect/allocator.alloc-used-bytes"
-    || dname == "effect/allocator.alloc-peak-bytes"
-    || dname == "effect/allocator.alloc-count"
-    || dname == "effect/allocator.alloc-reset"
-    || dname == "effect/allocator.evacuate-global"
+    || dname == "cinch.runtime.heapCacheLineBytes" || dname == "cinch.runtime.heapGlobalHandle"
+    || dname == "cinch.runtime.slabCapacity"
+    || dname == "cinch.runtime.heapSpecDefault" || dname == "cinch.runtime.heapSpecSystem"
+    || dname == "cinch.runtime.heapSpecBumpOver" || dname == "cinch.runtime.heapSpecFixed"
+    || dname == "cinch.runtime.heapSpecFixedOn" || dname == "cinch.runtime.heapSpecPool"
+    || dname == "cinch.runtime.heapSpecPoolOn" || dname == "cinch.runtime.heapSpecSynchronized"
+    || dname == "cinch.runtime.heapSpecZeroOnFree" || dname == "cinch.runtime.heapCreate"
     || dname == "effect/reader.asks" || dname == "effect/reader.asks-tagged" then Some 1
-  else if dname == "effect/arena.abort" || dname == "effect/arena.with-arena-budget"
-    || dname == "effect/allocator.with-fixed-buffer-allocator"
-    || dname == "effect/allocator.with-pool-allocator"
-    || dname == "effect/allocator.with-budget-allocator"
-    || dname == "effect/allocator.alloc-bytes"
-    || dname == "effect/allocator.in-allocator"
-    || dname == "effect/allocator.evacuate"
+  else if dname == "cinch.runtime.slabFromStatic" || dname == "cinch.runtime.slabFromRange"
+    || dname == "cinch.runtime.slabFromRangeUncached" || dname == "cinch.runtime.slabLoadUsize"
+    || dname == "cinch.runtime.heapSpecLimit" || dname == "cinch.runtime.heapWith"
+    || dname == "cinch.runtime.heapIn" || dname == "mem/heap.with-heap"
     || dname == "effect/reader.run" || dname == "effect/reader.run-tagged"
     || dname == "effect/reader.local" || dname == "effect/reader.local-tagged"
     || dname == "effect/reader.with-reader" || dname == "effect/reader.with-tagged-reader" then Some 2
-  else if dname == "effect/allocator.with-custom-allocator"
-    || dname == "effect/allocator.alloc-raw" then Some 3
-  else if dname == "effect/allocator.free-raw" then Some 4
+  else if dname == "cinch.runtime.slabStoreUsize" || dname == "cinch.runtime.heapMeasure"
+    || dname == "cinch.runtime.heapOpen" || dname == "cinch.runtime.heapUse"
+    || dname == "cinch.runtime.heapLoop" then Some 3
+  else if dname == "cinch.runtime.heapSpecFromRaw" || dname == "cinch.runtime.heapTryWith" then Some 4
+  else if dname == "cinch.runtime.heapSpecFromSlab" || dname == "cinch.runtime.heapSpecFromSlabOn" then Some 5
   else None
 
 inline-external-term-arity: CoreTerm -> Option Nat
@@ -964,6 +962,9 @@ other-builtin-classes name = case fast-bytes-intrinsic name of
           else if name == "b.pollCancel" then [0]
           else if name == "cinch.runtime.bytesGet" then [1, 2]
           else if name == "cinch.runtime.bytesNew" then [2]
+          else if name == "cinch.runtime.bytesGrow" then [1, 0, 0]
+          else if name == "cinch.runtime.bytesNewAligned" || name == "cinch.runtime.bytesTryNewAligned" then [0, 0]
+          else if name == "cinch.runtime.bytesTryNew" then [0]
           else if name == "cinch.runtime.natFromI64" then [0]
           else if name == "cinch.runtime.natToI64" then [2]
           else if name == "cinch.runtime.textF64ToDecimal" then [0]
@@ -1658,6 +1659,8 @@ arm-has-heap-reuse-alloc w arity term =
     CCast sp ty body -> arm-has-heap-reuse-alloc w arity body
     CRequire sp ty body -> arm-has-heap-reuse-alloc w arity body
     CDischarge sp ty ev _ body -> arm-has-heap-reuse-alloc w arity body
+    CPrimitive _ _ "allow-alloc" (CArgument _ body (CArgumentsEnd _)) -> arm-has-heap-reuse-alloc w arity body
+    CPrimitive _ _ "heap-ctor-in" (CArgument _ _ (CArgument _ inner (CArgumentsEnd _))) -> arm-has-heap-reuse-alloc w arity inner
     CTuple sp ty fields -> arg-spine-len fields == arity
     other -> case head term of
       CUse sp ty (GlobalSymbol name) role actuals | role == "constructor" ->
