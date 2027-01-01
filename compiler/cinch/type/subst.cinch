@@ -726,7 +726,7 @@ valid-type ty = case ty of
   UPropOr left right -> proposition-type left && proposition-type right
   UPropNot body -> proposition-type body
   UPropNonZero body -> valid-type body && (case typed-index-carrier body of Some carrier -> mathematical-carrier carrier || float-carrier carrier; None -> False)
-  UPropNonZeroPending body -> valid-type body && typed-index-admissible body && (case typed-index-carrier body of Some carrier -> pending-nonzero-carrier carrier; None -> False)
+  UPropNonZeroPending body -> typed-index-admissible body && (case typed-index-carrier body of Some carrier -> pending-nonzero-carrier carrier; None -> False)
   UPropNotNull body -> typed-index-admissible body && (case typed-index-carrier body of
     Some carrier -> not-null-carrier carrier
     None -> False)
@@ -1651,33 +1651,36 @@ total-call-arguments parameters args = case parameters of
       && (case typed-index-carrier input of Some actual -> same-shape actual (UCon expected KType); None -> False)
       && total-call-arguments rest more
     other -> False
-total-call-runtime-arguments: UType -> Bool
-total-call-runtime-arguments args = case args of
-  UEnd -> True
-  UArg input more -> typed-index-admissible input && total-call-runtime-arguments more
-  other -> False
 typed-index-admissible: UType -> Bool
-typed-index-admissible value = valid-type value && (case value of
-  UIndexForget input -> typed-index-admissible input
-  UIndexByteLength input -> typed-index-admissible input
-  UIndexMeasure measure input -> typed-index-admissible input
+typed-index-admissible value = valid-type value && valid-index-admissible value
+-- Assumes `valid-type value`, which for structural calls already requires
+-- admissible arguments. Rechecking it at every level would be exponential.
+valid-index-admissible: UType -> Bool
+valid-index-admissible value = case value of
+  UIndexForget input -> valid-index-admissible input
+  UIndexByteLength input -> valid-index-admissible input
+  UIndexMeasure measure input -> valid-index-admissible input
   UIndexStringLength input -> (case index-of-type input of
-    Some (IBound id name) -> typed-index-admissible input
-    Some (IRigid id name level) -> typed-index-admissible input
+    Some (IBound id name) -> valid-index-admissible input
+    Some (IRigid id name level) -> valid-index-admissible input
     other -> False)
-  UIndexBorrowRead input -> typed-index-admissible input
+  UIndexBorrowRead input -> valid-index-admissible input
   UIndexConstructor name arrow input -> True
   UIndexList element fields -> True
   UIndexTuple element fields -> True
-  UIndexCall function args -> total-call-runtime-arguments args
-  UIndexStructural function actuals args -> total-call-runtime-arguments args
-  UIndexPromote input -> typed-index-admissible input
-  UIndexMath op left right -> typed-index-admissible left && typed-index-admissible right
+  UIndexCall function args -> valid-arguments-admissible args
+  UIndexStructural function actuals args -> True
+  UIndexPromote input -> valid-index-admissible input
+  UIndexMath op left right -> valid-index-admissible left && valid-index-admissible right
   UApp f x -> (case typed-index-carrier value of Some carrier -> True; None -> False)
   UCon name _ | is-promoted-fn-name name || promoted-ctor-name name -> (case typed-index-carrier value of Some carrier -> True; None -> False)
   other -> case typed-index-carrier value of
     Some carrier -> case index-of-type value of Some term -> index-runtime-admissible carrier term; None -> False
-    None -> False)
+    None -> False
+valid-arguments-admissible: UType -> Bool
+valid-arguments-admissible args = case args of
+  UArg input more -> valid-index-admissible input && valid-arguments-admissible more
+  UEnd -> True; other -> False
 typed-index-solutions: Store -> list/List Nat -> list/List (Nat, UType)
 typed-index-solutions st ids = case ids of
   [] -> []
