@@ -54,7 +54,8 @@ import cinch/type/pretty (display-type-text, repr-type-key)
 import cinch/type/subst (substitute-rigid-types)
 import cinch/type/syntax (
   KType, Quant, UApp, UArg, UBound, UCon, UError, UForall, UFun, UFunEff, UPi, UProofFun, UQCons,
-  UQEnd, UQual, UQuals, URigid, USigma, UTuple, UType, UUsageArrow, UVia, mapped, quants-list
+  UQEnd, UQual, UQuals, URigid, USigma, UTuple, UType, UUsageArrow, UVia, mapped, quants-list,
+  strip-in-type
 )
 import data/bool as bool
 import data/hash-map (HashMap, empty)
@@ -848,7 +849,7 @@ open-pattern scope pat ls =
 represented-constructor: list/List (String, LowerRepr) -> CorePattern -> LowerState -> Option (LowerRepr, ReprCtorSpec, CorePattern)
 represented-constructor scope pat ls = case pat of
   CPConstructor _ ty name _ _ fields -> do
-    lr <-? active-lr-for (ls.ls-all-lrs) scope ty
+    lr <-? active-lr-for (ls.ls-all-lrs) scope (strip-in-type ty)
     ctor <-? find-ctor-by-orig name (lr.lr-spec.repr-ctors)
     Some (lr, ctor, fields)
   other -> None
@@ -1015,7 +1016,7 @@ lower-term unit scope term ls =
       let scrut-orig-ty = core-type scrut in
       let (scrut1, ls1) = lower-term unit scope scrut ls in
       let ret-ty1 = rewrite-utype lrs scope ret-ty in
-      case active-lr-for lrs scope scrut-orig-ty of
+      case active-lr-for lrs scope (strip-in-type scrut-orig-ty) of
         Some lr | all-constructors alts ->
           let (view, ls2) = view-call scope sp lr scrut1 ls1 in
           let (alts1, ls3) = lower-alts unit scope (open-view-pattern scope lr) alts ls2 in
@@ -1067,8 +1068,10 @@ lower-term unit scope term ls =
       let (inner1, ls1) = lower-term unit scope inner ls in
       (CQualElim sp (rewrite-utype lrs scope ty) inner1 (map-evidences (rewrite-utype lrs scope) evs), check-evidences lrs scope sp evs ls1)
     CPrimitive sp ty op args ->
-      let (args1, ls1) = lower-arg-spine unit scope args ls in
-      (CPrimitive sp (rewrite-utype lrs scope ty) op args1, ls1)
+      let (args1, ls1) = lower-arg-spine unit scope args ls
+          -- A builder returns an ordinary value, which then moves into the region.
+          op1 = if op == "heap-ctor-in" && is-some (active-lr-for lrs scope (strip-in-type ty)) then "heap-promote-in" else op
+      in (CPrimitive sp (rewrite-utype lrs scope ty) op1 args1, ls1)
     CGuard sp ty g body ->
       let (g1, ls1) = lower-term unit scope g ls in
       let (body1, ls2) = lower-term unit scope body ls1 in

@@ -169,16 +169,18 @@ impl Checker {
     }
 
     /// Look up the active `RepresentInfo` for `ty` under an explicit scope map.
+    /// An `In r T` is stored as its `T`.
     fn active_repr_for_in<'a>(
         &'a self,
         ty: &Ty,
         scope: &HashMap<String, String>,
     ) -> Option<&'a RepresentInfo> {
         let z = self.uni.zonk(ty);
+        let z = z.strip_in();
         if let Some(inst_id) = z.via_inst() {
             return self.represent_instances.get(inst_id);
         }
-        let key = crate::types::repr_type_key(&z);
+        let key = crate::types::repr_type_key(z);
         let inst_id = scope.get(&key)?;
         self.represent_instances.get(inst_id)
     }
@@ -2600,9 +2602,29 @@ impl Checker {
                 return Ok(());
             }
             ECore::App(head, args) => {
+                let placed = match head.as_ref() {
+                    ECore::Prim(PrimOp::HeapCtorIn { .. }) => self
+                        .ecore_ty_of(&args[1])
+                        .and_then(|ty| self.active_repr_for_in(&ty, scope).cloned()),
+                    _ => None,
+                };
                 // First lower all arguments.
                 for a in args.iter_mut() {
                     self.lower_represent_ecore(enclosing, a, scope)?;
+                }
+                if let Some(info) = placed {
+                    // The builder returns an ordinary value, which then moves into the region.
+                    let mut args = std::mem::take(args).into_iter();
+                    let handle = args.next().expect("the region's handle");
+                    let builder = args.next().expect("the constructor's builder");
+                    let built = ECore::App(Box::new(builder), args.collect());
+                    let class = crate::repr::repr_of(&info.carrier_ty, &[], self, &mut |_| {});
+                    *e = if matches!(class, Class::Raw | Class::Wide | Class::Val { .. }) {
+                        built
+                    } else {
+                        ECore::App(Box::new(ECore::Prim(PrimOp::HeapPromoteIn { class })), vec![handle, built])
+                    };
+                    return Ok(());
                 }
                 // Check static `represent-to` / `represent-from` on a known `Represent` dictionary!
                 if let ECore::DictProj(dict, slot, _, _) = head.as_ref() {
