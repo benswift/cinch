@@ -1653,8 +1653,7 @@ total-call-arguments parameters args = case parameters of
     other -> False
 typed-index-admissible: UType -> Bool
 typed-index-admissible value = valid-type value && valid-index-admissible value
--- Assumes `valid-type value`, which for structural calls already requires
--- admissible arguments. Rechecking it at every level would be exponential.
+-- After valid-type, rechecking structural arguments would take exponential time.
 valid-index-admissible: UType -> Bool
 valid-index-admissible value = case value of
   UIndexForget input -> valid-index-admissible input
