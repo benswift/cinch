@@ -65,11 +65,8 @@ pub fn build_with_client_flags(dir: &Path, file: &str, client_flags: &[&str]) {
         let mut link = Command::new(env::var_os("CINCH_CLANG").unwrap_or_else(|| "clang".into()));
         link.current_dir(dir)
             .args(["-O2", "program.ll", "provider.o"]);
-        if let Some(lib_obj) = env::var_os("CINCH_TEST_LIBRARY_OBJECT") {
-            if !lib_obj.is_empty() {
-                link.arg(lib_obj);
-            }
-        }
+        // --emit-object combines the base and the module in provider.o.
+        // Linking the base again would define its symbols twice.
         link.arg(env::var_os("CINCH_TEST_RUNTIME_ARCHIVE").unwrap())
             .args(["-o", "program"]);
         if cfg!(target_os = "linux") {
