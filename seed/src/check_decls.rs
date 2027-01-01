@@ -68438,61 +68438,14 @@ mod draft_03_m1_2d_tests {
 #[cfg(test)]
 mod m1_3b_unit_tests {
     use super::*;
-    use crate::parser::{parse_modules_with_root, FixityTable};
-
-    fn check_d03_m13b(
-        modules_src: &[(&str, &str)],
-        scx: StagingCx,
-    ) -> Result<(Program, StageReport, Vec<Diagnostic>)> {
-        let base_fix = FixityTable::new();
-        let prelude_src = crate::cinch_corpus::source("src_check_decls", "check_d03_m13b");
-        let prelude_toks = crate::layout::layout(crate::lexer::lex(prelude_src)?)?;
-        let prelude_parsed =
-            parse_modules_with_root(&prelude_toks, "prelude", &base_fix, &HashMap::new())?;
-        let mut all_mods = Vec::new();
-        let mut source_hashes = HashMap::new();
-        let mut fix_acc = prelude_parsed.exported_fixities.clone();
-        for (mod_name, src) in modules_src {
-            let toks = crate::layout::layout(crate::lexer::lex(src)?)?;
-            let p = parse_modules_with_root(&toks, mod_name, &base_fix, &fix_acc)?;
-            fix_acc.extend(p.exported_fixities);
-            all_mods.extend(p.modules);
-            source_hashes.insert((*mod_name).to_string(), format!("hash:{mod_name}"));
-        }
-        let mut ordered_mods = Vec::new();
-        for m in all_mods {
-            if !ordered_mods
-                .iter()
-                .any(|x: &ast::Module| x.name.text == m.name.text)
-            {
-                ordered_mods.push(m);
-            }
-        }
-        let mut final_scx = scx;
-        if final_scx.root_package.is_empty() {
-            final_scx.root_package = "m13b-pkg".into();
-        }
-        for m in &ordered_mods {
-            final_scx
-                .module_owners
-                .entry(m.name.text.clone())
-                .or_insert_with(|| final_scx.root_package.clone());
-        }
-        let (prog, _ifaces, report, diags) = check_program_multi_full(
-            &prelude_parsed.modules,
-            &ordered_mods,
-            &source_hashes,
-            &final_scx,
-            &[],
-            &crate::core::TargetProfile::native(),
-        )?;
-        Ok((prog, report, diags))
-    }
+    use crate::meta_tables::MetaValue;
 
     #[test]
     fn m1_3b_all_18_step3_lightweight_tables_populated() {
         let src = crate::cinch_corpus::source("src_check_decls", "m1_3b_all_18_step3_lightweight_tables_populated");
-        let (_prog, report, _diags) = check_d03_m13b(&[("Main", src)], StagingCx::default())
+        // The driver resolves the typed no-alloc attribute from mem/heap.
+        // Library modules also contribute rows, so require evidence from Main.
+        let (_, _, report) = crate::driver::check_sources_full_report(src, "Main.cinch")
             .expect("Step 3 feature program must check");
 
         for req_table in [
@@ -68517,8 +68470,10 @@ mod m1_3b_unit_tests {
                 panic!("missing Step 3 table `{req_table}` in {:?}", report.meta_tables.keys().collect::<Vec<_>>())
             });
             assert!(
-                !rows.is_empty(),
-                "expected non-empty Step 3 table `{req_table}`"
+                rows.iter().any(|row| {
+                    matches!(row.first(), Some(MetaValue::Symbol(name)) if name.starts_with("Main/"))
+                }),
+                "expected a row from Main in Step 3 table `{req_table}`"
             );
         }
 
