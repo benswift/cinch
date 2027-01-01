@@ -111,7 +111,7 @@ export MatrixComplete, MatrixIncomplete, MixedFieldBinders, PatternCoverage, app
   missing-obligation, mixed-field-error, obligation-text, par-method-head, par-method-head?,
   par-spelling-of, parallel-callback-literal, parallel-callback-refusal, parallel-safe-row,
   prepend-proof-facts, proof-abort-narrowing, proof-case-env, proof-case-rest-env,
-  proof-env-after-term, proof-env-after-writes, proof-let-env, reify-bisim-argument,
+  proof-env-after-term, proof-env-after-writes, proof-let-env, retained-witness-env, reify-bisim-argument,
   relocate-local-index, schedule-memo-steps, specialize, stale-evidence-message,
   stale-proof-message, strict-syntactic-value, strict-value-pure, strict-value-scheme,
   strip-pattern, term-has-needed, tuple-rows, utype-contains-bisim, wildcard, wilds
@@ -313,7 +313,7 @@ case-alias-name name id env =
     Some (MkLocalBinding found sc key level) -> key == id
     Some (MkValueBinding found sc key level value) -> key == id
     other -> False)
-  in if visible then name else string/concat "#case-scrutinee:" (int-to-string (to-int id))
+  in if visible then name else "#case-scrutinee:" <> nat-to-string id
 proof-case-alias: list/List CheckedBinding -> CoreTerm -> CorePattern -> Store -> list/List CheckedBinding
 proof-case-alias env term pattern st = case term of
   CLocal sp ty id display [] ->
@@ -348,6 +348,13 @@ proof-case-rest-env origin env value pattern body st =
   let introduced = prepend-proof-facts origin facts env in
   if proof-env-invalidatable introduced then live-proof-env-after-writes introduced (normalized-fallthrough-writes (normalize st) body) st
   else introduced
+-- A floated let keeps its proof identity, but its source name was only
+-- in scope inside the RHS. All binding forms must hide it the same way.
+retained-witness-env: list/List CheckedBinding -> Nat -> Scheme -> Nat -> CoreTerm -> Store -> list/List CheckedBinding
+retained-witness-env env id sc level rhs st =
+  let binding = MkLocalBinding ("#let-witness:" <> nat-to-string id) sc id level
+  in proof-let-env env binding id sc rhs st
+
 proof-let-env: list/List CheckedBinding -> CheckedBinding -> Nat -> Scheme -> CoreTerm -> Store -> list/List CheckedBinding
 proof-let-env env binding id sc value st =
   let extended = binding : env in
@@ -841,9 +848,7 @@ bind-group-values: list/List (String, Kind) -> TypeContext -> ConstructorFamilie
 bind-group-values classes kinds families env locals sp pattern level eligible value st =
   if let-result-escapes value then (case value of
     CLet s ty id display sc rhs inner ->
-      let hidden = string/concat "#group-witness:" (int-to-string (to-int id))
-          binding = MkLocalBinding hidden sc id level
-          bound = proof-let-env env binding id sc rhs st
+      let bound = retained-witness-env env id sc level rhs st
           relocated = map-term-types (relocate-local-index id level) (normalize-term-types st inner)
       in case bind-group-values classes kinds families bound locals sp pattern level (eligible && strict-value-pure value st) relocated st of
         (finished, steps, done) -> (finished, (StrictValueStep s id display sc rhs) : steps, done)
