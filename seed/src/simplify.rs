@@ -11939,6 +11939,30 @@ mod prim_fold_tests {
         assert!(destination(&through(call(Core::Var(id))), id, &tables) == Unknown);
     }
 
+    #[test]
+    fn writes_keep_their_place_and_visit_the_stored_value() {
+        let place = LocalId(1);
+        let source = LocalId(2);
+        let alias = LocalId(3);
+        let rhs = Box::new(Core::Var(source));
+        for mut write in [
+            Core::RefSet(place, rhs.clone(), Class::TObj),
+            Core::BoxInit(place, rhs.clone(), Class::TObj),
+            Core::LazyInit(place, rhs),
+        ] {
+            assert!(expr_mentions_any(&write, &[alias, place]));
+            assert!(expr_mentions_any(&write, &[source]));
+            assert!(!expr_mentions_any(&write, &[alias]));
+            assert!(names_place(&write, place));
+            assert!(!names_place(&write, source));
+
+            subst(&mut write, place, &Core::Var(alias));
+            assert!(names_place(&write, alias));
+            assert!(!expr_mentions_any(&write, &[place]));
+            assert!(expr_mentions_any(&write, &[source]));
+        }
+    }
+
     fn run_pass(mut e: Core) -> Core {
         let tables = empty_tables();
         let mut scope = Scope::default();
