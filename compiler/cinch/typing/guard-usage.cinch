@@ -126,7 +126,6 @@ incoming-uses context current paths = case paths of
   GuardPath query taken _ _ _ : _ -> uses-at context (catch-all current) query taken paths
   [] -> no-uses
 
-#[diverges]
 nth-field: Nat -> list/List GuardPath -> list/List GuardPath
 nth-field index paths = if index == 0 then guard-head paths else nth-field (index - 1) (guard-tail paths)
 
