@@ -196,6 +196,8 @@ fn repr_value_small_in_regs_and_no_alloc() {
     assert!(def8.contains("i64 @\"") && def8.contains("(i64 "), "8-byte value should pass/return in i64: {def8}");
     let def16 = define_of(&ir, "Main.addVec2");
     assert!(def16.contains("{ i64, i64 } @\"") && def16.contains("({ i64, i64 } "), "16-byte value should pass/return in {{ i64, i64 }}: {def16}");
+    let body8 = body_of(&ir, "Main.addSmall");
+    assert!(!body8.contains("@cinch_alloc"), "no heap alloc in addSmall: {body8}");
     let body16 = body_of(&ir, "Main.addVec2");
     assert!(!body16.contains("@cinch_alloc"), "no heap alloc in addVec2: {body16}");
 
