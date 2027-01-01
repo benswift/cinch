@@ -1420,7 +1420,7 @@ term-value-dependencies: Writer -> CoreInstance -> String -> list/List String ->
 term-value-dependencies w owner key seen term = case term of
   CMethod sp ty name description slot actuals ((CEGiven at given-ty symbol) : extra) ->
     if key == symbol then (case field-at slot (owner.fields) of
-      Some field -> if strict-value-field w owner field then [field] else value-dependencies w owner (field.field-definition) seen
+      Some field -> if strict-value-field owner field then [field] else value-dependencies w owner (field.field-definition) seen
       None -> []) else []
   CApply sp ty first second -> merge-value-fields (term-value-dependencies w owner key seen first) (term-value-dependencies w owner key seen second)
   CApplyEff sp ty row first second -> merge-value-fields (term-value-dependencies w owner key seen first) (term-value-dependencies w owner key seen second)
@@ -1466,9 +1466,9 @@ definition-value-dependencies w d = case field-owner (d.name) ((writer-program w
   None -> []
 dictionary-name: String -> list/List Nat -> String
 dictionary-name name classes = cat [specialized-name name classes, ".dictionary"]
-strict-value-field: Writer -> CoreInstance -> CoreDictionaryField -> Bool
-strict-value-field w owner field = let d = field.field-definition in
-  list-null (definition-parameters d) && length-nat (runtime-givens w d) == length-nat (scheme-requirements (owner.scheme))
+strict-value-field: CoreInstance -> CoreDictionaryField -> Bool
+strict-value-field owner field = let d = field.field-definition in
+  list-null (definition-parameters d) && length-nat (method-givens owner d) == length-nat (scheme-requirements (owner.scheme))
 pattern-type: CorePattern -> UType
 pattern-type pattern = case pattern of
   CPVar sp ty id name -> ty

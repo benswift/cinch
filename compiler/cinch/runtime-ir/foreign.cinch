@@ -43,7 +43,7 @@ import cinch/runtime-ir/llvm (
   typed-words, unsupported, val-code, value-live-in-body, wide-code
 )
 import cinch/runtime-ir/ownership (
-  apply-word-batch, call-spine, count-line, deferred-let, erased-constructor-call, field-words,
+  call-spine, count-line, deferred-let, erased-constructor-call, field-words,
   inline-body-shape, request-layout, runtime-builtin-call-mask, term-fields, term-types, wide-refusal
 )
 import cinch/runtime-ir/plan (
@@ -79,7 +79,7 @@ import text/show (int-to-string, nat-to-string)
 
 export move-cpr-inputs, move-cpr-inputs-masked, move-call-inputs, move-result-inputs,
   csr-test-first, CaseFold, CsrArm (..),
-  CsrPlan (..), FoldAbsent, FoldBlocked, FoldCase, all-raw-flat, apply-values, ascii-word,
+  CsrPlan (..), FoldAbsent, FoldBlocked, FoldCase, all-raw-flat, ascii-word,
   borrow-mask-any, class-vectors, comparison, cpr-emit-extract, cpr-release-fields, csr-agg-type,
   csr-emit-extract-words, csr-emit-return, csr-match-arm, csr-plan, csr-plan-eq,
   drop-borrowed-params, drop-typed-fields-rev, dup-capture-pairs, emit-prim-runtime-dispatcher,
@@ -215,7 +215,7 @@ static-with-instance: Writer -> CoreTerm -> Option (Span, UType, String, list/Li
 static-with-instance w value = case value of
   CUse sp vty (GlobalSymbol factory) role actuals | role == "instance" || role == "implicit-instance" ->
     (case instance-named factory ((writer-program w).instances) of
-      Some inst -> if list-null (scheme-requirements (inst.scheme)) && not (has-strict-values w inst (inst.fields)) then Some (sp, vty, factory, actuals) else None
+      Some inst -> if list-null (scheme-requirements (inst.scheme)) && not (has-strict-values inst (inst.fields)) then Some (sp, vty, factory, actuals) else None
       None -> case instance-binding factory (writer-program w) of
         Some binding -> if list-null (scheme-requirements (checked-scheme binding)) then Some (sp, vty, factory, actuals) else None
         None -> None)
@@ -692,7 +692,7 @@ static-instance-method-at w name owner slot actuals factory factory-actuals =
         (case class-owner (scheme-body (candidate.scheme)) of
           Some actual -> if owner /= actual then None else
             (case field-at slot (candidate.fields) of
-              Some field -> if strict-value-field w candidate field then None else
+              Some field -> if strict-value-field candidate field then None else
                 (case find-class owner ((writer-program w).classes) of
                   Some description -> case method-at slot (class-methods-of owner w) of
                     Some member -> case method-own-classes w member actuals of
@@ -712,8 +712,6 @@ static-instance-method-at w name owner slot actuals factory factory-actuals =
           None -> None)
         else None
       None -> None)
-apply-values: Writer -> String -> list/List String -> (Writer, String)
-apply-values w function values = apply-word-batch w function values
 evidence-uses: String -> CoreEvidence -> Bool
 evidence-uses name evidence = case evidence of
   CEGiven sp ty symbol -> name == symbol

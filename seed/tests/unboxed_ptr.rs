@@ -191,11 +191,13 @@ fn wasm32_target_pointer_and_usize_width() {
 fn repr_value_small_in_regs_and_no_alloc() {
     let src = common::cinch_corpus::source("unboxed_ptr", "repr_value_small_in_regs_and_no_alloc");
 
-    let ir = emit_ir(src).expect("emit IR");
+    let ir = emit_driver_ir("repr_value_small", src).expect("emit IR");
     let def8 = define_of(&ir, "Main.addSmall");
     assert!(def8.contains("i64 @\"") && def8.contains("(i64 "), "8-byte value should pass/return in i64: {def8}");
     let def16 = define_of(&ir, "Main.addVec2");
     assert!(def16.contains("{ i64, i64 } @\"") && def16.contains("({ i64, i64 } "), "16-byte value should pass/return in {{ i64, i64 }}: {def16}");
+    let body8 = body_of(&ir, "Main.addSmall");
+    assert!(!body8.contains("@cinch_alloc"), "no heap alloc in addSmall: {body8}");
     let body16 = body_of(&ir, "Main.addVec2");
     assert!(!body16.contains("@cinch_alloc"), "no heap alloc in addVec2: {body16}");
 

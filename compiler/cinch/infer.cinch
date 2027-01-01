@@ -157,7 +157,7 @@ import text/lex/token (Span)
 import text/scan (string-drop, string-split-on, string-starts-with)
 import text/show (int-to-string)
 
-export PendingModuleElaboration, elaborate-for-lsp, elaborate-program,
+export PendingModuleElaboration, elaborate-for-lsp, elaborate-for-lsp-tuned, elaborate-program,
   elaborate-with-admitted-interfaces, elaborate-with-admitted-interfaces-tuned,
   elaborate-with-interfaces, elaborate-with-interfaces-tuned, finish-pending-elaboration,
   infer-program, inspect-program-machines, pending-elaboration-speculative-inputs,
@@ -968,7 +968,10 @@ elaborate-with-interfaces-tuned tuning known label p =
   elaborate-modules-tuned tuning False (\declarations -> (load-body-interfaces-with-known known (total-interface-inputs declarations), None)) label (p.modules)
 elaborate-for-lsp: list/List LoadedInterface -> String -> Program -> Elaboration
 elaborate-for-lsp known label p =
-  elaborate-modules-tuned-goals True (tuning-with-target-profile host-profile default-tuning) False (\declarations -> (load-body-interfaces-with-known known (total-interface-inputs declarations), None)) label (p.modules)
+  elaborate-for-lsp-tuned (tuning-with-target-profile host-profile default-tuning) known label p
+elaborate-for-lsp-tuned: CompileTuning -> list/List LoadedInterface -> String -> Program -> Elaboration
+elaborate-for-lsp-tuned tuning known label p =
+  elaborate-modules-tuned-goals True tuning False (\declarations -> (load-body-interfaces-with-known known (total-interface-inputs declarations), None)) label (p.modules)
 
 inspect-program-machines: list/List LoadedInterface -> String -> Program -> Result (list/List Diagnostic) (list/List McMachineReport, Option (Nat, String))
 inspect-program-machines known label p =

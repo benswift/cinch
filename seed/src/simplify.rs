@@ -3080,6 +3080,18 @@ fn spine_only(e: &Core, l: LocalId, spine: bool) -> bool {
     }
 }
 
+/// Whether a write or an initialization in `e` names `l` as its place. The
+/// place is a name, not a child term, so only another local can stand there.
+#[crate::grows_stack]
+fn names_place(e: &Core, l: LocalId) -> bool {
+    if matches!(e, Core::RefSet(x, ..) | Core::BoxInit(x, ..) | Core::LazyInit(x, _) if *x == l) {
+        return true;
+    }
+    let mut found = false;
+    visit_children(e, &mut |child| found = found || names_place(child, l));
+    found
+}
+
 /// Whether discarding an expression discards nothing observable: a value,
 /// or a field read from one. A count operation is not here (it changes the
 /// count), and neither is a dictionary selection, which hands out an owned
@@ -3688,6 +3700,7 @@ fn pass(
             && !count.in_join
             && !scope.gvn_hits.contains(l)
             && speculatable(value, tables)
+            && (matches!(**value, Core::Var(_)) || !names_place(body, *l))
             && spine_only(body, *l, true)
         {
             let (l, value) = (*l, (**value).clone());
@@ -4084,6 +4097,10 @@ fn expr_mentions_any(e: &Core, ids: &[LocalId]) -> bool {
         Core::Var(l) => ids.contains(l),
         Core::App(head, args) => {
             expr_mentions_any(head, ids) || args.iter().any(|a| expr_mentions_any(a, ids))
+        }
+        // The cell a write names is a use of it, though it is no child.
+        Core::RefSet(l, v, _) | Core::BoxInit(l, v, _) | Core::LazyInit(l, v) => {
+            ids.contains(l) || expr_mentions_any(v, ids)
         }
         _ => child_slots_imm(e).into_iter().any(|c| expr_mentions_any(c, ids)),
     }
@@ -11920,6 +11937,30 @@ mod prim_fold_tests {
         assert!(destination(&through(passed), id, &tables) == Slot("callee", 0));
         assert!(destination(&through(call(Core::Var(LocalId(3)))), id, &tables) == Unknown);
         assert!(destination(&through(call(Core::Var(id))), id, &tables) == Unknown);
+    }
+
+    #[test]
+    fn writes_keep_their_place_and_visit_the_stored_value() {
+        let place = LocalId(1);
+        let source = LocalId(2);
+        let alias = LocalId(3);
+        let rhs = Box::new(Core::Var(source));
+        for mut write in [
+            Core::RefSet(place, rhs.clone(), Class::TObj),
+            Core::BoxInit(place, rhs.clone(), Class::TObj),
+            Core::LazyInit(place, rhs),
+        ] {
+            assert!(expr_mentions_any(&write, &[alias, place]));
+            assert!(expr_mentions_any(&write, &[source]));
+            assert!(!expr_mentions_any(&write, &[alias]));
+            assert!(names_place(&write, place));
+            assert!(!names_place(&write, source));
+
+            subst(&mut write, place, &Core::Var(alias));
+            assert!(names_place(&write, alias));
+            assert!(!expr_mentions_any(&write, &[place]));
+            assert!(expr_mentions_any(&write, &[source]));
+        }
     }
 
     fn run_pass(mut e: Core) -> Core {
